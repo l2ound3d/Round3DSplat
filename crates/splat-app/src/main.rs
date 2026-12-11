@@ -12,12 +12,13 @@ use splat_export::ExportFormat;
 use splat_jobs::{CancelToken, JobSupervisor};
 use splat_media::FramePolicy;
 use splat_viewer::{
-    estimate_psnr_from_loss, init_viewport_gpu, load_splat, paint_viewport, OrbitCamera,
-    SplatScene, TrainHud, ViewQuality, ViewportGpu,
+    drawn_splat_count, estimate_psnr_from_loss, init_viewport_gpu, load_splat, paint_viewport,
+    OrbitCamera, SplatScene, TrainHud, ViewQuality, ViewportGpu,
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::Arc;
+use std::time::Instant;
 
 fn main() -> eframe::Result<()> {
     let _ = tracing_subscriber::fmt()
@@ -68,6 +69,12 @@ struct Round3DSplatApp {
     cancel: Option<CancelToken>,
     ply_rx: Option<mpsc::Receiver<PlyLoadMsg>>,
     ply_loading: bool,
+    fps: f32,
+    last_frame: Instant,
+    smoke_screenshot: Option<PathBuf>,
+    smoke_frames: u32,
+    smoke_shot_requested: bool,
+    smoke_exit: bool,
 }
 
 impl Round3DSplatApp {
@@ -86,7 +93,15 @@ impl Round3DSplatApp {
 
         let viewport = init_viewport_gpu(cc).map(|(gpu, _)| gpu);
 
-        Self {
+        let smoke_exit = std::env::var_os("ROUND3DSPLAT_SMOKE").is_some();
+        let smoke_screenshot = std::env::var_os("ROUND3DSPLAT_SMOKE_SCREENSHOT")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty());
+        let load_ply = std::env::var_os("ROUND3DSPLAT_LOAD_PLY")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file());
+
+        let mut app = Self {
             project: ProjectManifest::new("untitled", TrainPreset::Quality),
             jobs: JobSupervisor::new(),
             camera: OrbitCamera::default(),
@@ -107,7 +122,17 @@ impl Round3DSplatApp {
             cancel: None,
             ply_rx: None,
             ply_loading: false,
+            fps: 0.0,
+            last_frame: Instant::now(),
+            smoke_screenshot,
+            smoke_frames: 0,
+            smoke_shot_requested: false,
+            smoke_exit,
+        };
+        if let Some(path) = load_ply {
+            app.load_ply_path(&path);
         }
+        app
     }
 
     fn load_ply_path(&mut self, path: &Path) {
@@ -175,9 +200,42 @@ impl Round3DSplatApp {
 
 impl eframe::App for Round3DSplatApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if std::env::var_os("ROUND3DSPLAT_SMOKE").is_some() {
-            tracing::info!("smoke exit after first frame");
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        if dt > 1e-4 {
+            let inst = 1.0 / dt;
+            self.fps = if self.fps <= 0.0 {
+                inst
+            } else {
+                self.fps * 0.9 + inst * 0.1
+            };
+        }
+
+        // Consume egui screenshot replies (smoke path).
+        let shot_path = self.smoke_screenshot.clone();
+        let screenshot_events: Vec<egui::ColorImage> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Screenshot { image, .. } => Some((**image).clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        if let Some(path) = shot_path {
+            for color in screenshot_events {
+                if let Err(err) = save_color_image_png(&path, &color) {
+                    tracing::error!("smoke screenshot failed: {err}");
+                    self.status = format!("Screenshot failed: {err}");
+                } else {
+                    tracing::info!("smoke screenshot saved to {}", path.display());
+                    self.status = format!("Screenshot saved to {}", path.display());
+                }
+                if self.smoke_exit {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
         }
 
         // Drag-drop media / PLY ingest.
@@ -411,15 +469,22 @@ impl eframe::App for Round3DSplatApp {
                 ui.painter().text(
                     egui::pos2(rect.right() - 12.0, rect.top() + 12.0),
                     egui::Align2::RIGHT_TOP,
-                    "point-sprite preview",
+                    "anisotropic 3DGS",
                     egui::FontId::proportional(12.0),
                     egui::Color32::from_rgb(140, 150, 165),
                 );
 
-                // Live training HUD overlay.
+                let drawn = self
+                    .viewport
+                    .as_ref()
+                    .map(|g| drawn_splat_count(g))
+                    .unwrap_or(0);
+                let scene_count = self.scene.as_ref().map(|s| s.len()).unwrap_or(0);
+
+                // Live viewport + training HUD overlay.
                 let hud_rect = egui::Rect::from_min_size(
                     rect.min + egui::vec2(12.0, 12.0),
-                    egui::vec2(280.0, 88.0),
+                    egui::vec2(300.0, 118.0),
                 );
                 ui.painter().rect_filled(
                     hud_rect,
@@ -430,6 +495,14 @@ impl eframe::App for Round3DSplatApp {
                     egui::UiBuilder::new()
                         .max_rect(hud_rect.shrink(8.0))
                         .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                );
+                hud_ui.label(
+                    egui::RichText::new(format!(
+                        "{:>5.1} FPS   {} / {} splats",
+                        self.fps, drawn, scene_count
+                    ))
+                    .monospace()
+                    .size(13.0),
                 );
                 let frac = self.hud.fraction.unwrap_or(0.0);
                 hud_ui.label(
@@ -483,11 +556,60 @@ impl eframe::App for Round3DSplatApp {
                     );
                 }
 
-                if response.hovered() || self.pipeline_rx.is_some() || self.ply_loading {
+                if response.hovered()
+                    || self.pipeline_rx.is_some()
+                    || self.ply_loading
+                    || self.scene.is_some()
+                {
                     ctx.request_repaint();
+                }
+
+                // Smoke: after PLY is on GPU for a few frames, orbit slightly then screenshot.
+                self.smoke_frames = self.smoke_frames.saturating_add(1);
+                if self.scene.is_some() && !self.ply_loading {
+                    if self.smoke_frames == 8 {
+                        self.camera.orbit(12.0, -4.0);
+                        self.camera.pan(6.0, 0.0);
+                        self.camera.zoom(0.15);
+                    }
+                    if self.smoke_screenshot.is_some()
+                        && !self.smoke_shot_requested
+                        && self.smoke_frames >= 16
+                    {
+                        self.smoke_shot_requested = true;
+                        ctx.send_viewport_cmd(
+                            egui::ViewportCommand::Screenshot(Default::default()),
+                        );
+                    } else if self.smoke_exit
+                        && self.smoke_screenshot.is_none()
+                        && self.smoke_frames >= 4
+                    {
+                        tracing::info!("smoke exit after load frames");
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                } else if self.smoke_exit
+                    && self.smoke_screenshot.is_none()
+                    && std::env::var_os("ROUND3DSPLAT_LOAD_PLY").is_none()
+                    && self.smoke_frames >= 2
+                {
+                    tracing::info!("smoke exit after first frames (no PLY)");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
     }
+}
+
+fn save_color_image_png(path: &Path, color: &egui::ColorImage) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut rgba = Vec::with_capacity(color.width() * color.height() * 4);
+    for px in &color.pixels {
+        rgba.extend_from_slice(&[px.r(), px.g(), px.b(), px.a()]);
+    }
+    let img = image::RgbaImage::from_raw(color.width() as u32, color.height() as u32, rgba)
+        .ok_or_else(|| "invalid ColorImage dimensions".to_string())?;
+    img.save(path).map_err(|e| e.to_string())
 }
 
 impl Round3DSplatApp {

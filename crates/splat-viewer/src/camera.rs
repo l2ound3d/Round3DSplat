@@ -47,10 +47,22 @@ impl OrbitCamera {
         self.target + offset
     }
 
+    pub fn view_matrix(&self) -> Mat4 {
+        Mat4::look_at_rh(self.eye(), self.target, self.up())
+    }
+
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let view = Mat4::look_at_rh(self.eye(), self.target, self.up());
+        let view = self.view_matrix();
         let proj = Mat4::perspective_rh(self.fov_y_radians, aspect.max(0.01), 0.05, 1.0e4);
         proj * view
+    }
+
+    /// Pixel focals for the 3DGS Jacobian (`fy = 0.5 * h / tan(fovy/2)`).
+    ///
+    /// For square pixels `fx == fy`; horizontal FOV is carried by the projection aspect.
+    pub fn focal_px(&self, _width: f32, height: f32) -> (f32, f32) {
+        let fy = 0.5 * height.max(1.0) / (self.fov_y_radians * 0.5).tan().max(1e-4);
+        (fy, fy)
     }
 
     pub fn orbit(&mut self, dx: f32, dy: f32) {

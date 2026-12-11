@@ -1,7 +1,7 @@
 //! Minimal 3DGS PLY loader (ASCII + binary little-endian).
 //!
-//! Property locations are resolved once from the header (field index + byte
-//! offset). Per-vertex parsing never builds a HashMap.
+//! Parses `x/y/z`, `scale_0..2`, `rot_0..3`, `opacity`, `f_dc_0..2`. Higher-order
+//! SH (`f_rest_*`) is optional and ignored for SH0 viewport color.
 
 use crate::{Gaussian, SplatScene, ViewerError};
 use glam::Vec3;
@@ -68,6 +68,10 @@ struct VertexLayout {
     scale_0: Option<FieldLoc>,
     scale_1: Option<FieldLoc>,
     scale_2: Option<FieldLoc>,
+    rot_0: Option<FieldLoc>,
+    rot_1: Option<FieldLoc>,
+    rot_2: Option<FieldLoc>,
+    rot_3: Option<FieldLoc>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -216,6 +220,10 @@ impl VertexLayout {
             scale_0: loc("scale_0"),
             scale_1: loc("scale_1"),
             scale_2: loc("scale_2"),
+            rot_0: loc("rot_0"),
+            rot_1: loc("rot_1"),
+            rot_2: loc("rot_2"),
+            rot_3: loc("rot_3"),
         })
     }
 }
@@ -282,30 +290,67 @@ fn sh0_rgb(f_dc_0: f32, f_dc_1: f32, f_dc_2: f32) -> [f32; 3] {
     ]
 }
 
-fn radius_from_scales(sx: f32, sy: f32, sz: f32) -> f32 {
-    (sx * sx + sy * sy + sz * sz).sqrt().max(1e-4)
+fn normalize_quat(w: f32, x: f32, y: f32, z: f32) -> [f32; 4] {
+    let len = (w * w + x * x + y * y + z * z).sqrt();
+    if len < 1e-8 {
+        [1.0, 0.0, 0.0, 0.0]
+    } else {
+        [w / len, x / len, y / len, z / len]
+    }
+}
+
+struct RawVertex {
+    position: [f32; 3],
+    f_dc: [f32; 3],
+    opacity_logit: f32,
+    scale_log: [f32; 3],
+    rotation: [f32; 4],
+}
+
+fn gaussian_from_raw(raw: RawVertex) -> Gaussian {
+    let opacity = (1.0 / (1.0 + (-raw.opacity_logit).exp())).clamp(0.0, 1.0);
+    Gaussian {
+        position: Vec3::from_array(raw.position),
+        color: sh0_rgb(raw.f_dc[0], raw.f_dc[1], raw.f_dc[2]),
+        opacity,
+        scale: Vec3::new(
+            raw.scale_log[0].exp(),
+            raw.scale_log[1].exp(),
+            raw.scale_log[2].exp(),
+        ),
+        rotation: normalize_quat(
+            raw.rotation[0],
+            raw.rotation[1],
+            raw.rotation[2],
+            raw.rotation[3],
+        ),
+    }
 }
 
 fn gaussian_from_fields(layout: &VertexLayout, fields: &[&str]) -> Option<Gaussian> {
     let x: f32 = fields.get(layout.x.index)?.parse().ok()?;
     let y: f32 = fields.get(layout.y.index)?.parse().ok()?;
     let z: f32 = fields.get(layout.z.index)?.parse().ok()?;
-    let color = sh0_rgb(
-        read_f32_field(fields, layout.f_dc_0, 0.0),
-        read_f32_field(fields, layout.f_dc_1, 0.0),
-        read_f32_field(fields, layout.f_dc_2, 0.0),
-    );
-    let opacity_logit = read_f32_field(fields, layout.opacity, 0.0);
-    let opacity = (1.0 / (1.0 + (-opacity_logit).exp())).clamp(0.0, 1.0);
-    let sx = read_f32_field(fields, layout.scale_0, -5.0).exp();
-    let sy = read_f32_field(fields, layout.scale_1, -5.0).exp();
-    let sz = read_f32_field(fields, layout.scale_2, -5.0).exp();
-    Some(Gaussian {
-        position: Vec3::new(x, y, z),
-        color,
-        opacity,
-        radius: radius_from_scales(sx, sy, sz),
-    })
+    Some(gaussian_from_raw(RawVertex {
+        position: [x, y, z],
+        f_dc: [
+            read_f32_field(fields, layout.f_dc_0, 0.0),
+            read_f32_field(fields, layout.f_dc_1, 0.0),
+            read_f32_field(fields, layout.f_dc_2, 0.0),
+        ],
+        opacity_logit: read_f32_field(fields, layout.opacity, 0.0),
+        scale_log: [
+            read_f32_field(fields, layout.scale_0, -5.0),
+            read_f32_field(fields, layout.scale_1, -5.0),
+            read_f32_field(fields, layout.scale_2, -5.0),
+        ],
+        rotation: [
+            read_f32_field(fields, layout.rot_0, 1.0),
+            read_f32_field(fields, layout.rot_1, 0.0),
+            read_f32_field(fields, layout.rot_2, 0.0),
+            read_f32_field(fields, layout.rot_3, 0.0),
+        ],
+    }))
 }
 
 fn gaussian_from_binary(layout: &VertexLayout, buf: &[u8]) -> Result<Gaussian, ViewerError> {
@@ -315,26 +360,30 @@ fn gaussian_from_binary(layout: &VertexLayout, buf: &[u8]) -> Result<Gaussian, V
             None => Ok(default),
         }
     };
-    let color = sh0_rgb(
-        get(layout.f_dc_0, 0.0)?,
-        get(layout.f_dc_1, 0.0)?,
-        get(layout.f_dc_2, 0.0)?,
-    );
-    let opacity_logit = get(layout.opacity, 0.0)?;
-    let opacity = (1.0 / (1.0 + (-opacity_logit).exp())).clamp(0.0, 1.0);
-    let sx = get(layout.scale_0, -5.0)?.exp();
-    let sy = get(layout.scale_1, -5.0)?.exp();
-    let sz = get(layout.scale_2, -5.0)?.exp();
-    Ok(Gaussian {
-        position: Vec3::new(
+    Ok(gaussian_from_raw(RawVertex {
+        position: [
             read_f32_bytes(buf, layout.x)?,
             read_f32_bytes(buf, layout.y)?,
             read_f32_bytes(buf, layout.z)?,
-        ),
-        color,
-        opacity,
-        radius: radius_from_scales(sx, sy, sz),
-    })
+        ],
+        f_dc: [
+            get(layout.f_dc_0, 0.0)?,
+            get(layout.f_dc_1, 0.0)?,
+            get(layout.f_dc_2, 0.0)?,
+        ],
+        opacity_logit: get(layout.opacity, 0.0)?,
+        scale_log: [
+            get(layout.scale_0, -5.0)?,
+            get(layout.scale_1, -5.0)?,
+            get(layout.scale_2, -5.0)?,
+        ],
+        rotation: [
+            get(layout.rot_0, 1.0)?,
+            get(layout.rot_1, 0.0)?,
+            get(layout.rot_2, 0.0)?,
+            get(layout.rot_3, 0.0)?,
+        ],
+    }))
 }
 
 fn read_ascii<R: BufRead>(
@@ -386,7 +435,7 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn loads_ascii_placeholder_ply() {
+    fn loads_ascii_anisotropic_ply() {
         let dir = std::env::temp_dir().join(format!("r3d-ply-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -394,12 +443,17 @@ mod tests {
         let mut f = File::create(&path).unwrap();
         write!(
             f,
-            "ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nproperty float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\nproperty float opacity\nproperty float scale_0\nproperty float scale_1\nproperty float scale_2\nend_header\n0 0 0 1 0 0 0 -4 -4 -4\n1 0 0 0 1 0 0 -4 -4 -4\n"
+            "ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nproperty float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\nproperty float opacity\nproperty float scale_0\nproperty float scale_1\nproperty float scale_2\nproperty float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\nend_header\n0 0 0 1 0 0 0 -4 -5 -4 1 0 0 0\n1 0 0 0 1 0 0 -4 -4 -6 0.7071 0 0.7071 0\n"
         )
         .unwrap();
         let scene = load_ply(&path).unwrap();
         assert_eq!(scene.len(), 2);
         assert!(scene.source.ends_with("tiny.ply"));
+        let g0 = scene.gaussians[0];
+        assert!((g0.rotation[0] - 1.0).abs() < 1e-5);
+        assert!((g0.scale.x - (-4.0f32).exp()).abs() < 1e-6);
+        let g1 = scene.gaussians[1];
+        assert!(g1.scale.z < g1.scale.x); // anisotropic
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -415,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn layout_resolves_header_offsets_once() {
+    fn layout_resolves_rot_offsets() {
         let props = vec![
             Prop {
                 name: "x".into(),
@@ -430,14 +484,17 @@ mod tests {
                 kind: PropKind::F32,
             },
             Prop {
-                name: "opacity".into(),
+                name: "rot_0".into(),
+                kind: PropKind::F32,
+            },
+            Prop {
+                name: "rot_1".into(),
                 kind: PropKind::F32,
             },
         ];
         let layout = VertexLayout::from_props(&props).unwrap();
-        assert_eq!(layout.stride, 16);
-        assert_eq!(layout.x.byte_offset, 0);
-        assert_eq!(layout.opacity.unwrap().byte_offset, 12);
-        assert_eq!(layout.opacity.unwrap().index, 3);
+        assert_eq!(layout.stride, 20);
+        assert_eq!(layout.rot_0.unwrap().byte_offset, 12);
+        assert_eq!(layout.rot_1.unwrap().index, 4);
     }
 }

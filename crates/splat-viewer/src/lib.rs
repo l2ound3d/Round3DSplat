@@ -1,28 +1,42 @@
-//! In-app Gaussian splat viewer: PLY load + wgpu/egui orbit viewport.
+//! In-app Gaussian splat viewer: PLY load + wgpu/egui anisotropic 3DGS viewport.
 //!
 //! Uses a first-party wgpu paint callback (eframe 0.31 / wgpu 24). The
 //! `wgpu-3dgs-viewer` crate currently targets newer wgpu than this workspace
-//! pins, so we ship a compatible PLY splat approximator here.
+//! pins, so we ship a compatible anisotropic PLY renderer here.
 
 mod camera;
+mod frame;
 mod gpu;
 mod ply;
+mod sort;
 
 pub use camera::OrbitCamera;
-pub use gpu::{paint_viewport, ViewportGpu};
+pub use frame::robust_frame_bounds;
+pub use gpu::{drawn_splat_count, paint_viewport, ViewportGpu};
 pub use ply::load_ply;
+pub use sort::sort_indices_back_to_front;
 
 use glam::Vec3;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// One Gaussian used for viewport rendering (SH0 color + isotropic radius).
+/// One anisotropic Gaussian (SH0 color + scale + quaternion).
 #[derive(Debug, Clone, Copy)]
 pub struct Gaussian {
     pub position: Vec3,
     pub color: [f32; 3],
     pub opacity: f32,
-    pub radius: f32,
+    /// Linear scales (already `exp(scale_i)` from the PLY).
+    pub scale: Vec3,
+    /// Unit quaternion `(w, x, y, z)` matching 3DGS `rot_0..3`.
+    pub rotation: [f32; 4],
+}
+
+impl Gaussian {
+    /// Isotropic fallback radius (RMS of linear scales) for bounds / HUD.
+    pub fn radius(&self) -> f32 {
+        self.scale.length().max(1e-4)
+    }
 }
 
 /// Loaded splat scene ready for the viewport / HUD.
@@ -36,19 +50,12 @@ pub struct SplatScene {
 
 impl SplatScene {
     pub fn from_gaussians(source: PathBuf, gaussians: Vec<Gaussian>) -> Self {
-        let mut min = Vec3::splat(f32::INFINITY);
-        let mut max = Vec3::splat(f32::NEG_INFINITY);
-        for g in &gaussians {
-            min = min.min(g.position);
-            max = max.max(g.position);
-        }
-        let center = (min + max) * 0.5;
-        let radius = (max - min).length() * 0.5;
+        let (center, radius) = robust_frame_bounds(&gaussians);
         Self {
             source,
             gaussians,
             center,
-            radius: radius.max(0.25),
+            radius,
         }
     }
 
@@ -99,17 +106,11 @@ impl ViewQuality {
         }
     }
 
-    pub fn radius_scale(self) -> f32 {
+    /// Multiplier applied to linear scales when uploading instances.
+    pub fn scale_boost(self) -> f32 {
         match self {
             Self::Quality => 1.0,
-            Self::Fast => 1.35,
-        }
-    }
-
-    pub fn point_scale(self) -> f32 {
-        match self {
-            Self::Quality => 220.0,
-            Self::Fast => 160.0,
+            Self::Fast => 1.25,
         }
     }
 }
