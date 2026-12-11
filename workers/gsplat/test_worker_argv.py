@@ -53,9 +53,10 @@ class BuildArgvTests(unittest.TestCase):
     def test_mcmc_cli_args(self) -> None:
         trainer = Path("/repo/examples/simple_trainer.py")
         argv = self.worker.build_simple_trainer_argv(self._config("mcmc"), trainer=trainer)
-        self.assertEqual(argv[0], str(trainer))
+        self.assertEqual(argv[0], str(trainer.expanduser().resolve()))
         self.assertEqual(argv[1], "mcmc")
         self.assertIn("--disable_viewer", argv)
+        self.assertIn("--disable_video", argv)
         self.assertIn("--save_ply", argv)
         self.assertEqual(argv[argv.index("--ply_steps") + 1], "30000")
         self.assertEqual(argv[argv.index("--strategy.cap-max") + 1], "2000000")
@@ -63,6 +64,9 @@ class BuildArgvTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--data_factor") + 1], "1")
         self.assertNotIn("--strategy.absgrad", argv)
         self.assertIn("--antialiased", argv)
+        # Paths must be absolute so cwd=examples/ spawn cannot break them.
+        self.assertTrue(Path(argv[argv.index("--data_dir") + 1]).is_absolute())
+        self.assertTrue(Path(argv[argv.index("--result_dir") + 1]).is_absolute())
 
     def test_absgrad_maps_to_default_subcommand(self) -> None:
         trainer = Path("/repo/examples/simple_trainer.py")
@@ -76,6 +80,7 @@ class BuildArgvTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--ply_steps") + 1], "10000")
         self.assertEqual(argv[argv.index("--data_factor") + 1], "1")
         self.assertIn("--disable_viewer", argv)
+        self.assertIn("--disable_video", argv)
         self.assertIn("--save_ply", argv)
         self.assertNotIn("--cap_max", argv)
 
@@ -96,25 +101,21 @@ class BuildArgvTests(unittest.TestCase):
                 return iter(["step 1\n"])
 
         class FakeProc:
-            def __init__(self):
+            def __init__(self, out_dir: Path):
                 self.stdout = FakeStdout()
+                self._out_dir = out_dir
 
             def wait(self):
+                # Write after train_start so mtime gate accepts the artifact.
+                (self._out_dir / "point_cloud_29999.ply").write_text("ply\n", encoding="utf-8")
                 return 0
 
         captured: dict = {}
-
-        def fake_popen(*args, **kwargs):
-            captured["args"] = args
-            captured["kwargs"] = kwargs
-            return FakeProc()
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             out = tmp_path / "train"
             out.mkdir()
-            ply_src = out / "point_cloud_30000.ply"
-            ply_src.write_text("ply\n", encoding="utf-8")
             result = tmp_path / "export" / "point_cloud.ply"
             config = self._config(
                 "mcmc",
@@ -122,6 +123,11 @@ class BuildArgvTests(unittest.TestCase):
                 output_dir=str(out),
                 result_ply=str(result),
             )
+
+            def fake_popen(*args, **kwargs):
+                captured["args"] = args
+                captured["kwargs"] = kwargs
+                return FakeProc(out)
 
             with (
                 mock.patch.object(self.worker, "find_simple_trainer", return_value=trainer),
@@ -141,30 +147,30 @@ class BuildArgvTests(unittest.TestCase):
             self.assertEqual(argv[2], "mcmc")
             self.assertIn("--strategy.cap-max", argv)
             self.assertIn("--disable_viewer", argv)
+            self.assertIn("--disable_video", argv)
             self.assertIn("--save_ply", argv)
             self.assertNotIn("--cap_max", argv)
+            self.assertTrue(Path(argv[argv.index("--data_dir") + 1]).is_absolute())
+            self.assertTrue(Path(argv[argv.index("--result_dir") + 1]).is_absolute())
 
     def test_real_train_absgrad_argv(self) -> None:
         trainer = Path("/repo/examples/simple_trainer.py")
 
         class FakeProc:
-            def __init__(self):
+            def __init__(self, out_dir: Path):
                 self.stdout = iter([])
+                self._out_dir = out_dir
 
             def wait(self):
+                (self._out_dir / "point_cloud_9999.ply").write_text("ply\n", encoding="utf-8")
                 return 0
 
         captured: dict = {}
-
-        def fake_popen(*args, **kwargs):
-            captured["args"] = args
-            return FakeProc()
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             out = tmp_path / "train"
             out.mkdir()
-            (out / "out.ply").write_text("ply\n", encoding="utf-8")
             config = self._config(
                 "absgrad",
                 data_dir=str(tmp_path / "undistorted"),
@@ -173,6 +179,11 @@ class BuildArgvTests(unittest.TestCase):
                 cap_max=500_000,
                 max_steps=10_000,
             )
+
+            def fake_popen(*args, **kwargs):
+                captured["args"] = args
+                return FakeProc(out)
+
             with (
                 mock.patch.object(self.worker, "find_simple_trainer", return_value=trainer),
                 mock.patch.dict(sys.modules, {"torch": mock.MagicMock()}),
@@ -185,7 +196,43 @@ class BuildArgvTests(unittest.TestCase):
         argv = captured["args"][0]
         self.assertEqual(argv[2], "default")
         self.assertIn("--strategy.absgrad", argv)
+        self.assertIn("--disable_video", argv)
         self.assertNotIn("--strategy.cap-max", argv)
+
+    def test_nonzero_exit_requires_final_step_ply(self) -> None:
+        trainer = Path("/repo/examples/simple_trainer.py")
+
+        class FakeProc:
+            def __init__(self):
+                self.stdout = iter([])
+
+            def wait(self):
+                return 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out = tmp_path / "train"
+            out.mkdir()
+            # Stale mid-run PLY must not count as success on nonzero exit.
+            (out / "point_cloud_1000.ply").write_text("ply\n", encoding="utf-8")
+            config = self._config(
+                "mcmc",
+                data_dir=str(tmp_path / "undistorted"),
+                output_dir=str(out),
+                result_ply=str(tmp_path / "export" / "point_cloud.ply"),
+                max_steps=30_000,
+            )
+            with (
+                mock.patch.object(self.worker, "find_simple_trainer", return_value=trainer),
+                mock.patch.dict(sys.modules, {"torch": mock.MagicMock()}),
+                mock.patch("subprocess.Popen", return_value=FakeProc()),
+                mock.patch.object(self.worker, "emit"),
+                mock.patch.object(self.worker, "emit_progress"),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    self.worker.real_train(config)
+            self.assertIn("exited 1", str(ctx.exception))
+            self.assertIn("point_cloud_29999.ply", str(ctx.exception))
 
 
 if __name__ == "__main__":

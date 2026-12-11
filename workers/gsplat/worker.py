@@ -169,37 +169,193 @@ def find_simple_trainer() -> Path:
     except Exception:
         pass
     for cand in candidates:
-        if cand.is_file():
-            return cand
+        resolved = cand.expanduser().resolve()
+        if resolved.is_file():
+            return resolved
     raise RuntimeError(_SIMPLE_TRAINER_SETUP)
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    return int(raw)
+
+
+def ensure_colmap_txt_sparse(data_dir: Path) -> Path:
+    """Make COLMAP sparse model readable by legacy gsplat `pycolmap.SceneManager`.
+
+    COLMAP 4.x writes `rigs.bin` / `frames.bin` and a binary layout the pinned
+    rmbrualla/pycolmap SceneManager cannot parse. Prefer TXT cameras/images/points3D
+    under `sparse/0`, removing conflicting `.bin` files so the TXT path is used.
+    """
+    data_dir = Path(data_dir)
+    sparse = data_dir / "sparse"
+    sparse0 = sparse / "0"
+    if not sparse0.is_dir():
+        sparse0.mkdir(parents=True, exist_ok=True)
+        # Undistorter may drop model files directly in sparse/.
+        for name in (
+            "cameras.bin",
+            "images.bin",
+            "points3D.bin",
+            "cameras.txt",
+            "images.txt",
+            "points3D.txt",
+            "frames.bin",
+            "rigs.bin",
+            "frames.txt",
+            "rigs.txt",
+        ):
+            src = sparse / name
+            if src.is_file():
+                src.replace(sparse0 / name)
+
+    txt_ok = all((sparse0 / f).is_file() for f in ("cameras.txt", "images.txt", "points3D.txt"))
+    if not txt_ok:
+        colmap = os.environ.get("ROUND3DSPLAT_COLMAP", "").strip() or "colmap"
+        import subprocess
+
+        cmd = [
+            colmap,
+            "model_converter",
+            "--input_path",
+            str(sparse0),
+            "--output_path",
+            str(sparse0),
+            "--output_type",
+            "TXT",
+        ]
+        run_kw: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if os.name == "nt":
+            # Avoid flashing a console window when the GUI/CLI hosts the worker.
+            run_kw["creationflags"] = subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
+        proc = subprocess.run(cmd, **run_kw)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                "COLMAP model_converter to TXT failed "
+                f"(exit {proc.returncode}): {proc.stderr or proc.stdout}"
+            )
+
+    # Legacy SceneManager prefers .bin; COLMAP 4 bins are incompatible — drop them.
+    for name in ("cameras.bin", "images.bin", "points3D.bin", "frames.bin", "rigs.bin"):
+        bin_path = sparse0 / name
+        if bin_path.is_file():
+            bin_path.unlink()
+    return sparse0
+
+
+def ensure_downsampled_images(data_dir: Path, factor: int) -> None:
+    """Create `images_{factor}/` when gsplat Parser expects a factor suffix."""
+    if factor <= 1:
+        return
+    data_dir = Path(data_dir)
+    src = data_dir / "images"
+    dst = data_dir / f"images_{factor}"
+    if not src.is_dir():
+        raise RuntimeError(f"missing images dir for downsample: {src}")
+    if dst.is_dir() and any(dst.iterdir()):
+        return
+    from PIL import Image
+
+    dst.mkdir(parents=True, exist_ok=True)
+    for path in sorted(src.iterdir()):
+        if path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}:
+            continue
+        im = Image.open(path)
+        w, h = im.size
+        out = im.resize((max(1, w // factor), max(1, h // factor)), Image.Resampling.LANCZOS)
+        out.save(dst / path.name)
+
+
+def _final_step_ply_name(max_steps: int) -> str:
+    """simple_trainer writes `point_cloud_{step}.ply` at step == max_steps - 1."""
+    return f"point_cloud_{max_steps - 1}.ply"
+
+
+def _ply_written_after(path: Path, train_start: float) -> bool:
+    """True if PLY mtime is from this run (1s slack for coarse FS timestamps)."""
+    try:
+        return path.stat().st_mtime + 1.0 >= train_start
+    except OSError:
+        return False
+
+
+def select_train_ply(
+    output_dir: Path,
+    *,
+    max_steps: int,
+    train_start: float,
+    exit_code: int,
+) -> Path:
+    """Pick the PLY to export after simple_trainer exits.
+
+    Exit 0: newest ``*.ply`` written during this run.
+    Nonzero: only accept the final-step PLY (`point_cloud_{max_steps-1}.ply`)
+    written after ``train_start`` — never a stale artifact from an earlier run.
+    """
+    written = [
+        p
+        for p in output_dir.rglob("*.ply")
+        if p.is_file() and _ply_written_after(p, train_start)
+    ]
+    if exit_code == 0:
+        if not written:
+            raise RuntimeError(f"no PLY produced under {output_dir}")
+        return max(written, key=lambda p: p.stat().st_mtime)
+
+    final_name = _final_step_ply_name(max_steps)
+    finals = [p for p in written if p.name == final_name]
+    if not finals:
+        raise RuntimeError(
+            f"simple_trainer exited {exit_code}; refusing non-final/stale PLY "
+            f"(need {final_name} written after train start under {output_dir})"
+        )
+    return max(finals, key=lambda p: p.stat().st_mtime)
 
 
 def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = None) -> list[str]:
     """Build argv after the Python interpreter for gsplat simple_trainer.py."""
     settings = config.get("settings") or {}
-    data_dir = Path(config["data_dir"])
-    output_dir = Path(config["output_dir"])
+    data_dir = Path(config["data_dir"]).expanduser().resolve()
+    output_dir = Path(config["output_dir"]).expanduser().resolve()
     cap_max = int(settings.get("cap_max") or 2_000_000)
-    max_steps = int(settings.get("max_steps") or 30_000)
+    max_steps = _env_int("ROUND3DSPLAT_MAX_STEPS", int(settings.get("max_steps") or 30_000))
+    data_factor = _env_int("ROUND3DSPLAT_DATA_FACTOR", 1)
     antialiased = bool(settings.get("antialiased", True))
     sub = strategy_subcommand(settings)
-    script = trainer if trainer is not None else find_simple_trainer()
+    script = (trainer if trainer is not None else find_simple_trainer()).expanduser().resolve()
+
+    # Skip prep when data_dir is a stub (unit tests) or not yet materialized.
+    if (data_dir / "sparse").exists() or (data_dir / "images").exists():
+        ensure_colmap_txt_sparse(data_dir)
+        ensure_downsampled_images(data_dir, data_factor)
 
     argv: list[str] = [
         str(script),
         sub,
         "--disable_viewer",
+        "--disable_video",
         "--save_ply",
         "--ply_steps",
         str(max_steps),
         "--data_factor",
-        "1",
+        str(data_factor),
         "--data_dir",
         str(data_dir),
         "--result_dir",
         str(output_dir),
         "--max_steps",
         str(max_steps),
+        "--eval_steps",
+        str(max_steps),
+        "--test_every",
+        "8",
     ]
     # cap_max is MCMCStrategy-only (--strategy.cap-max); DefaultStrategy has no cap-max.
     if sub == "mcmc":
@@ -218,8 +374,15 @@ def real_train(config: dict[str, Any]) -> Path:
     Imports torch/gsplat only when called so dry-run works without CUDA.
     """
     settings = config.get("settings") or {}
-    output_dir = Path(config["output_dir"])
-    result_ply = Path(config["result_ply"])
+    output_dir = Path(config["output_dir"]).expanduser().resolve()
+    result_ply = Path(config["result_ply"]).expanduser().resolve()
+    # Keep config paths absolute so argv / spawn stay valid after cwd=examples/.
+    config = {
+        **config,
+        "data_dir": str(Path(config["data_dir"]).expanduser().resolve()),
+        "output_dir": str(output_dir),
+        "result_ply": str(result_ply),
+    }
     output_dir.mkdir(parents=True, exist_ok=True)
 
     try:
@@ -230,8 +393,8 @@ def real_train(config: dict[str, Any]) -> Path:
             "Use --dry-run or install cu128 torch + gsplat (see docs/windows-mvp-train.md)."
         ) from exc
 
-    max_steps = int(settings.get("max_steps") or 30_000)
-    trainer = find_simple_trainer()
+    max_steps = _env_int("ROUND3DSPLAT_MAX_STEPS", int(settings.get("max_steps") or 30_000))
+    trainer = find_simple_trainer().expanduser().resolve()
     argv = build_simple_trainer_argv(config, trainer=trainer)
 
     emit_progress(
@@ -254,8 +417,12 @@ def real_train(config: dict[str, Any]) -> Path:
     env.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
+    # simple_trainer imports `datasets.*` relative to the examples/ directory.
+    examples_dir = trainer.parent.resolve()
+    train_start = time.time()
     proc = subprocess.Popen(
         [sys.executable, *argv],
+        cwd=str(examples_dir),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -269,13 +436,23 @@ def real_train(config: dict[str, Any]) -> Path:
         if "step" in line.lower() or "iter" in line.lower():
             emit_progress(message=line.strip()[:200])
     code = proc.wait()
+    src = select_train_ply(
+        output_dir,
+        max_steps=max_steps,
+        train_start=train_start,
+        exit_code=code,
+    )
     if code != 0:
-        raise RuntimeError(f"simple_trainer exited {code}")
-
-    candidates = list(output_dir.rglob("*.ply"))
-    if not candidates:
-        raise RuntimeError(f"no PLY produced under {output_dir}")
-    src = max(candidates, key=lambda p: p.stat().st_mtime)
+        emit(
+            {
+                "type": "log",
+                "level": "warning",
+                "message": (
+                    f"simple_trainer exited {code}; accepting final-step PLY "
+                    f"{src.name} written during this run"
+                ),
+            }
+        )
     result_ply.parent.mkdir(parents=True, exist_ok=True)
     result_ply.write_bytes(src.read_bytes())
     emit_progress(fraction=1.0, iter_=max_steps, max_iter=max_steps, message="export ply")
