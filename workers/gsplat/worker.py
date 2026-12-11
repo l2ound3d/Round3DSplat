@@ -174,16 +174,111 @@ def find_simple_trainer() -> Path:
     raise RuntimeError(_SIMPLE_TRAINER_SETUP)
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    return int(raw)
+
+
+def ensure_colmap_txt_sparse(data_dir: Path) -> Path:
+    """Make COLMAP sparse model readable by legacy gsplat `pycolmap.SceneManager`.
+
+    COLMAP 4.x writes `rigs.bin` / `frames.bin` and a binary layout the pinned
+    rmbrualla/pycolmap SceneManager cannot parse. Prefer TXT cameras/images/points3D
+    under `sparse/0`, removing conflicting `.bin` files so the TXT path is used.
+    """
+    data_dir = Path(data_dir)
+    sparse = data_dir / "sparse"
+    sparse0 = sparse / "0"
+    if not sparse0.is_dir():
+        sparse0.mkdir(parents=True, exist_ok=True)
+        # Undistorter may drop model files directly in sparse/.
+        for name in (
+            "cameras.bin",
+            "images.bin",
+            "points3D.bin",
+            "cameras.txt",
+            "images.txt",
+            "points3D.txt",
+            "frames.bin",
+            "rigs.bin",
+            "frames.txt",
+            "rigs.txt",
+        ):
+            src = sparse / name
+            if src.is_file():
+                src.replace(sparse0 / name)
+
+    txt_ok = all((sparse0 / f).is_file() for f in ("cameras.txt", "images.txt", "points3D.txt"))
+    if not txt_ok:
+        colmap = os.environ.get("ROUND3DSPLAT_COLMAP", "").strip() or "colmap"
+        import subprocess
+
+        cmd = [
+            colmap,
+            "model_converter",
+            "--input_path",
+            str(sparse0),
+            "--output_path",
+            str(sparse0),
+            "--output_type",
+            "TXT",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if proc.returncode != 0:
+            raise RuntimeError(
+                "COLMAP model_converter to TXT failed "
+                f"(exit {proc.returncode}): {proc.stderr or proc.stdout}"
+            )
+
+    # Legacy SceneManager prefers .bin; COLMAP 4 bins are incompatible — drop them.
+    for name in ("cameras.bin", "images.bin", "points3D.bin", "frames.bin", "rigs.bin"):
+        bin_path = sparse0 / name
+        if bin_path.is_file():
+            bin_path.unlink()
+    return sparse0
+
+
+def ensure_downsampled_images(data_dir: Path, factor: int) -> None:
+    """Create `images_{factor}/` when gsplat Parser expects a factor suffix."""
+    if factor <= 1:
+        return
+    data_dir = Path(data_dir)
+    src = data_dir / "images"
+    dst = data_dir / f"images_{factor}"
+    if not src.is_dir():
+        raise RuntimeError(f"missing images dir for downsample: {src}")
+    if dst.is_dir() and any(dst.iterdir()):
+        return
+    from PIL import Image
+
+    dst.mkdir(parents=True, exist_ok=True)
+    for path in sorted(src.iterdir()):
+        if path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}:
+            continue
+        im = Image.open(path)
+        w, h = im.size
+        out = im.resize((max(1, w // factor), max(1, h // factor)), Image.Resampling.LANCZOS)
+        out.save(dst / path.name)
+
+
 def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = None) -> list[str]:
     """Build argv after the Python interpreter for gsplat simple_trainer.py."""
     settings = config.get("settings") or {}
     data_dir = Path(config["data_dir"])
     output_dir = Path(config["output_dir"])
     cap_max = int(settings.get("cap_max") or 2_000_000)
-    max_steps = int(settings.get("max_steps") or 30_000)
+    max_steps = _env_int("ROUND3DSPLAT_MAX_STEPS", int(settings.get("max_steps") or 30_000))
+    data_factor = _env_int("ROUND3DSPLAT_DATA_FACTOR", 1)
     antialiased = bool(settings.get("antialiased", True))
     sub = strategy_subcommand(settings)
     script = trainer if trainer is not None else find_simple_trainer()
+
+    # Skip prep when data_dir is a stub (unit tests) or not yet materialized.
+    if (data_dir / "sparse").exists() or (data_dir / "images").exists():
+        ensure_colmap_txt_sparse(data_dir)
+        ensure_downsampled_images(data_dir, data_factor)
 
     argv: list[str] = [
         str(script),
@@ -193,13 +288,17 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
         "--ply_steps",
         str(max_steps),
         "--data_factor",
-        "1",
+        str(data_factor),
         "--data_dir",
         str(data_dir),
         "--result_dir",
         str(output_dir),
         "--max_steps",
         str(max_steps),
+        "--eval_steps",
+        str(max_steps),
+        "--test_every",
+        "8",
     ]
     # cap_max is MCMCStrategy-only (--strategy.cap-max); DefaultStrategy has no cap-max.
     if sub == "mcmc":
@@ -254,8 +353,11 @@ def real_train(config: dict[str, Any]) -> Path:
     env.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
+    # simple_trainer imports `datasets.*` relative to the examples/ directory.
+    examples_dir = trainer.parent
     proc = subprocess.Popen(
         [sys.executable, *argv],
+        cwd=str(examples_dir),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -269,12 +371,20 @@ def real_train(config: dict[str, Any]) -> Path:
         if "step" in line.lower() or "iter" in line.lower():
             emit_progress(message=line.strip()[:200])
     code = proc.wait()
-    if code != 0:
-        raise RuntimeError(f"simple_trainer exited {code}")
-
     candidates = list(output_dir.rglob("*.ply"))
+    # Traj render can fail on tiny captures after PLY/eval succeed — accept PLY.
+    if code != 0 and not candidates:
+        raise RuntimeError(f"simple_trainer exited {code}")
     if not candidates:
         raise RuntimeError(f"no PLY produced under {output_dir}")
+    if code != 0:
+        emit(
+            {
+                "type": "log",
+                "level": "warning",
+                "message": f"simple_trainer exited {code} but PLY exists; continuing export",
+            }
+        )
     src = max(candidates, key=lambda p: p.stat().st_mtime)
     result_ply.parent.mkdir(parents=True, exist_ok=True)
     result_ply.write_bytes(src.read_bytes())

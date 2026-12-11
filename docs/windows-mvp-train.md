@@ -73,6 +73,17 @@ After COLMAP undistorted images exist (or a COLMAP-format data dir):
 
 `examples/simple_trainer.py` is **not** in the pip wheel — clone `nerfstudio-project/gsplat` and set `GSPLAT_SIMPLE_TRAINER` to `<repo>/examples/simple_trainer.py`. Fast/absgrad maps to the `default` subcommand plus `--strategy.absgrad`.
 
+Pinned Python packages for this host: [`workers/gsplat/requirements-5090.txt`](../workers/gsplat/requirements-5090.txt).
+
+### Spike overrides (optional)
+
+| Env | Purpose |
+| --- | --- |
+| `ROUND3DSPLAT_DATA_FACTOR` | Downsample factor for gsplat Parser (`images_{N}/` auto-built) |
+| `ROUND3DSPLAT_MAX_STEPS` | Override preset `max_steps` for short benches |
+
+The worker converts COLMAP 4.x sparse models to TXT (and drops incompatible `.bin`) so the pinned legacy `pycolmap.SceneManager` can load them. If `fused-ssim` CUDA fails to build on Windows, install a pure-PyTorch `fused_ssim` fallback with the same API.
+
 Copy the resulting `*.ply` to `export\point_cloud.ply`, or let the Round3DSplat worker do that when `--allow-gpu` succeeds.
 
 ## Worker-only dry-run

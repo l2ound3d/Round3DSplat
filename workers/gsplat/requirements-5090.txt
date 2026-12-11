@@ -1,0 +1,45 @@
+# Round3DSplat gsplat worker pins — Windows 11 + RTX 5090 (sm_120) spike host
+# Date: 2026-12-11 (America/Los_Angeles)
+#
+# Install (uv + CUDA 12.8 toolkit + VS 2022 vcvars64 for first JIT):
+#   uv venv --python 3.13 .venv
+#   uv pip install --python .venv\Scripts\python.exe --index-url https://download.pytorch.org/whl/cu128 torch==2.11.0+cu128 torchvision==0.26.0+cu128
+#   uv pip install --python .venv\Scripts\python.exe -r workers/gsplat/requirements-5090.txt
+#
+# Do NOT let a generic pip/uv resolve replace torch with a CPU build.
+# fused-ssim CUDA extension failed to build on this host (torch 2.11 + MSVC);
+# use a pure-PyTorch fallback module named fused_ssim (see docs/windows-mvp-train.md).
+
+# Core train stack
+torch==2.11.0+cu128
+torchvision==0.26.0+cu128
+gsplat==1.5.3
+numpy==2.5.5
+ninja==1.13.2
+packaging==26.4
+
+# gsplat examples/simple_trainer.py deps
+tyro==1.0.17
+viser==1.1.1
+nerfview @ git+https://github.com/nerfstudio-project/nerfview@4538024fe0d15fd1a0e4d760f3695fc44ca72787
+# Legacy SceneManager used by gsplat<=1.5.3 examples/datasets/colmap.py
+pycolmap @ git+https://github.com/rmbrualla/pycolmap@cc7ea4b7301720ac29287dbe450952511b32125e
+imageio==2.38.2
+torchmetrics[image]==1.9.0
+opencv-python==5.1.0.95
+Pillow==13.0.0
+tqdm==4.70.1
+tensorboard==2.22.0
+tensorly==0.10.0
+PyYAML==6.0.4
+matplotlib==3.11.2
+splines==0.3.3
+scikit-learn==1.10.0
+scipy==1.18.1
+
+# Notes (not pip-installable pins):
+# - Python 3.13.13 (uv)
+# - CUDA Toolkit 12.8.1 / nvcc V12.8.93, TORCH_CUDA_ARCH_LIST=12.0
+# - COLMAP 4.2.1 CUDA Windows zip (sm_120)
+# - Patch torch CUDACachingAllocator.h `#undef small` and gsplat `_backend.py`
+#   MSVC cflags before first JIT (see project store docs/5090-deps-install.md)
