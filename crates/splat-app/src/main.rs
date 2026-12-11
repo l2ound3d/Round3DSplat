@@ -1,5 +1,7 @@
 //! Round3DSplat — egui-native desktop shell.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use eframe::egui;
 use splat_core::{ProjectManifest, TrainPreset};
 use splat_export::ExportFormat;
@@ -97,11 +99,10 @@ impl eframe::App for Round3DSplatApp {
                 ui.heading("Jobs");
                 ui.label(format!("Queued / tracked: {}", self.jobs.jobs.len()));
                 if ui.button("Enqueue train (stub)").clicked() {
-                    let id = format!("train-{}", self.jobs.jobs.len() + 1);
-                    self.jobs.enqueue_train(id, self.project.trainer);
+                    let id = self.jobs.enqueue_train(self.project.trainer);
                     self.status = format!(
-                        "Enqueued stub train job with {:?}.",
-                        self.project.trainer
+                        "Enqueued stub train job {} with {:?}.",
+                        id.0, self.project.trainer
                     );
                 }
             });

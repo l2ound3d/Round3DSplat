@@ -45,6 +45,7 @@ pub enum JobState {
 #[derive(Debug, Default)]
 pub struct JobSupervisor {
     pub jobs: Vec<JobStatus>,
+    next_job_seq: u64,
 }
 
 impl JobSupervisor {
@@ -52,9 +53,15 @@ impl JobSupervisor {
         Self::default()
     }
 
+    /// Allocate the next monotonic job id (`train-1`, `train-2`, …).
+    fn alloc_train_id(&mut self) -> JobId {
+        self.next_job_seq = self.next_job_seq.saturating_add(1);
+        JobId(format!("train-{}", self.next_job_seq))
+    }
+
     /// Future: enqueue a train job and spawn the worker subprocess.
-    pub fn enqueue_train(&mut self, id: impl Into<String>, trainer: TrainerKind) -> JobId {
-        let id = JobId(id.into());
+    pub fn enqueue_train(&mut self, trainer: TrainerKind) -> JobId {
+        let id = self.alloc_train_id();
         tracing::info!(job_id = %id.0, ?trainer, "enqueue train (stub)");
         self.jobs.push(JobStatus {
             id: id.clone(),
@@ -68,5 +75,23 @@ impl JobSupervisor {
     /// Future: job working directory for artifacts / progress.json.
     pub fn job_dir_hint(root: impl Into<PathBuf>, id: &JobId) -> PathBuf {
         root.into().join("jobs").join(&id.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn train_ids_are_monotonic_and_unique() {
+        let mut supervisor = JobSupervisor::new();
+        let a = supervisor.enqueue_train(TrainerKind::GsplatMcmc);
+        let b = supervisor.enqueue_train(TrainerKind::BrushFast);
+        let c = supervisor.enqueue_train(TrainerKind::GsplatMcmc);
+        assert_eq!(a.0, "train-1");
+        assert_eq!(b.0, "train-2");
+        assert_eq!(c.0, "train-3");
+        assert_ne!(a, b);
+        assert_ne!(b, c);
     }
 }

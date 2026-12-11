@@ -65,6 +65,12 @@ impl ProjectManifest {
     pub fn load(path: &Path) -> Result<Self, CoreError> {
         let data = std::fs::read_to_string(path)?;
         let manifest: Self = serde_json::from_str(&data)?;
+        if manifest.version != Self::CURRENT_VERSION {
+            return Err(CoreError::UnsupportedVersion {
+                found: manifest.version,
+                expected: Self::CURRENT_VERSION,
+            });
+        }
         Ok(manifest)
     }
 
@@ -84,6 +90,8 @@ pub enum CoreError {
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("unsupported project manifest version {found} (expected {expected})")]
+    UnsupportedVersion { found: u32, expected: u32 },
 }
 
 #[cfg(test)]
@@ -96,5 +104,46 @@ mod tests {
             TrainPreset::Quality.default_trainer(),
             TrainerKind::GsplatMcmc
         );
+    }
+
+    #[test]
+    fn load_rejects_unsupported_version() {
+        let dir =
+            std::env::temp_dir().join(format!("round3dsplat-manifest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("project.json");
+
+        let mut manifest = ProjectManifest::new("demo", TrainPreset::Fast);
+        manifest.version = ProjectManifest::CURRENT_VERSION + 1;
+        // Bypass save() version rules — write raw JSON with bumped version.
+        std::fs::write(&path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+
+        match ProjectManifest::load(&path) {
+            Err(CoreError::UnsupportedVersion { found, expected }) => {
+                assert_eq!(found, ProjectManifest::CURRENT_VERSION + 1);
+                assert_eq!(expected, ProjectManifest::CURRENT_VERSION);
+            }
+            other => panic!("expected UnsupportedVersion, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_accepts_current_version() {
+        let dir =
+            std::env::temp_dir().join(format!("round3dsplat-manifest-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("project.json");
+
+        let manifest = ProjectManifest::new("demo", TrainPreset::Quality);
+        manifest.save(&path).unwrap();
+        let loaded = ProjectManifest::load(&path).unwrap();
+        assert_eq!(loaded.version, ProjectManifest::CURRENT_VERSION);
+        assert_eq!(loaded.name, "demo");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

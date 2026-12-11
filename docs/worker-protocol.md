@@ -10,7 +10,7 @@ Contract between the Round3DSplat **Rust supervisor** (`splat-jobs`) and the fut
 - One heavy GPU job at a time (supervisor GPU lock — later).
 - Progress is **JSONL on stdout**; free-form logs on stderr.
 - Artifacts and optional `progress.json` / preview images live under the **job directory** on disk.
-- Cancel = kill the worker process tree; leave partial checkpoints.
+- Cancel = kill the **entire worker process tree**; leave partial checkpoints.
 
 ## Process model
 
@@ -42,6 +42,7 @@ Each stdout line is one JSON object with a `type` discriminant.
 | `log` | `level`, `message` | Structured log (optional; stderr still OK) |
 | `done` | `success`, `outputs[]?`, `message?` | Terminal success/fail summary |
 | `error` | `message`, `retriable?` | Fatal or soft error before `done` |
+| *(other / missing)* | mapped to `Unknown` | Forward-compatible; do **not** fail the stream |
 
 ### Examples
 
@@ -54,12 +55,23 @@ Each stdout line is one JSON object with a `type` discriminant.
 
 ## Supervisor → worker (stdin, future)
 
-JSONL commands (optional for MVP; cancel may be OS signal only):
+JSONL commands (optional for MVP; cancel may be OS signal / process-tree kill only):
 
 | `type` | Meaning |
 | --- | --- |
 | `cancel` | Cooperative shutdown |
 | `snapshot_preview` | Write a preview ASAP |
+
+## Cancel / process-tree kill (Windows)
+
+Python gsplat workers often spawn CUDA child processes. Killing only the parent leaves orphans holding the GPU.
+
+On **Windows**, the supervisor must tear down the **whole tree**:
+
+1. **Preferred:** create the worker inside a [Job Object](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects) with `KILL_ON_JOB_CLOSE` (or equivalent) so closing/terminating the job kills all assigned children.
+2. **Fallback:** `taskkill /PID <root_pid> /T /F` (`/T` = tree kill).
+
+Unix supervisors should use a process group / `kill(-pgid, SIGKILL)` analog. Always leave partial checkpoints on disk after cancel.
 
 ## Job directory layout (sketch)
 
@@ -74,4 +86,9 @@ jobs/<job-id>/
 
 ## Parsing
 
-Use `splat_jobs::parse_event_line` for one line. Ignore blank lines; treat invalid JSON as a log warning and keep reading until process exit.
+Use `splat_jobs::parse_event_line` for one line:
+
+- **Blank / whitespace-only** → `ParsedLine::Blank` (skip; not an error).
+- **Known `type`** → typed `WorkerEvent` variant.
+- **Unknown or missing `type`** → `WorkerEvent::Unknown` (keep reading the stream).
+- **Invalid JSON** → parse error; log a warning and keep reading until process exit.

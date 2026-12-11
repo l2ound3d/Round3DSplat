@@ -20,6 +20,9 @@ Thumbs.db
 __pycache__/
 *.pyc
 .python-version
+runtime/
+python/
+dist/
 
 # Job / training artifacts
 /jobs/
