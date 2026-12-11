@@ -1,6 +1,7 @@
-//! Media ingest stubs (ffmpeg frame extract later).
+//! Video/still ingest and ffmpeg frame extraction.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FramePolicy {
@@ -18,17 +19,185 @@ impl Default for FramePolicy {
 
 #[derive(Debug, thiserror::Error)]
 pub enum MediaError {
-    #[error("ffmpeg extract not implemented yet")]
-    NotImplemented,
+    #[error("ffmpeg failed: {0}")]
+    Ffmpeg(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("not a supported media path: {0}")]
+    Unsupported(PathBuf),
 }
 
-/// Extract frames from a video into `out_dir` — stub.
+const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mov", "mkv", "avi", "webm", "m4v", "wmv", "ts", "m2ts", "mpg", "mpeg",
+];
+
+const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "tif", "tiff", "webp", "bmp"];
+
+pub fn is_video_path(path: &Path) -> bool {
+    ext_in(path, VIDEO_EXTENSIONS)
+}
+
+pub fn is_image_path(path: &Path) -> bool {
+    ext_in(path, IMAGE_EXTENSIONS)
+}
+
+fn ext_in(path: &Path, exts: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
+        .unwrap_or(false)
+}
+
+/// Build ffmpeg argv (without the binary) for frame extraction.
+///
+/// Output pattern: `<out_dir>/frame_%06d.jpg`
+pub fn build_extract_args(video: &Path, out_dir: &Path, policy: FramePolicy) -> Vec<String> {
+    let pattern = out_dir.join("frame_%06d.jpg");
+    let mut args = vec!["-y".into(), "-i".into(), video.display().to_string()];
+    match policy {
+        FramePolicy::FixedFps { fps } => {
+            args.push("-vf".into());
+            args.push(format!("fps={fps}"));
+        }
+        FramePolicy::SceneDetect { max_fps } => {
+            // Conservative scene-detect expression with fps cap; may over-extract
+            // on noisy video — callers can switch to FixedFps.
+            args.push("-vf".into());
+            args.push(format!("select='gt(scene,0.3)',fps={max_fps}"));
+            args.push("-vsync".into());
+            args.push("vfr".into());
+        }
+    }
+    args.push("-q:v".into());
+    args.push("2".into());
+    args.push(pattern.display().to_string());
+    args
+}
+
+/// Run ffmpeg to extract frames. Returns sorted frame paths.
 pub fn extract_frames(
-    _video: impl AsRef<Path>,
-    _out_dir: impl AsRef<Path>,
-    _policy: FramePolicy,
+    ffmpeg: &Path,
+    video: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+    policy: FramePolicy,
 ) -> Result<Vec<PathBuf>, MediaError> {
-    Err(MediaError::NotImplemented)
+    let video = video.as_ref();
+    let out_dir = out_dir.as_ref();
+    if !is_video_path(video) {
+        return Err(MediaError::Unsupported(video.to_path_buf()));
+    }
+    std::fs::create_dir_all(out_dir)?;
+    let args = build_extract_args(video, out_dir, policy);
+    let status = Command::new(ffmpeg)
+        .args(&args)
+        .status()
+        .map_err(|e| MediaError::Ffmpeg(format!("spawn {}: {e}", ffmpeg.display())))?;
+    if !status.success() {
+        return Err(MediaError::Ffmpeg(format!(
+            "exit {status} ({})",
+            ffmpeg.display()
+        )));
+    }
+    list_frames(out_dir)
+}
+
+/// Copy or link still images into `out_dir` (sorted by name).
+pub fn import_stills(
+    sources: &[PathBuf],
+    out_dir: impl AsRef<Path>,
+) -> Result<Vec<PathBuf>, MediaError> {
+    let out_dir = out_dir.as_ref();
+    std::fs::create_dir_all(out_dir)?;
+    let mut images: Vec<&PathBuf> = sources.iter().filter(|p| is_image_path(p)).collect();
+    images.sort();
+    let mut out = Vec::with_capacity(images.len());
+    for (i, src) in images.into_iter().enumerate() {
+        let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("jpg");
+        let dest = out_dir.join(format!("frame_{i:06}.{ext}"));
+        std::fs::copy(src, &dest)?;
+        out.push(dest);
+    }
+    Ok(out)
+}
+
+/// Import a single media path: video → extract; image → copy; directory → copy images.
+pub fn ingest_media(
+    ffmpeg: &Path,
+    input: &Path,
+    frames_dir: &Path,
+    policy: FramePolicy,
+) -> Result<Vec<PathBuf>, MediaError> {
+    if input.is_dir() {
+        let mut sources = Vec::new();
+        for entry in std::fs::read_dir(input)? {
+            let path = entry?.path();
+            if is_image_path(&path) {
+                sources.push(path);
+            }
+        }
+        return import_stills(&sources, frames_dir);
+    }
+    if is_video_path(input) {
+        return extract_frames(ffmpeg, input, frames_dir, policy);
+    }
+    if is_image_path(input) {
+        return import_stills(&[input.to_path_buf()], frames_dir);
+    }
+    Err(MediaError::Unsupported(input.to_path_buf()))
+}
+
+pub fn list_frames(dir: &Path) -> Result<Vec<PathBuf>, MediaError> {
+    let mut frames = Vec::new();
+    if !dir.exists() {
+        return Ok(frames);
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if is_image_path(&path) {
+            frames.push(path);
+        }
+    }
+    frames.sort();
+    Ok(frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_fps_args_include_fps_filter_and_pattern() {
+        let args = build_extract_args(
+            Path::new("clip.mp4"),
+            Path::new("/tmp/frames"),
+            FramePolicy::FixedFps { fps: 3 },
+        );
+        assert!(args.windows(2).any(|w| w[0] == "-vf" && w[1] == "fps=3"));
+        assert_eq!(args[0], "-y");
+        assert!(args.iter().any(|a| a.ends_with("frame_%06d.jpg")));
+        assert!(args.contains(&"clip.mp4".to_string()));
+    }
+
+    #[test]
+    fn scene_detect_args_include_select_filter() {
+        let args = build_extract_args(
+            Path::new("a.mov"),
+            Path::new("out"),
+            FramePolicy::SceneDetect { max_fps: 5 },
+        );
+        let vf = args
+            .windows(2)
+            .find(|w| w[0] == "-vf")
+            .map(|w| w[1].as_str())
+            .unwrap();
+        assert!(vf.contains("scene"));
+        assert!(vf.contains("fps=5"));
+    }
+
+    #[test]
+    fn video_extension_detection() {
+        assert!(is_video_path(Path::new("x.MP4")));
+        assert!(!is_video_path(Path::new("x.jpg")));
+        assert!(is_image_path(Path::new("x.PNG")));
+    }
 }

@@ -7,6 +7,7 @@ members = [
     "crates/splat-viewer",
     "crates/splat-media",
     "crates/splat-export",
+    "crates/splat-sfm",
 ]
 
 [workspace.package]
@@ -17,6 +18,7 @@ repository = "https://github.com/l2ound3d/Round3DSplat"
 
 [workspace.dependencies]
 anyhow = "1"
+clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -34,3 +36,4 @@ splat-jobs = { path = "crates/splat-jobs" }
 splat-viewer = { path = "crates/splat-viewer" }
 splat-media = { path = "crates/splat-media" }
 splat-export = { path = "crates/splat-export" }
+splat-sfm = { path = "crates/splat-sfm" }

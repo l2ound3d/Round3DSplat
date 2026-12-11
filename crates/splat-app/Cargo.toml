@@ -10,13 +10,22 @@ repository.workspace = true
 name = "splat-app"
 path = "src/main.rs"
 
+[features]
+default = []
+# Opt-in compile flag documenting GPU train support; runtime still requires
+# ROUND3DSPLAT_ALLOW_GPU / --allow-gpu. Cloud CI keeps this off.
+gpu-train = []
+
 [dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
 splat-core = { workspace = true }
 splat-export = { workspace = true }
 splat-jobs = { workspace = true }
 splat-media = { workspace = true }
+splat-sfm = { workspace = true }
 splat-viewer = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
