@@ -169,8 +169,9 @@ def find_simple_trainer() -> Path:
     except Exception:
         pass
     for cand in candidates:
-        if cand.is_file():
-            return cand
+        resolved = cand.expanduser().resolve()
+        if resolved.is_file():
+            return resolved
     raise RuntimeError(_SIMPLE_TRAINER_SETUP)
 
 
@@ -225,7 +226,16 @@ def ensure_colmap_txt_sparse(data_dir: Path) -> Path:
             "--output_type",
             "TXT",
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        run_kw: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if os.name == "nt":
+            # Avoid flashing a console window when the GUI/CLI hosts the worker.
+            run_kw["creationflags"] = subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
+        proc = subprocess.run(cmd, **run_kw)
         if proc.returncode != 0:
             raise RuntimeError(
                 "COLMAP model_converter to TXT failed "
@@ -263,17 +273,63 @@ def ensure_downsampled_images(data_dir: Path, factor: int) -> None:
         out.save(dst / path.name)
 
 
+def _final_step_ply_name(max_steps: int) -> str:
+    """simple_trainer writes `point_cloud_{step}.ply` at step == max_steps - 1."""
+    return f"point_cloud_{max_steps - 1}.ply"
+
+
+def _ply_written_after(path: Path, train_start: float) -> bool:
+    """True if PLY mtime is from this run (1s slack for coarse FS timestamps)."""
+    try:
+        return path.stat().st_mtime + 1.0 >= train_start
+    except OSError:
+        return False
+
+
+def select_train_ply(
+    output_dir: Path,
+    *,
+    max_steps: int,
+    train_start: float,
+    exit_code: int,
+) -> Path:
+    """Pick the PLY to export after simple_trainer exits.
+
+    Exit 0: newest ``*.ply`` written during this run.
+    Nonzero: only accept the final-step PLY (`point_cloud_{max_steps-1}.ply`)
+    written after ``train_start`` — never a stale artifact from an earlier run.
+    """
+    written = [
+        p
+        for p in output_dir.rglob("*.ply")
+        if p.is_file() and _ply_written_after(p, train_start)
+    ]
+    if exit_code == 0:
+        if not written:
+            raise RuntimeError(f"no PLY produced under {output_dir}")
+        return max(written, key=lambda p: p.stat().st_mtime)
+
+    final_name = _final_step_ply_name(max_steps)
+    finals = [p for p in written if p.name == final_name]
+    if not finals:
+        raise RuntimeError(
+            f"simple_trainer exited {exit_code}; refusing non-final/stale PLY "
+            f"(need {final_name} written after train start under {output_dir})"
+        )
+    return max(finals, key=lambda p: p.stat().st_mtime)
+
+
 def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = None) -> list[str]:
     """Build argv after the Python interpreter for gsplat simple_trainer.py."""
     settings = config.get("settings") or {}
-    data_dir = Path(config["data_dir"])
-    output_dir = Path(config["output_dir"])
+    data_dir = Path(config["data_dir"]).expanduser().resolve()
+    output_dir = Path(config["output_dir"]).expanduser().resolve()
     cap_max = int(settings.get("cap_max") or 2_000_000)
     max_steps = _env_int("ROUND3DSPLAT_MAX_STEPS", int(settings.get("max_steps") or 30_000))
     data_factor = _env_int("ROUND3DSPLAT_DATA_FACTOR", 1)
     antialiased = bool(settings.get("antialiased", True))
     sub = strategy_subcommand(settings)
-    script = trainer if trainer is not None else find_simple_trainer()
+    script = (trainer if trainer is not None else find_simple_trainer()).expanduser().resolve()
 
     # Skip prep when data_dir is a stub (unit tests) or not yet materialized.
     if (data_dir / "sparse").exists() or (data_dir / "images").exists():
@@ -284,6 +340,7 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
         str(script),
         sub,
         "--disable_viewer",
+        "--disable_video",
         "--save_ply",
         "--ply_steps",
         str(max_steps),
@@ -317,8 +374,15 @@ def real_train(config: dict[str, Any]) -> Path:
     Imports torch/gsplat only when called so dry-run works without CUDA.
     """
     settings = config.get("settings") or {}
-    output_dir = Path(config["output_dir"])
-    result_ply = Path(config["result_ply"])
+    output_dir = Path(config["output_dir"]).expanduser().resolve()
+    result_ply = Path(config["result_ply"]).expanduser().resolve()
+    # Keep config paths absolute so argv / spawn stay valid after cwd=examples/.
+    config = {
+        **config,
+        "data_dir": str(Path(config["data_dir"]).expanduser().resolve()),
+        "output_dir": str(output_dir),
+        "result_ply": str(result_ply),
+    }
     output_dir.mkdir(parents=True, exist_ok=True)
 
     try:
@@ -329,8 +393,8 @@ def real_train(config: dict[str, Any]) -> Path:
             "Use --dry-run or install cu128 torch + gsplat (see docs/windows-mvp-train.md)."
         ) from exc
 
-    max_steps = int(settings.get("max_steps") or 30_000)
-    trainer = find_simple_trainer()
+    max_steps = _env_int("ROUND3DSPLAT_MAX_STEPS", int(settings.get("max_steps") or 30_000))
+    trainer = find_simple_trainer().expanduser().resolve()
     argv = build_simple_trainer_argv(config, trainer=trainer)
 
     emit_progress(
@@ -354,7 +418,8 @@ def real_train(config: dict[str, Any]) -> Path:
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
     # simple_trainer imports `datasets.*` relative to the examples/ directory.
-    examples_dir = trainer.parent
+    examples_dir = trainer.parent.resolve()
+    train_start = time.time()
     proc = subprocess.Popen(
         [sys.executable, *argv],
         cwd=str(examples_dir),
@@ -371,21 +436,23 @@ def real_train(config: dict[str, Any]) -> Path:
         if "step" in line.lower() or "iter" in line.lower():
             emit_progress(message=line.strip()[:200])
     code = proc.wait()
-    candidates = list(output_dir.rglob("*.ply"))
-    # Traj render can fail on tiny captures after PLY/eval succeed — accept PLY.
-    if code != 0 and not candidates:
-        raise RuntimeError(f"simple_trainer exited {code}")
-    if not candidates:
-        raise RuntimeError(f"no PLY produced under {output_dir}")
+    src = select_train_ply(
+        output_dir,
+        max_steps=max_steps,
+        train_start=train_start,
+        exit_code=code,
+    )
     if code != 0:
         emit(
             {
                 "type": "log",
                 "level": "warning",
-                "message": f"simple_trainer exited {code} but PLY exists; continuing export",
+                "message": (
+                    f"simple_trainer exited {code}; accepting final-step PLY "
+                    f"{src.name} written during this run"
+                ),
             }
         )
-    src = max(candidates, key=lambda p: p.stat().st_mtime)
     result_ply.parent.mkdir(parents=True, exist_ok=True)
     result_ply.write_bytes(src.read_bytes())
     emit_progress(fraction=1.0, iter_=max_steps, max_iter=max_steps, message="export ply")
