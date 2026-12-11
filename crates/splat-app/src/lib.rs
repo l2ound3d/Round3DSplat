@@ -7,7 +7,7 @@ use splat_jobs::{
     WorkerProgress,
 };
 use splat_media::FramePolicy;
-use splat_sfm::ColmapPlan;
+use splat_sfm::{ColmapPlan, MapperMode};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
@@ -22,6 +22,8 @@ pub struct PipelineCliArgs {
     pub python: Option<PathBuf>,
     pub fps: u32,
     pub hide_console: bool,
+    /// SfM mapper selection (Auto = global with incremental fallback).
+    pub mapper: MapperMode,
 }
 
 /// Resolve runtime tools. Python never comes from bare PATH (avoids Hermes / Store stubs).
@@ -60,7 +62,7 @@ pub fn run_pipeline(
         dry_run: args.dry_run,
         allow_gpu: args.allow_gpu || cfg!(feature = "gpu-train"),
         frame_policy: FramePolicy::FixedFps { fps: args.fps },
-        colmap_plan: ColmapPlan::default(),
+        colmap_plan: ColmapPlan::from_mode(args.mapper),
         worker_dir: args.worker_dir.clone(),
         hide_console: args.hide_console,
     };
@@ -109,10 +111,12 @@ pub fn spawn_pipeline_thread(
                     })
                     .unwrap_or_default();
                 Ok(format!(
-                    "Pipeline {} — frames={} ply={:?} dry_run={}{progress}",
+                    "Pipeline {} — frames={} ply={:?} spz={:?} mapper={:?} dry_run={}{progress}",
                     r.job_id.0,
                     r.frames.len(),
                     r.ply,
+                    r.spz,
+                    r.mapper_used,
                     r.dry_run
                 ))
             }
@@ -144,7 +148,7 @@ fn run_mvp_pipeline_with_cancel_and_progress(
         dry_run: args.dry_run,
         allow_gpu: args.allow_gpu || cfg!(feature = "gpu-train"),
         frame_policy: FramePolicy::FixedFps { fps: args.fps },
-        colmap_plan: ColmapPlan::default(),
+        colmap_plan: ColmapPlan::from_mode(args.mapper),
         worker_dir: args.worker_dir.clone(),
         hide_console: args.hide_console,
     };

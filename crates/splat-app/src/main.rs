@@ -11,6 +11,7 @@ use splat_core::{ProjectManifest, TrainPreset};
 use splat_export::ExportFormat;
 use splat_jobs::{CancelToken, JobSupervisor};
 use splat_media::FramePolicy;
+use splat_sfm::MapperMode;
 use splat_viewer::{
     drawn_splat_count, estimate_psnr_from_loss, init_viewport_gpu, load_splat, paint_viewport,
     OrbitCamera, SplatScene, TrainHud, ViewQuality, ViewportGpu,
@@ -54,6 +55,7 @@ struct Round3DSplatApp {
     camera: OrbitCamera,
     frame_policy: FramePolicy,
     export_format: ExportFormat,
+    mapper_mode: MapperMode,
     status: String,
     input_path: String,
     project_root: String,
@@ -107,6 +109,7 @@ impl Round3DSplatApp {
             camera: OrbitCamera::default(),
             frame_policy: FramePolicy::default(),
             export_format: ExportFormat::Ply,
+            mapper_mode: MapperMode::Auto,
             status: "Drop media or a .ply — LMB orbit, MMB/RMB pan, scroll zoom.".into(),
             input_path: String::new(),
             project_root: String::new(),
@@ -319,6 +322,63 @@ impl eframe::App for Round3DSplatApp {
                         egui::RichText::new(self.project.preset.train_settings().documentation())
                             .small()
                             .weak(),
+                    );
+
+                    ui.add_space(10.0);
+                    ui.heading("SfM mapper");
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(self.mapper_mode == MapperMode::Auto, "Auto")
+                            .clicked()
+                        {
+                            self.mapper_mode = MapperMode::Auto;
+                        }
+                        if ui
+                            .selectable_label(self.mapper_mode == MapperMode::Global, "Global")
+                            .clicked()
+                        {
+                            self.mapper_mode = MapperMode::Global;
+                        }
+                        if ui
+                            .selectable_label(
+                                self.mapper_mode == MapperMode::Incremental,
+                                "Incremental",
+                            )
+                            .clicked()
+                        {
+                            self.mapper_mode = MapperMode::Incremental;
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            "Auto prefers COLMAP global_mapper (GLOMAP) with incremental fallback.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+
+                    ui.add_space(10.0);
+                    ui.heading("Export");
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(self.export_format == ExportFormat::Ply, "PLY")
+                            .clicked()
+                        {
+                            self.export_format = ExportFormat::Ply;
+                        }
+                        if ui
+                            .selectable_label(self.export_format == ExportFormat::SpzV3, "SPZ v3")
+                            .clicked()
+                        {
+                            self.export_format = ExportFormat::SpzV3;
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            "Pipeline always writes PLY; SPZ v3 is also written beside it.",
+                        )
+                        .small()
+                        .weak(),
                     );
 
                     ui.add_space(10.0);
@@ -757,6 +817,7 @@ impl Round3DSplatApp {
                 FramePolicy::SceneDetect { max_fps } => max_fps,
             },
             hide_console: true,
+            mapper: self.mapper_mode,
         };
         // Seed a job row the UI list can update with live progress.
         let _id = self.jobs.enqueue_train(self.project.trainer);

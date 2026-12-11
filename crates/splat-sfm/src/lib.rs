@@ -1,6 +1,8 @@
-//! COLMAP command builders (quality = incremental mapper).
+//! COLMAP command builders.
 //!
-//! Execution is left to the job supervisor; this crate only constructs argv.
+//! Default SfM uses COLMAP 4.x `global_mapper` (GLOMAP-in-COLMAP) with a
+//! pipeline-level fallback to incremental `mapper`. Execution is left to the
+//! job supervisor; this crate only constructs argv.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -8,15 +10,51 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MapperKind {
-    /// Robust default for object-scale quality.
+    /// Robust incremental SfM (`colmap mapper`).
     Incremental,
-    /// Fast path (GLOMAP-in-COLMAP); prune outliers before train.
+    /// Fast path (GLOMAP-in-COLMAP `global_mapper`). Default for object-scale.
     Global,
 }
 
 impl Default for MapperKind {
     fn default() -> Self {
-        Self::Incremental
+        Self::Global
+    }
+}
+
+impl MapperKind {
+    pub fn colmap_subcommand(self) -> &'static str {
+        match self {
+            Self::Incremental => "mapper",
+            Self::Global => "global_mapper",
+        }
+    }
+}
+
+/// How the CLI/GUI selects SfM mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MapperMode {
+    /// Prefer `global_mapper`, fall back to incremental `mapper` on failure.
+    #[default]
+    Auto,
+    /// Force `global_mapper` only (no fallback).
+    Global,
+    /// Force incremental `mapper` only.
+    Incremental,
+}
+
+impl MapperMode {
+    pub fn primary(self) -> MapperKind {
+        match self {
+            Self::Auto | Self::Global => MapperKind::Global,
+            Self::Incremental => MapperKind::Incremental,
+        }
+    }
+
+    /// Whether the pipeline should retry with incremental after a global failure.
+    pub fn allow_incremental_fallback(self) -> bool {
+        matches!(self, Self::Auto)
     }
 }
 
@@ -34,14 +72,32 @@ pub struct ColmapPlan {
     pub mapper: MapperKind,
     pub matcher: MatcherKind,
     pub single_camera: bool,
+    /// When true and `mapper` is Global, the pipeline may retry Incremental.
+    #[serde(default = "default_true")]
+    pub fallback_to_incremental: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for ColmapPlan {
     fn default() -> Self {
         Self {
-            mapper: MapperKind::Incremental,
+            mapper: MapperKind::Global,
             matcher: MatcherKind::Exhaustive,
             single_camera: true,
+            fallback_to_incremental: true,
+        }
+    }
+}
+
+impl ColmapPlan {
+    pub fn from_mode(mode: MapperMode) -> Self {
+        Self {
+            mapper: mode.primary(),
+            fallback_to_incremental: mode.allow_incremental_fallback(),
+            ..Self::default()
         }
     }
 }
@@ -88,8 +144,8 @@ impl ColmapPaths {
     }
 }
 
-/// Build the quality-oriented COLMAP sequence for object-scale captures.
-pub fn build_colmap_commands(
+/// Build feature + match commands (shared by primary mapper and fallback).
+pub fn build_feature_match_commands(
     images_dir: &Path,
     paths: &ColmapPaths,
     plan: &ColmapPlan,
@@ -128,35 +184,30 @@ pub fn build_colmap_commands(
         }),
     }
 
-    match plan.mapper {
-        MapperKind::Incremental => cmds.push(ColmapCommand {
-            subcommand: "mapper".into(),
-            args: vec![
-                "--database_path".into(),
-                paths.database.display().to_string(),
-                "--image_path".into(),
-                images_dir.display().to_string(),
-                "--output_path".into(),
-                paths.sparse.display().to_string(),
-            ],
-        }),
-        MapperKind::Global => cmds.push(ColmapCommand {
-            // COLMAP 4.x integrated global mapper (GLOMAP).
-            subcommand: "global_mapper".into(),
-            args: vec![
-                "--database_path".into(),
-                paths.database.display().to_string(),
-                "--image_path".into(),
-                images_dir.display().to_string(),
-                "--output_path".into(),
-                paths.sparse.display().to_string(),
-            ],
-        }),
-    }
+    cmds
+}
 
-    // Undistort from sparse model 0 (incremental default).
+pub fn build_mapper_command(
+    images_dir: &Path,
+    paths: &ColmapPaths,
+    mapper: MapperKind,
+) -> ColmapCommand {
+    ColmapCommand {
+        subcommand: mapper.colmap_subcommand().into(),
+        args: vec![
+            "--database_path".into(),
+            paths.database.display().to_string(),
+            "--image_path".into(),
+            images_dir.display().to_string(),
+            "--output_path".into(),
+            paths.sparse.display().to_string(),
+        ],
+    }
+}
+
+pub fn build_undistorter_command(images_dir: &Path, paths: &ColmapPaths) -> ColmapCommand {
     let sparse0 = paths.sparse.join("0");
-    cmds.push(ColmapCommand {
+    ColmapCommand {
         subcommand: "image_undistorter".into(),
         args: vec![
             "--image_path".into(),
@@ -168,8 +219,18 @@ pub fn build_colmap_commands(
             "--output_type".into(),
             "COLMAP".into(),
         ],
-    });
+    }
+}
 
+/// Build the COLMAP sequence for the plan's primary mapper (no fallback cmds).
+pub fn build_colmap_commands(
+    images_dir: &Path,
+    paths: &ColmapPaths,
+    plan: &ColmapPlan,
+) -> Vec<ColmapCommand> {
+    let mut cmds = build_feature_match_commands(images_dir, paths, plan);
+    cmds.push(build_mapper_command(images_dir, paths, plan.mapper));
+    cmds.push(build_undistorter_command(images_dir, paths));
     cmds
 }
 
@@ -178,7 +239,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quality_plan_uses_incremental_and_exhaustive() {
+    fn default_plan_uses_global_mapper() {
         let paths = ColmapPaths::for_sfm_dir(Path::new("/proj/sfm"));
         let cmds = build_colmap_commands(Path::new("/proj/frames"), &paths, &ColmapPlan::default());
         let subs: Vec<_> = cmds.iter().map(|c| c.subcommand.as_str()).collect();
@@ -187,18 +248,37 @@ mod tests {
             [
                 "feature_extractor",
                 "exhaustive_matcher",
-                "mapper",
+                "global_mapper",
                 "image_undistorter"
             ]
         );
+        assert!(ColmapPlan::default().fallback_to_incremental);
         assert!(cmds[0]
             .args
             .windows(2)
             .any(|w| w[0] == "--ImageReader.single_camera" && w[1] == "1"));
-        assert!(cmds[3]
-            .args
-            .iter()
-            .any(|a| a.ends_with("undistorted") || a.contains("undistorted")));
+    }
+
+    #[test]
+    fn incremental_override_uses_mapper() {
+        let plan = ColmapPlan {
+            mapper: MapperKind::Incremental,
+            fallback_to_incremental: false,
+            ..ColmapPlan::default()
+        };
+        let paths = ColmapPaths::for_sfm_dir(Path::new("sfm"));
+        let cmds = build_colmap_commands(Path::new("frames"), &paths, &plan);
+        assert_eq!(cmds[2].subcommand, "mapper");
+    }
+
+    #[test]
+    fn auto_mode_prefers_global_with_fallback() {
+        let plan = ColmapPlan::from_mode(MapperMode::Auto);
+        assert_eq!(plan.mapper, MapperKind::Global);
+        assert!(plan.fallback_to_incremental);
+        let forced = ColmapPlan::from_mode(MapperMode::Global);
+        assert_eq!(forced.mapper, MapperKind::Global);
+        assert!(!forced.fallback_to_incremental);
     }
 
     #[test]

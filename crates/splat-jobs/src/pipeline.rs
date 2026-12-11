@@ -8,7 +8,10 @@ use crate::{JobId, JobKind, JobState, JobStatus, JobSupervisor};
 use serde::Serialize;
 use splat_core::{preflight_gpu_python, RuntimePaths, TrainPreset, TrainSettings, TrainerKind};
 use splat_media::{ingest_media, FramePolicy};
-use splat_sfm::{build_colmap_commands, ColmapPaths, ColmapPlan, MatcherKind};
+use splat_sfm::{
+    build_feature_match_commands, build_mapper_command, build_undistorter_command, ColmapPaths,
+    ColmapPlan, MapperKind, MatcherKind,
+};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -67,6 +70,10 @@ pub struct PipelineResult {
     pub job_id: JobId,
     pub frames: Vec<PathBuf>,
     pub ply: Option<PathBuf>,
+    /// SPZ v3 written beside the PLY when export succeeds.
+    pub spz: Option<PathBuf>,
+    /// Mapper that produced the sparse model (None on dry-run).
+    pub mapper_used: Option<MapperKind>,
     pub dry_run: bool,
 }
 
@@ -182,6 +189,7 @@ pub fn run_mvp_pipeline_with_hooks(
         }
         check_cancelled(cancel)?;
 
+        let mut mapper_used = None;
         let frames = if req.dry_run {
             fs::write(frames_dir.join("frame_000001.jpg"), b"dry-run")?;
             vec![frames_dir.join("frame_000001.jpg")]
@@ -201,7 +209,7 @@ pub fn run_mvp_pipeline_with_hooks(
                 &job_id,
             )?;
             check_cancelled(cancel)?;
-            run_colmap(
+            mapper_used = Some(run_colmap(
                 paths,
                 &frames_dir,
                 &sfm_dir,
@@ -210,7 +218,7 @@ pub fn run_mvp_pipeline_with_hooks(
                 cancel,
                 supervisor,
                 &job_id,
-            )?;
+            )?);
             frames
         };
 
@@ -270,10 +278,22 @@ pub fn run_mvp_pipeline_with_hooks(
             .filter(|p| p.exists())
             .or_else(|| result_ply.exists().then_some(result_ply));
 
+        let spz = ply
+            .as_ref()
+            .and_then(|p| match splat_export::export_spz_beside_ply(p) {
+                Ok(path) => Some(path),
+                Err(err) => {
+                    tracing::warn!(error = %err, ply = %p.display(), "SPZ v3 export failed");
+                    None
+                }
+            });
+
         Ok(PipelineResult {
             job_id: job_id.clone(),
             frames,
             ply,
+            spz,
+            mapper_used,
             dry_run: config.dry_run,
         })
     })();
@@ -382,6 +402,34 @@ fn ingest_media_cancellable(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_colmap_cmd(
+    paths: &RuntimePaths,
+    cmd: &splat_sfm::ColmapCommand,
+    hide_console: bool,
+    cancel: Option<&CancelToken>,
+    supervisor: &mut JobSupervisor,
+    job_id: &JobId,
+) -> Result<(), PipelineError> {
+    check_cancelled(cancel)?;
+    let mut command = Command::new(&paths.colmap);
+    command.args(cmd.argv());
+    apply_hide_console(&mut command, hide_console);
+    let mut child = command
+        .spawn()
+        .map_err(|e| PipelineError::Command(format!("colmap {}: {e}", cmd.subcommand)))?;
+    supervisor.set_child_pid(job_id, Some(child.id()));
+    let status = wait_child_cancellable(&mut child, cancel)?;
+    supervisor.clear_child_pid(job_id);
+    if !status.success() {
+        return Err(PipelineError::Command(format!(
+            "colmap {} exited with {status}",
+            cmd.subcommand
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_colmap(
     paths: &RuntimePaths,
     frames_dir: &Path,
@@ -391,29 +439,53 @@ fn run_colmap(
     cancel: Option<&CancelToken>,
     supervisor: &mut JobSupervisor,
     job_id: &JobId,
-) -> Result<(), PipelineError> {
+) -> Result<MapperKind, PipelineError> {
     let colmap_paths = ColmapPaths::for_sfm_dir(sfm_dir);
     fs::create_dir_all(&colmap_paths.sparse)?;
-    let cmds = build_colmap_commands(frames_dir, &colmap_paths, plan);
-    for cmd in cmds {
-        check_cancelled(cancel)?;
-        let mut command = Command::new(&paths.colmap);
-        command.args(cmd.argv());
-        apply_hide_console(&mut command, hide_console);
-        let mut child = command
-            .spawn()
-            .map_err(|e| PipelineError::Command(format!("colmap {}: {e}", cmd.subcommand)))?;
-        supervisor.set_child_pid(job_id, Some(child.id()));
-        let status = wait_child_cancellable(&mut child, cancel)?;
-        supervisor.clear_child_pid(job_id);
-        if !status.success() {
-            return Err(PipelineError::Command(format!(
-                "colmap {} exited with {status}",
-                cmd.subcommand
-            )));
-        }
+
+    for cmd in build_feature_match_commands(frames_dir, &colmap_paths, plan) {
+        run_colmap_cmd(paths, &cmd, hide_console, cancel, supervisor, job_id)?;
     }
-    Ok(())
+
+    let primary = plan.mapper;
+    let primary_cmd = build_mapper_command(frames_dir, &colmap_paths, primary);
+    let mapper_used = match run_colmap_cmd(
+        paths,
+        &primary_cmd,
+        hide_console,
+        cancel,
+        supervisor,
+        job_id,
+    ) {
+        Ok(()) => primary,
+        Err(err)
+            if primary == MapperKind::Global
+                && plan.fallback_to_incremental
+                && !matches!(err, PipelineError::Cancelled) =>
+        {
+            tracing::warn!(
+                error = %err,
+                "global_mapper failed; clearing sparse and falling back to incremental mapper"
+            );
+            clear_dir_contents(&colmap_paths.sparse)?;
+            fs::create_dir_all(&colmap_paths.sparse)?;
+            let fallback = build_mapper_command(frames_dir, &colmap_paths, MapperKind::Incremental);
+            run_colmap_cmd(paths, &fallback, hide_console, cancel, supervisor, job_id)?;
+            MapperKind::Incremental
+        }
+        Err(err) => return Err(err),
+    };
+
+    let undistorter = build_undistorter_command(frames_dir, &colmap_paths);
+    run_colmap_cmd(
+        paths,
+        &undistorter,
+        hide_console,
+        cancel,
+        supervisor,
+        job_id,
+    )?;
+    Ok(mapper_used)
 }
 
 fn wait_child_cancellable(
@@ -715,6 +787,10 @@ mod tests {
         assert!(result.dry_run);
         let ply = result.ply.expect("ply path");
         assert!(ply.is_file(), "missing {}", ply.display());
+        let spz = result.spz.expect("spz path");
+        assert!(spz.is_file(), "missing {}", spz.display());
+        assert_eq!(spz.extension().and_then(|e| e.to_str()), Some("spz"));
+        assert!(result.mapper_used.is_none());
         let job = supervisor
             .jobs
             .iter()
