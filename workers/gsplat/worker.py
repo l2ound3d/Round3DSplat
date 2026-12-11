@@ -192,8 +192,6 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
         "--save_ply",
         "--ply_steps",
         str(max_steps),
-        "--strategy.cap-max",
-        str(cap_max),
         "--data_factor",
         "1",
         "--data_dir",
@@ -203,6 +201,9 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
         "--max_steps",
         str(max_steps),
     ]
+    # cap_max is MCMCStrategy-only (--strategy.cap-max); DefaultStrategy has no cap-max.
+    if sub == "mcmc":
+        argv.extend(["--strategy.cap-max", str(cap_max)])
     if sub == "default":
         # Absgrad densification lives on DefaultStrategy only.
         argv.append("--strategy.absgrad")

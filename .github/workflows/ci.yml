@@ -44,3 +44,6 @@ jobs:
 
       - name: cargo test
         run: cargo test --workspace
+
+      - name: gsplat worker argv unit tests
+        run: python -m unittest workers/gsplat/test_worker_argv.py

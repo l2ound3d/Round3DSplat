@@ -72,7 +72,7 @@ class BuildArgvTests(unittest.TestCase):
         )
         self.assertEqual(argv[1], "default")
         self.assertIn("--strategy.absgrad", argv)
-        self.assertEqual(argv[argv.index("--strategy.cap-max") + 1], "500000")
+        self.assertNotIn("--strategy.cap-max", argv)
         self.assertEqual(argv[argv.index("--ply_steps") + 1], "10000")
         self.assertEqual(argv[argv.index("--data_factor") + 1], "1")
         self.assertIn("--disable_viewer", argv)
@@ -185,7 +185,7 @@ class BuildArgvTests(unittest.TestCase):
         argv = captured["args"][0]
         self.assertEqual(argv[2], "default")
         self.assertIn("--strategy.absgrad", argv)
-        self.assertEqual(argv[argv.index("--strategy.cap-max") + 1], "500000")
+        self.assertNotIn("--strategy.cap-max", argv)
 
 
 if __name__ == "__main__":

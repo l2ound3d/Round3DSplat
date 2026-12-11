@@ -116,6 +116,20 @@ fn clear_frame_images(out_dir: &Path) -> Result<(), MediaError> {
     Ok(())
 }
 
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+fn source_lives_in_dir(src: &Path, dir: &Path) -> bool {
+    match src.parent() {
+        Some(parent) => same_dir(parent, dir),
+        None => false,
+    }
+}
+
 /// Copy or link still images into `out_dir` (sorted by name).
 pub fn import_stills(
     sources: &[PathBuf],
@@ -123,9 +137,15 @@ pub fn import_stills(
 ) -> Result<Vec<PathBuf>, MediaError> {
     let out_dir = out_dir.as_ref();
     std::fs::create_dir_all(out_dir)?;
-    clear_frame_images(out_dir)?;
     let mut images: Vec<&PathBuf> = sources.iter().filter(|p| is_image_path(p)).collect();
     images.sort();
+
+    // Never clear when sources already live in out_dir (e.g. input == frames_dir).
+    if images.iter().any(|src| source_lives_in_dir(src, out_dir)) {
+        return list_frames(out_dir);
+    }
+
+    clear_frame_images(out_dir)?;
     let mut out = Vec::with_capacity(images.len());
     for (i, src) in images.into_iter().enumerate() {
         let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("jpg");
@@ -144,6 +164,10 @@ pub fn ingest_media(
     policy: FramePolicy,
 ) -> Result<Vec<PathBuf>, MediaError> {
     if input.is_dir() {
+        // Same folder as frames_dir: reuse existing images; clearing would wipe sources.
+        if same_dir(input, frames_dir) {
+            return list_frames(frames_dir);
+        }
         let mut sources = Vec::new();
         for entry in std::fs::read_dir(input)? {
             let path = entry?.path();
@@ -219,5 +243,28 @@ mod tests {
         assert!(is_video_path(Path::new("x.MP4")));
         assert!(!is_video_path(Path::new("x.jpg")));
         assert!(is_image_path(Path::new("x.PNG")));
+    }
+
+    #[test]
+    fn import_stills_same_dir_does_not_wipe_sources() {
+        let dir = std::env::temp_dir().join(format!("r3d-stills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("shot_a.jpg");
+        let b = dir.join("shot_b.png");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+
+        let frames = import_stills(&[a.clone(), b.clone()], &dir).unwrap();
+        assert!(a.is_file(), "source wiped");
+        assert!(b.is_file(), "source wiped");
+        assert_eq!(frames.len(), 2);
+
+        let via_ingest =
+            ingest_media(Path::new("ffmpeg"), &dir, &dir, FramePolicy::default()).unwrap();
+        assert!(a.is_file());
+        assert!(b.is_file());
+        assert_eq!(via_ingest.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
