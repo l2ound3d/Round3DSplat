@@ -1,0 +1,629 @@
+//! MVP pipeline: ingest → COLMAP → gsplat worker → PLY.
+
+use crate::protocol::{
+    parse_event_line, ParsedLine, WorkerDone, WorkerEvent, WorkerHello, WorkerProgress,
+    PROTOCOL_VERSION,
+};
+use crate::{JobId, JobKind, JobState, JobStatus, JobSupervisor};
+use serde::Serialize;
+use splat_core::{preflight_gpu_python, RuntimePaths, TrainPreset, TrainSettings, TrainerKind};
+use splat_media::{ingest_media, FramePolicy};
+use splat_sfm::{build_colmap_commands, ColmapPaths, ColmapPlan, MatcherKind};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone)]
+pub struct PipelineRequest {
+    pub project_root: PathBuf,
+    pub input: PathBuf,
+    pub preset: TrainPreset,
+    /// When true, skip real ffmpeg/COLMAP/GPU and emit a dry-run PLY via the worker.
+    pub dry_run: bool,
+    /// Opt-in real GPU train (also requires `ROUND3DSPLAT_ALLOW_GPU=1`).
+    pub allow_gpu: bool,
+    pub frame_policy: FramePolicy,
+    pub colmap_plan: ColmapPlan,
+    /// Path to `workers/gsplat` (or env override).
+    pub worker_dir: Option<PathBuf>,
+    /// Hide child console windows on Windows (GUI launches).
+    pub hide_console: bool,
+}
+
+impl PipelineRequest {
+    /// Real GPU train requires **both** `--allow-gpu` and `ROUND3DSPLAT_ALLOW_GPU=1`.
+    pub fn gpu_enabled(&self) -> bool {
+        self.allow_gpu && RuntimePaths::allow_gpu_from_env()
+    }
+}
+
+/// Cooperative cancel flag shared with UI / CLI.
+#[derive(Debug, Default, Clone)]
+pub struct CancelToken {
+    inner: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.inner.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PipelineResult {
+    pub job_id: JobId,
+    pub frames: Vec<PathBuf>,
+    pub ply: Option<PathBuf>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PipelineError {
+    #[error(transparent)]
+    Media(#[from] splat_media::MediaError),
+    #[error(transparent)]
+    Sfm(#[from] splat_sfm::SfmError),
+    #[error(transparent)]
+    Runtime(#[from] splat_core::RuntimeError),
+    #[error(transparent)]
+    Core(#[from] splat_core::CoreError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("external command failed: {0}")]
+    Command(String),
+    #[error("worker failed: {0}")]
+    Worker(String),
+    #[error("GPU training disabled; pass --allow-gpu and set ROUND3DSPLAT_ALLOW_GPU=1, or use --dry-run")]
+    GpuDisabled,
+    #[error("COLMAP undistorted data missing at {0}; expected images/ + sparse/ after image_undistorter")]
+    MissingUndistorted(PathBuf),
+    #[error("pipeline cancelled")]
+    Cancelled,
+}
+
+/// JSON config written into the job dir for the Python worker.
+#[derive(Debug, Serialize)]
+pub struct WorkerTrainConfig {
+    pub protocol_version: u32,
+    pub data_dir: PathBuf,
+    pub output_dir: PathBuf,
+    pub result_ply: PathBuf,
+    pub settings: TrainSettings,
+    pub dry_run: bool,
+    pub allow_gpu: bool,
+}
+
+pub fn run_mvp_pipeline(
+    supervisor: &mut JobSupervisor,
+    paths: &RuntimePaths,
+    req: &PipelineRequest,
+) -> Result<PipelineResult, PipelineError> {
+    run_mvp_pipeline_with_cancel(supervisor, paths, req, None)
+}
+
+pub fn run_mvp_pipeline_with_cancel(
+    supervisor: &mut JobSupervisor,
+    paths: &RuntimePaths,
+    req: &PipelineRequest,
+    cancel: Option<&CancelToken>,
+) -> Result<PipelineResult, PipelineError> {
+    let job_id = supervisor.alloc_pipeline_id();
+    supervisor.jobs.push(JobStatus {
+        id: job_id.clone(),
+        kind: JobKind::Train,
+        state: JobState::Running,
+        progress: None,
+        child_pid: None,
+    });
+
+    let outcome = (|| {
+        if let Some(c) = cancel {
+            if c.is_cancelled() {
+                return Err(PipelineError::Cancelled);
+            }
+        }
+
+        if !req.dry_run && !req.gpu_enabled() {
+            return Err(PipelineError::GpuDisabled);
+        }
+
+        let root = &req.project_root;
+        fs::create_dir_all(root)?;
+        let frames_dir = root.join("frames");
+        let sfm_dir = root.join("sfm");
+        let train_dir = root.join("train");
+        let export_dir = root.join("export");
+        let job_dir = JobSupervisor::job_dir_hint(root, &job_id);
+        fs::create_dir_all(&frames_dir)?;
+        fs::create_dir_all(&sfm_dir)?;
+        fs::create_dir_all(&train_dir)?;
+        fs::create_dir_all(&export_dir)?;
+        fs::create_dir_all(&job_dir)?;
+
+        let manifest = splat_core::ProjectManifest::new(
+            root.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("project"),
+            req.preset,
+        );
+        manifest.save(&root.join("project.json"))?;
+
+        let settings = req.preset.train_settings();
+        let _trainer = TrainerKind::GsplatMcmc;
+
+        let frames = if req.dry_run {
+            fs::write(frames_dir.join("frame_000001.jpg"), b"dry-run")?;
+            vec![frames_dir.join("frame_000001.jpg")]
+        } else {
+            let mut plan = req.colmap_plan.clone();
+            if splat_media::is_video_path(&req.input) {
+                plan.matcher = MatcherKind::Sequential;
+            }
+            let frames = ingest_media(
+                paths.ffmpeg.as_path(),
+                &req.input,
+                &frames_dir,
+                req.frame_policy,
+            )?;
+            run_colmap(paths, &frames_dir, &sfm_dir, &plan, req.hide_console)?;
+            frames
+        };
+
+        check_cancelled(cancel)?;
+
+        let data_dir = if req.dry_run {
+            frames_dir.clone()
+        } else {
+            let undistorted = sfm_dir.join("undistorted");
+            let images = undistorted.join("images");
+            let sparse = undistorted.join("sparse");
+            if !(images.is_dir() && sparse.is_dir()) {
+                return Err(PipelineError::MissingUndistorted(undistorted));
+            }
+            // COLMAP-format root: contains images/ + sparse/ (not images alone).
+            undistorted
+        };
+
+        if !req.dry_run && req.gpu_enabled() {
+            preflight_gpu_python(&paths.python)?;
+        }
+
+        let result_ply = export_dir.join("point_cloud.ply");
+        let config = WorkerTrainConfig {
+            protocol_version: PROTOCOL_VERSION,
+            data_dir,
+            output_dir: train_dir.clone(),
+            result_ply: result_ply.clone(),
+            settings,
+            dry_run: req.dry_run,
+            allow_gpu: req.gpu_enabled(),
+        };
+
+        let config_path = job_dir.join("config.json");
+        fs::write(&config_path, serde_json::to_string_pretty(&config)?)?;
+
+        let worker_dir = resolve_worker_dir(paths, req)?;
+        let done = spawn_gsplat_worker(
+            supervisor,
+            &job_id,
+            paths,
+            &worker_dir,
+            &job_dir,
+            &config_path,
+            config.dry_run,
+            req.hide_console,
+            cancel,
+        )?;
+
+        if !done.success {
+            return Err(PipelineError::Worker(
+                done.message
+                    .unwrap_or_else(|| "worker reported failure".into()),
+            ));
+        }
+
+        let ply = done
+            .outputs
+            .first()
+            .cloned()
+            .filter(|p| p.exists())
+            .or_else(|| result_ply.exists().then_some(result_ply));
+
+        Ok(PipelineResult {
+            job_id: job_id.clone(),
+            frames,
+            ply,
+            dry_run: config.dry_run,
+        })
+    })();
+
+    match &outcome {
+        Ok(_) => supervisor.set_state(&job_id, JobState::Succeeded),
+        Err(PipelineError::Cancelled) => supervisor.set_state(&job_id, JobState::Cancelled),
+        Err(_) => supervisor.set_state(&job_id, JobState::Failed),
+    }
+    supervisor.clear_child_pid(&job_id);
+    outcome
+}
+
+fn check_cancelled(cancel: Option<&CancelToken>) -> Result<(), PipelineError> {
+    if cancel.map(CancelToken::is_cancelled).unwrap_or(false) {
+        Err(PipelineError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn resolve_worker_dir(
+    paths: &RuntimePaths,
+    req: &PipelineRequest,
+) -> Result<PathBuf, PipelineError> {
+    if let Some(dir) = req
+        .worker_dir
+        .clone()
+        .or_else(|| paths.gsplat_worker_dir.clone())
+    {
+        return Ok(dir);
+    }
+    let candidates = [
+        PathBuf::from("workers/gsplat"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workers/gsplat"),
+    ];
+    for c in candidates {
+        if c.join("worker.py").is_file() {
+            return Ok(c);
+        }
+    }
+    Err(PipelineError::Worker(
+        "gsplat worker not found; set ROUND3DSPLAT_GSPLAT_WORKER or pass --worker-dir".into(),
+    ))
+}
+
+fn run_colmap(
+    paths: &RuntimePaths,
+    frames_dir: &Path,
+    sfm_dir: &Path,
+    plan: &ColmapPlan,
+    hide_console: bool,
+) -> Result<(), PipelineError> {
+    let colmap_paths = ColmapPaths::for_sfm_dir(sfm_dir);
+    fs::create_dir_all(&colmap_paths.sparse)?;
+    let cmds = build_colmap_commands(frames_dir, &colmap_paths, plan);
+    for cmd in cmds {
+        let mut command = Command::new(&paths.colmap);
+        command.args(cmd.argv());
+        apply_hide_console(&mut command, hide_console);
+        let status = command
+            .status()
+            .map_err(|e| PipelineError::Command(format!("colmap {}: {e}", cmd.subcommand)))?;
+        if !status.success() {
+            return Err(PipelineError::Command(format!(
+                "colmap {} exited with {status}",
+                cmd.subcommand
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn apply_hide_console(cmd: &mut Command, hide_console: bool) {
+    #[cfg(windows)]
+    if hide_console {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = hide_console;
+    let _ = cmd;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_gsplat_worker(
+    supervisor: &mut JobSupervisor,
+    job_id: &JobId,
+    paths: &RuntimePaths,
+    worker_dir: &Path,
+    job_dir: &Path,
+    config_path: &Path,
+    dry_run: bool,
+    hide_console: bool,
+    cancel: Option<&CancelToken>,
+) -> Result<WorkerDone, PipelineError> {
+    let script = worker_dir.join("worker.py");
+    if !script.is_file() {
+        return Err(PipelineError::Worker(format!(
+            "missing {}",
+            script.display()
+        )));
+    }
+
+    let mut cmd = Command::new(&paths.python);
+    cmd.arg(&script)
+        .arg("--job-dir")
+        .arg(job_dir)
+        .arg("--config")
+        .arg(config_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if dry_run {
+        cmd.arg("--dry-run");
+    } else {
+        cmd.arg("--allow-gpu");
+    }
+    apply_hide_console(&mut cmd, hide_console);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| PipelineError::Worker(format!("spawn python: {e}")))?;
+    supervisor.set_child_pid(job_id, Some(child.id()));
+
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| PipelineError::Worker("worker stderr missing".into()))?;
+    let log_path = job_dir.join("worker.log");
+    let log_path_thread = log_path.clone();
+    let stderr_thread = thread::spawn(move || {
+        let mut log = fs::File::create(log_path_thread).ok();
+        let reader = BufReader::new(stderr);
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            if let Some(file) = log.as_mut() {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+    });
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| PipelineError::Worker("worker stdout missing".into()))?;
+    let mut last_done: Option<WorkerDone> = None;
+    let reader = BufReader::new(stdout);
+    for line in reader.lines() {
+        if cancel.map(CancelToken::is_cancelled).unwrap_or(false) {
+            kill_process_tree(&mut child);
+            let _ = child.wait();
+            let _ = stderr_thread.join();
+            return Err(PipelineError::Cancelled);
+        }
+        let line = line?;
+        match parse_event_line(&line) {
+            Ok(ParsedLine::Blank) => {}
+            Ok(ParsedLine::Event(WorkerEvent::Done(d))) => {
+                tracing::info!(success = d.success, "worker done");
+                last_done = Some(d);
+            }
+            Ok(ParsedLine::Event(WorkerEvent::Error(e))) => {
+                tracing::error!(message = %e.message, "worker error event");
+            }
+            Ok(ParsedLine::Event(WorkerEvent::Progress(p))) => {
+                tracing::debug!(?p.iter, ?p.fraction, "worker progress");
+                supervisor.set_progress(job_id, p);
+            }
+            Ok(ParsedLine::Event(WorkerEvent::Hello(h))) => {
+                tracing::info!(worker = %h.worker, v = h.protocol_version, "worker hello");
+            }
+            Ok(ParsedLine::Event(_)) => {}
+            Err(err) => tracing::warn!(%err, %line, "bad worker JSONL"),
+        }
+    }
+
+    let status = child.wait()?;
+    let _ = stderr_thread.join();
+    if !status.success() && last_done.as_ref().map(|d| d.success) != Some(true) {
+        return Err(PipelineError::Worker(format!("python exited {status}")));
+    }
+    last_done.ok_or_else(|| PipelineError::Worker("worker produced no done event".into()))
+}
+
+fn kill_process_tree(child: &mut Child) {
+    let pid = child.id();
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = child.kill();
+        let _ = Command::new("kill")
+            .args(["-TERM", &format!("-{pid}")])
+            .status();
+    }
+    let _ = child.kill();
+}
+
+impl JobSupervisor {
+    pub(crate) fn alloc_pipeline_id(&mut self) -> JobId {
+        self.next_job_seq = self.next_job_seq.saturating_add(1);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        JobId(format!("pipe-{}-{}", ts, self.next_job_seq))
+    }
+
+    pub(crate) fn set_state(&mut self, id: &JobId, state: JobState) {
+        if let Some(job) = self.jobs.iter_mut().find(|j| &j.id == id) {
+            job.state = state;
+        }
+    }
+
+    pub(crate) fn set_progress(&mut self, id: &JobId, progress: WorkerProgress) {
+        if let Some(job) = self.jobs.iter_mut().find(|j| &j.id == id) {
+            job.progress = Some(progress);
+        }
+    }
+
+    pub(crate) fn set_child_pid(&mut self, id: &JobId, pid: Option<u32>) {
+        if let Some(job) = self.jobs.iter_mut().find(|j| &j.id == id) {
+            job.child_pid = pid;
+        }
+    }
+
+    pub(crate) fn clear_child_pid(&mut self, id: &JobId) {
+        self.set_child_pid(id, None);
+    }
+
+    /// Cancel a running job by killing its process tree (Windows: `taskkill /T`).
+    pub fn cancel_job(&mut self, id: &JobId) -> bool {
+        let pid = self
+            .jobs
+            .iter()
+            .find(|j| &j.id == id)
+            .and_then(|j| j.child_pid);
+        if let Some(pid) = pid {
+            #[cfg(windows)]
+            {
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .status();
+            }
+            self.set_state(id, JobState::Cancelled);
+            self.clear_child_pid(id);
+            true
+        } else {
+            if let Some(job) = self.jobs.iter_mut().find(|j| &j.id == id) {
+                if matches!(job.state, JobState::Running | JobState::Queued) {
+                    job.state = JobState::Cancelled;
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Write a minimal hello line (used by unit tests / tooling).
+pub fn write_hello_line(w: &mut impl Write, worker: &str) -> std::io::Result<()> {
+    let hello = WorkerEvent::Hello(WorkerHello {
+        protocol_version: PROTOCOL_VERSION,
+        worker: worker.into(),
+        pid: Some(std::process::id()),
+    });
+    writeln!(w, "{}", serde_json::to_string(&hello).unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use splat_core::{resolve_python, RuntimePaths};
+
+    #[test]
+    fn dry_run_pipeline_writes_ply_without_gpu() {
+        let root = std::env::temp_dir().join(format!("r3d-pipe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let python = resolve_python(None).unwrap_or_else(|_| which_python());
+        let paths = RuntimePaths::from_paths("ffmpeg", "colmap", &python);
+        let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workers/gsplat");
+
+        let mut supervisor = JobSupervisor::new();
+        let req = PipelineRequest {
+            project_root: root.clone(),
+            input: root.join("dummy.mp4"),
+            preset: TrainPreset::Quality,
+            dry_run: true,
+            allow_gpu: false,
+            frame_policy: FramePolicy::FixedFps { fps: 3 },
+            colmap_plan: ColmapPlan::default(),
+            worker_dir: Some(worker_dir),
+            hide_console: true,
+        };
+        let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("dry-run pipeline");
+        assert!(result.dry_run);
+        let ply = result.ply.expect("ply path");
+        assert!(ply.is_file(), "missing {}", ply.display());
+        let job = supervisor
+            .jobs
+            .iter()
+            .find(|j| j.id == result.job_id)
+            .unwrap();
+        assert_eq!(job.state, JobState::Succeeded);
+        assert!(job.progress.is_some(), "expected worker progress on job");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_dry_run_without_gpu_fails_upfront() {
+        let root = std::env::temp_dir().join(format!("r3d-gpu-off-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let paths = RuntimePaths::from_paths("ffmpeg", "colmap", "python");
+        let mut supervisor = JobSupervisor::new();
+        let req = PipelineRequest {
+            project_root: root.clone(),
+            input: root.join("dummy.mp4"),
+            preset: TrainPreset::Quality,
+            dry_run: false,
+            allow_gpu: false,
+            frame_policy: FramePolicy::FixedFps { fps: 3 },
+            colmap_plan: ColmapPlan::default(),
+            worker_dir: None,
+            hide_console: false,
+        };
+        let err = run_mvp_pipeline(&mut supervisor, &paths, &req).unwrap_err();
+        assert!(matches!(err, PipelineError::GpuDisabled));
+        assert_eq!(supervisor.jobs[0].state, JobState::Failed);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gpu_enabled_requires_flag_and_env() {
+        let mut req = PipelineRequest {
+            project_root: PathBuf::from("/tmp"),
+            input: PathBuf::from("/tmp/x.mp4"),
+            preset: TrainPreset::Quality,
+            dry_run: false,
+            allow_gpu: true,
+            frame_policy: FramePolicy::FixedFps { fps: 3 },
+            colmap_plan: ColmapPlan::default(),
+            worker_dir: None,
+            hide_console: false,
+        };
+        std::env::remove_var(splat_core::env_keys::ALLOW_GPU);
+        assert!(!req.gpu_enabled());
+        std::env::set_var(splat_core::env_keys::ALLOW_GPU, "1");
+        assert!(req.gpu_enabled());
+        req.allow_gpu = false;
+        assert!(!req.gpu_enabled());
+        std::env::remove_var(splat_core::env_keys::ALLOW_GPU);
+    }
+
+    fn which_python() -> PathBuf {
+        for name in ["python3", "python"] {
+            if let Some(p) = splat_core::find_on_path(name) {
+                return p;
+            }
+        }
+        PathBuf::from("python3")
+    }
+}

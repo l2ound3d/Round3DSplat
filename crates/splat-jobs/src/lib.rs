@@ -1,10 +1,12 @@
-//! Job queue stubs and JSONL worker protocol types.
+//! Job queue, MVP pipeline supervisor, and JSONL worker protocol types.
 //!
-//! See `docs/worker-protocol.md` for the full contract between the Rust
-//! supervisor and the future Python gsplat worker.
+//! See `docs/worker-protocol.md` for the contract between the Rust supervisor
+//! and the Python gsplat worker.
 
+mod pipeline;
 mod protocol;
 
+pub use pipeline::*;
 pub use protocol::*;
 
 use splat_core::TrainerKind;
@@ -30,6 +32,8 @@ pub struct JobStatus {
     pub kind: JobKind,
     pub state: JobState,
     pub progress: Option<WorkerProgress>,
+    /// OS process id of the active worker/child (for process-tree cancel).
+    pub child_pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +45,7 @@ pub enum JobState {
     Cancelled,
 }
 
-/// Placeholder supervisor — spawn/cancel wiring comes later.
+/// Job supervisor — enqueue stubs + MVP pipeline runner.
 #[derive(Debug, Default)]
 pub struct JobSupervisor {
     pub jobs: Vec<JobStatus>,
@@ -59,20 +63,21 @@ impl JobSupervisor {
         JobId(format!("train-{}", self.next_job_seq))
     }
 
-    /// Future: enqueue a train job and spawn the worker subprocess.
+    /// Enqueue a train job record (does not spawn a worker by itself).
     pub fn enqueue_train(&mut self, trainer: TrainerKind) -> JobId {
         let id = self.alloc_train_id();
-        tracing::info!(job_id = %id.0, ?trainer, "enqueue train (stub)");
+        tracing::info!(job_id = %id.0, ?trainer, "enqueue train");
         self.jobs.push(JobStatus {
             id: id.clone(),
             kind: JobKind::Train,
             state: JobState::Queued,
             progress: None,
+            child_pid: None,
         });
         id
     }
 
-    /// Future: job working directory for artifacts / progress.json.
+    /// Job working directory for artifacts / progress.json.
     pub fn job_dir_hint(root: impl Into<PathBuf>, id: &JobId) -> PathBuf {
         root.into().join("jobs").join(&id.0)
     }

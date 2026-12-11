@@ -1,4 +1,10 @@
-//! Project model, quality/fast presets, and filesystem layout helpers.
+//! Project model, quality/fast presets, runtime paths, and filesystem layout.
+
+mod presets;
+mod runtime;
+
+pub use presets::*;
+pub use runtime::*;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -82,6 +88,10 @@ impl ProjectManifest {
         std::fs::write(path, data)?;
         Ok(())
     }
+
+    pub fn absolute(&self, root: &Path, rel: &Path) -> PathBuf {
+        root.join(rel)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -116,7 +126,6 @@ mod tests {
 
         let mut manifest = ProjectManifest::new("demo", TrainPreset::Fast);
         manifest.version = ProjectManifest::CURRENT_VERSION + 1;
-        // Bypass save() version rules — write raw JSON with bumped version.
         std::fs::write(&path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
 
         match ProjectManifest::load(&path) {

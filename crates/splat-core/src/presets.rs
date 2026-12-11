@@ -1,0 +1,139 @@
+//! Object-scale training / capture presets.
+//!
+//! Defaults are **sensible starting points** for car-size-or-smaller scenes,
+//! oriented to gsplat docs and the project pipeline brief. They are **not**
+//! measured benchmarks on a 5090 — do not treat them as validated PSNR/time.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{TrainPreset, TrainerKind};
+
+/// Capture guidance for object-centric scenes (car or smaller).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectScaleCapture {
+    /// Prefer at least this many frames after extract / still import.
+    pub image_count_min: u32,
+    /// Soft upper target; more is fine if coverage needs it.
+    pub image_count_max: u32,
+    /// Default fixed-fps extract for slow walk-arounds / turntables.
+    pub extract_fps: u32,
+}
+
+impl Default for ObjectScaleCapture {
+    fn default() -> Self {
+        Self {
+            // Enough parallax for COLMAP on a tabletop / vehicle-scale object
+            // without drowning SfM in near-duplicates.
+            image_count_min: 40,
+            image_count_max: 160,
+            extract_fps: 3,
+        }
+    }
+}
+
+/// Densification / train strategy for the gsplat worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GsplatStrategy {
+    /// MCMC densification (Quality path).
+    Mcmc,
+    /// Default densify + absgrad (faster / fewer primitives).
+    Absgrad,
+}
+
+/// Concrete knobs passed to the gsplat worker / simple_trainer-style CLI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrainSettings {
+    pub strategy: GsplatStrategy,
+    pub cap_max: u64,
+    pub max_steps: u64,
+    pub antialiased: bool,
+    pub sh_degree: u32,
+    /// Optional appearance opt (exposure-varying sets); off by default for MVP.
+    pub app_opt: bool,
+    pub trainer: TrainerKind,
+}
+
+impl TrainSettings {
+    /// Quality path: gsplat MCMC + antialiased.
+    pub fn quality() -> Self {
+        Self {
+            strategy: GsplatStrategy::Mcmc,
+            // Mid of the 2e6–3e6 range from the pipeline brief for object-scale.
+            cap_max: 2_000_000,
+            max_steps: 30_000,
+            antialiased: true,
+            sh_degree: 3,
+            app_opt: false,
+            trainer: TrainerKind::GsplatMcmc,
+        }
+    }
+
+    /// Faster gsplat path (still Apache-2.0). Brush Fast remains a separate trainer.
+    pub fn fast_gsplat() -> Self {
+        Self {
+            strategy: GsplatStrategy::Absgrad,
+            cap_max: 500_000,
+            max_steps: 10_000,
+            antialiased: true,
+            sh_degree: 3,
+            app_opt: false,
+            trainer: TrainerKind::GsplatMcmc,
+        }
+    }
+
+    pub fn for_preset(preset: TrainPreset) -> Self {
+        match preset {
+            TrainPreset::Quality => Self::quality(),
+            // Fast UI preset still documents Brush as default trainer; when the
+            // gsplat worker runs under Fast, use absgrad knobs.
+            TrainPreset::Fast => Self::fast_gsplat(),
+        }
+    }
+
+    /// Human-readable notes shipped beside the preset (not metrics).
+    pub fn documentation(&self) -> &'static str {
+        match self.strategy {
+            GsplatStrategy::Mcmc => {
+                "Quality: gsplat MCMC + antialiased; cap_max≈2M, 30k steps. \
+                 Oriented to gsplat eval docs / project brief — not a 5090 bench."
+            }
+            GsplatStrategy::Absgrad => {
+                "Fast gsplat: absgrad, cap_max≈0.5M, 10k steps, antialiased on. \
+                 Starting point only; Brush Fast is the native UI Fast trainer."
+            }
+        }
+    }
+}
+
+impl TrainPreset {
+    pub fn object_scale_capture(self) -> ObjectScaleCapture {
+        let _ = self;
+        ObjectScaleCapture::default()
+    }
+
+    pub fn train_settings(self) -> TrainSettings {
+        TrainSettings::for_preset(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quality_enables_mcmc_and_antialias() {
+        let q = TrainSettings::quality();
+        assert_eq!(q.strategy, GsplatStrategy::Mcmc);
+        assert!(q.antialiased);
+        assert_eq!(q.max_steps, 30_000);
+        assert_eq!(q.cap_max, 2_000_000);
+    }
+
+    #[test]
+    fn object_scale_image_band_is_documented_range() {
+        let c = ObjectScaleCapture::default();
+        assert!(c.image_count_min < c.image_count_max);
+        assert_eq!(c.extract_fps, 3);
+    }
+}

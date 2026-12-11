@@ -10,23 +10,62 @@ License: **Apache-2.0**.
 
 | Crate | Role |
 | --- | --- |
-| `splat-app` | egui / eframe desktop shell |
-| `splat-core` | Project model, presets, paths |
-| `splat-jobs` | Job queue + JSONL worker protocol types |
+| `splat-app` | egui GUI (`splat-app`) + console CLI (`splat-cli`) |
+| `splat-core` | Project model, object-scale presets, runtime path discovery |
+| `splat-jobs` | Job queue, MVP pipeline, JSONL worker protocol |
+| `splat-sfm` | COLMAP command builders |
 | `splat-viewer` | In-app splat viewer stub (`wgpu-3dgs-viewer` later) |
-| `splat-media` | Video/still ingest + ffmpeg frame extract (stub) |
-| `splat-export` | PLY / SOG / SPZ export helpers (stub) |
+| `splat-media` | Video/still ingest + ffmpeg frame extract |
+| `splat-export` | PLY / SOG / SPZ export helpers |
 
-Worker protocol: [`docs/worker-protocol.md`](docs/worker-protocol.md).
+Worker: [`workers/gsplat/`](workers/gsplat/) · Protocol: [`docs/worker-protocol.md`](docs/worker-protocol.md) · Windows train: [`docs/windows-mvp-train.md`](docs/windows-mvp-train.md)
+
+## Object-scale presets
+
+Documented defaults (not 5090 benches):
+
+| Preset | Capture | Train |
+| --- | --- | --- |
+| Quality | ~40–160 frames / ~3 fps extract | gsplat **MCMC**, `cap_max≈2M`, 30k steps, **antialiased** |
+| Fast | same | gsplat absgrad 0.5M / 10k (UI Fast trainer remains Brush) |
+
+## MVP pipeline
+
+```text
+import media → ffmpeg extract (if video) → COLMAP → gsplat MCMC → PLY
+```
+
+Dry-run (no GPU — CI-safe):
+
+```bash
+cargo run -p splat-app --bin splat-cli -- pipeline \
+  --input /path/to/video.mp4 \
+  --project-root /tmp/r3d-demo \
+  --dry-run \
+  --python /path/to/.venv/bin/python
+```
+
+Real GPU train is **opt-in**: **both** `--allow-gpu` and `ROUND3DSPLAT_ALLOW_GPU=1`, plus BYO ffmpeg/COLMAP/Python. Cargo feature `gpu-train` documents the same intent; cloud CI leaves it off.
+
+Python is **not** taken from bare `PATH` (avoids Windows Store stubs / unrelated agent venvs). Use `--python`, `ROUND3DSPLAT_PYTHON`, a project `.venv`, or `uv python find`.
+
+### Tool env vars
+
+| Variable | Purpose |
+| --- | --- |
+| `ROUND3DSPLAT_FFMPEG` | ffmpeg binary |
+| `ROUND3DSPLAT_COLMAP` | COLMAP binary |
+| `ROUND3DSPLAT_PYTHON` | Python with torch/gsplat (or any Python for dry-run) |
+| `ROUND3DSPLAT_GSPLAT_WORKER` | Path to `workers/gsplat` |
+| `ROUND3DSPLAT_ALLOW_GPU` | `1` to allow real training |
 
 ## Prerequisites
 
-- **Rust** stable (edition 2021), with a working linker
-- **GPU training** (later): NVIDIA driver + CUDA 12.8-compatible stack, PyTorch cu128 with `sm_120` for RTX 50-series, gsplat built for that arch — not required to open the UI
+- **Rust** 1.88.0 (see [`rust-toolchain.toml`](rust-toolchain.toml))
+- **Python 3** via `--python` / `ROUND3DSPLAT_PYTHON` / `.venv` / `uv` (dry-run needs no CUDA)
+- **GPU training** (optional): NVIDIA driver + CUDA 12.8, PyTorch cu128 with `sm_120`, gsplat + cloned `examples/simple_trainer.py` — see [`docs/windows-mvp-train.md`](docs/windows-mvp-train.md)
 
-The repo pins Rust **1.88.0** via [`rust-toolchain.toml`](rust-toolchain.toml). `rustup` installs it automatically.
-
-Smoke check (opens the window for one frame, then exits):
+Smoke check (UI one frame):
 
 ```bash
 ROUND3DSPLAT_SMOKE=1 cargo run -p splat-app
@@ -34,25 +73,10 @@ ROUND3DSPLAT_SMOKE=1 cargo run -p splat-app
 
 ### Windows 11
 
-1. Install [Rustup](https://rustup.rs/) (`x86_64-pc-windows-msvc`).
-2. Install **Visual Studio 2022 Build Tools** with the “Desktop development with C++” workload (MSVC + Windows SDK).
-3. From a Developer / PowerShell prompt in this repo:
-
-```bat
-cargo build -p splat-app
-cargo run -p splat-app
-```
-
-Optional later: CUDA Toolkit 12.8 matching your PyTorch build, and COLMAP with `-DCMAKE_CUDA_ARCHITECTURES=120` for SfM.
-
-### Linux / macOS (dev UI)
-
-```bash
-cargo run -p splat-app
-```
-
-On Linux you need a working display (X11 or Wayland) and egui/eframe system libs, e.g. Debian/Ubuntu: `libxkbcommon-x11-0` (plus a GPU/display stack).
+1. Rustup (`x86_64-pc-windows-msvc`) + VS 2022 Build Tools (C++).
+2. BYO COLMAP / ffmpeg / CUDA Python as above.
+3. `cargo run -p splat-app --bin splat-cli -- pipeline --dry-run --python …`
 
 ## Status
 
-Scaffold only: empty egui window, crate graph, and worker protocol stubs. Pipeline (ffmpeg → COLMAP → gsplat/Brush → PLY) is not wired yet.
+MVP pipeline wired (CLI + minimal egui hooks). Viewer / SOG-SPZ export / Brush spawn still stubby. Portable `runtime/` bundle is future work.

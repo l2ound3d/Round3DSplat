@@ -2,7 +2,7 @@
 
 Contract between the Round3DSplat **Rust supervisor** (`splat-jobs`) and the future **Python/CUDA gsplat** worker process. Brush may reuse the same event shapes on stdout.
 
-**Status:** stub types only — no live worker yet. Rust types live in `splat-jobs::protocol`.
+**Status:** live for MVP. Rust types in `splat-jobs::protocol`; Python emitter in `workers/gsplat/worker.py` (supports `--dry-run` without GPU).
 
 ## Design rules
 
@@ -18,7 +18,7 @@ Contract between the Round3DSplat **Rust supervisor** (`splat-jobs`) and the fut
 splat-app / splat-jobs
     │  spawn
     ▼
-python -m splat_worker --job-dir <path> --config <config.yaml>
+python workers/gsplat/worker.py --job-dir <path> --config <config.json> [--dry-run]
     │  stdout: JSONL WorkerEvent lines
     │  stderr: human logs
     │  job-dir/: inputs, outputs, progress.json, preview_*.jpg
