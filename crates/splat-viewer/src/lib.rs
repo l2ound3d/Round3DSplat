@@ -5,12 +5,16 @@
 //! pins, so we ship a compatible anisotropic PLY renderer here.
 
 mod camera;
+mod frame;
 mod gpu;
 mod ply;
+mod sort;
 
 pub use camera::OrbitCamera;
+pub use frame::robust_frame_bounds;
 pub use gpu::{drawn_splat_count, paint_viewport, ViewportGpu};
 pub use ply::load_ply;
+pub use sort::sort_indices_back_to_front;
 
 use glam::Vec3;
 use std::path::PathBuf;
@@ -46,19 +50,12 @@ pub struct SplatScene {
 
 impl SplatScene {
     pub fn from_gaussians(source: PathBuf, gaussians: Vec<Gaussian>) -> Self {
-        let mut min = Vec3::splat(f32::INFINITY);
-        let mut max = Vec3::splat(f32::NEG_INFINITY);
-        for g in &gaussians {
-            min = min.min(g.position);
-            max = max.max(g.position);
-        }
-        let center = (min + max) * 0.5;
-        let radius = (max - min).length() * 0.5;
+        let (center, radius) = robust_frame_bounds(&gaussians);
         Self {
             source,
             gaussians,
             center,
-            radius: radius.max(0.25),
+            radius,
         }
     }
 
