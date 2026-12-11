@@ -1,42 +1,177 @@
-//! Splat viewer stub.
+//! In-app Gaussian splat viewer: PLY load + wgpu/egui orbit viewport.
 //!
-//! Future: integrate [`wgpu-3dgs-viewer`](https://crates.io/crates/wgpu-3dgs-viewer)
-//! with egui paint callbacks for orbit viewing of PLY / SPZ.
+//! Uses a first-party wgpu paint callback (eframe 0.31 / wgpu 24). The
+//! `wgpu-3dgs-viewer` crate currently targets newer wgpu than this workspace
+//! pins, so we ship a compatible PLY splat approximator here.
 
-use std::path::{Path, PathBuf};
+mod camera;
+mod gpu;
+mod ply;
 
-/// Handle for a loaded splat scene (placeholder).
+pub use camera::OrbitCamera;
+pub use gpu::{paint_viewport, ViewportGpu};
+pub use ply::load_ply;
+
+use glam::Vec3;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// One Gaussian used for viewport rendering (SH0 color + isotropic radius).
+#[derive(Debug, Clone, Copy)]
+pub struct Gaussian {
+    pub position: Vec3,
+    pub color: [f32; 3],
+    pub opacity: f32,
+    pub radius: f32,
+}
+
+/// Loaded splat scene ready for the viewport / HUD.
 #[derive(Debug, Clone)]
 pub struct SplatScene {
     pub source: PathBuf,
+    pub gaussians: Vec<Gaussian>,
+    pub center: Vec3,
+    pub radius: f32,
+}
+
+impl SplatScene {
+    pub fn from_gaussians(source: PathBuf, gaussians: Vec<Gaussian>) -> Self {
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for g in &gaussians {
+            min = min.min(g.position);
+            max = max.max(g.position);
+        }
+        let center = (min + max) * 0.5;
+        let radius = (max - min).length() * 0.5;
+        Self {
+            source,
+            gaussians,
+            center,
+            radius: radius.max(0.25),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.gaussians.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.gaussians.is_empty()
+    }
+}
+
+/// Load a PLY/SPZ for display. SPZ is not implemented yet.
+pub fn load_splat(path: impl AsRef<std::path::Path>) -> Result<SplatScene, ViewerError> {
+    let path = path.as_ref();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "ply" => load_ply(path),
+        "spz" => Err(ViewerError::UnsupportedFormat(path.to_path_buf())),
+        _ => Err(ViewerError::UnsupportedFormat(path.to_path_buf())),
+    }
+}
+
+/// Viewport render quality toggle (independent of train Quality/Fast preset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewQuality {
+    #[default]
+    Quality,
+    Fast,
+}
+
+impl ViewQuality {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Quality => "Quality",
+            Self::Fast => "Fast",
+        }
+    }
+
+    pub fn sample_stride(self) -> usize {
+        match self {
+            Self::Quality => 1,
+            Self::Fast => 4,
+        }
+    }
+
+    pub fn radius_scale(self) -> f32 {
+        match self {
+            Self::Quality => 1.0,
+            Self::Fast => 1.35,
+        }
+    }
+
+    pub fn point_scale(self) -> f32 {
+        match self {
+            Self::Quality => 220.0,
+            Self::Fast => 160.0,
+        }
+    }
+}
+
+/// Live training progress for the viewport HUD.
+#[derive(Debug, Clone, Default)]
+pub struct TrainHud {
+    pub fraction: Option<f32>,
+    pub iter: Option<u64>,
+    pub max_iter: Option<u64>,
+    pub loss: Option<f64>,
+    pub psnr: Option<f64>,
+    pub message: Option<String>,
+}
+
+impl TrainHud {
+    /// Estimate PSNR from an L2-style loss when the worker does not emit PSNR.
+    pub fn with_loss(mut self, loss: Option<f64>) -> Self {
+        self.loss = loss;
+        if self.psnr.is_none() {
+            self.psnr = loss.and_then(estimate_psnr_from_loss);
+        }
+        self
+    }
+}
+
+/// Rough PSNR from MSE-like loss (`-10 log10(loss)`). Returns `None` for non-positive loss.
+pub fn estimate_psnr_from_loss(loss: f64) -> Option<f64> {
+    if loss > 1e-12 {
+        Some(-10.0 * loss.log10())
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ViewerError {
-    #[error("viewer not implemented yet: cannot load {0}")]
-    NotImplemented(PathBuf),
+    #[error("io error reading {0}: {1}")]
+    Io(PathBuf, #[source] std::io::Error),
+    #[error("invalid PLY {0}: {1}")]
+    InvalidPly(PathBuf, String),
+    #[error("empty splat file: {0}")]
+    Empty(PathBuf),
+    #[error("unsupported splat format: {0}")]
+    UnsupportedFormat(PathBuf),
 }
 
-/// Load a PLY/SPZ for display — stub returns [`ViewerError::NotImplemented`].
-pub fn load_splat(path: impl AsRef<Path>) -> Result<SplatScene, ViewerError> {
-    let path = path.as_ref().to_path_buf();
-    Err(ViewerError::NotImplemented(path))
-}
-
-/// Orbit camera state placeholder for the UI.
-#[derive(Debug, Clone, Copy)]
-pub struct OrbitCamera {
-    pub yaw: f32,
-    pub pitch: f32,
-    pub distance: f32,
-}
-
-impl Default for OrbitCamera {
-    fn default() -> Self {
-        Self {
-            yaw: 0.0,
-            pitch: 0.2,
-            distance: 3.0,
-        }
+impl From<std::io::Error> for ViewerError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(PathBuf::from("<io>"), value)
     }
 }
+
+/// Init GPU resources using the eframe wgpu render-state target format.
+pub fn init_viewport_gpu(
+    cc: &eframe::CreationContext<'_>,
+) -> Option<(Arc<ViewportGpu>, wgpu::TextureFormat)> {
+    let rs = cc.wgpu_render_state.as_ref()?;
+    let gpu = ViewportGpu::new();
+    gpu::warm_pipeline(&rs.device, rs.target_format, &gpu);
+    Some((gpu, rs.target_format))
+}
+
+// Re-export wgpu TextureFormat path via eframe for callers that need the type.
+pub use eframe::egui_wgpu::wgpu;

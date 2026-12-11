@@ -167,6 +167,55 @@ if (major, minor) != (12, 0):
     print(f"need_sm_120_got_{sm}", file=sys.stderr)
     sys.exit(4)
 "#;
+    run_python_preflight(python, script, "torch+gsplat+sm_120")
+}
+
+/// Verify `examples/simple_trainer.py` + tyro (and friends) before COLMAP/GPU train.
+///
+/// The gsplat pip wheel does **not** ship examples/; set `GSPLAT_SIMPLE_TRAINER`.
+pub fn preflight_gsplat_trainer(python: &Path) -> Result<(), RuntimeError> {
+    let script = r#"
+import os, sys
+from pathlib import Path
+
+def find_trainer():
+    env = os.environ.get("GSPLAT_SIMPLE_TRAINER", "").strip()
+    cands = []
+    if env:
+        cands.append(Path(env))
+    try:
+        import gsplat
+        cands.append(Path(gsplat.__file__).resolve().parent.parent / "examples" / "simple_trainer.py")
+    except Exception:
+        pass
+    for c in cands:
+        if c.is_file():
+            return c
+    return None
+
+trainer = find_trainer()
+if trainer is None:
+    print(
+        "simple_trainer_missing: clone nerfstudio-project/gsplat and set GSPLAT_SIMPLE_TRAINER",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+missing = []
+for mod in ("tyro", "tqdm", "yaml", "PIL"):
+    try:
+        __import__(mod if mod != "PIL" else "PIL.Image")
+    except Exception as exc:
+        missing.append(f"{mod}:{exc}")
+if missing:
+    print("deps_missing:" + ",".join(missing), file=sys.stderr)
+    sys.exit(3)
+print(str(trainer))
+"#;
+    run_python_preflight(python, script, "simple_trainer+tyro")
+}
+
+fn run_python_preflight(python: &Path, script: &str, label: &str) -> Result<(), RuntimeError> {
     let output = Command::new(python)
         .args(["-c", script])
         .output()
@@ -177,7 +226,7 @@ if (major, minor) != (12, 0):
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
     Err(RuntimeError::GpuPreflight(format!(
-        "torch+gsplat+sm_120 check failed (status {}): {}{}",
+        "{label} check failed (status {}): {}{}",
         output.status,
         stderr.trim(),
         if stdout.trim().is_empty() {

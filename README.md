@@ -14,7 +14,7 @@ License: **Apache-2.0**.
 | `splat-core` | Project model, object-scale presets, runtime path discovery |
 | `splat-jobs` | Job queue, MVP pipeline, JSONL worker protocol |
 | `splat-sfm` | COLMAP command builders |
-| `splat-viewer` | In-app splat viewer stub (`wgpu-3dgs-viewer` later) |
+| `splat-viewer` | In-app wgpu/egui PLY splat viewport (orbit + Quality/Fast) |
 | `splat-media` | Video/still ingest + ffmpeg frame extract |
 | `splat-export` | PLY / SOG / SPZ export helpers |
 
@@ -79,4 +79,6 @@ ROUND3DSPLAT_SMOKE=1 cargo run -p splat-app
 
 ## Status
 
-MVP pipeline wired (CLI + minimal egui hooks). Viewer / SOG-SPZ export / Brush spawn still stubby. Portable `runtime/` bundle is future work.
+MVP pipeline wired (CLI + egui). In-app **wgpu** PLY viewer with orbit camera, dark pro-tool layout, drag-drop ingest, Quality/Fast view toggle, and live train progress/PSNR HUD. SOG/SPZ export / Brush spawn still stubby. Portable `runtime/` bundle is future work.
+
+> Note: `wgpu-3dgs-viewer` currently targets newer `wgpu` than egui/eframe 0.31; this repo ships a compatible first-party viewport until the stack is bumped.
