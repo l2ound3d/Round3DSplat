@@ -9,9 +9,10 @@ strategy (`TrainSettings::fast_gsplat`):
 | Knob | Value |
 | --- | --- |
 | Strategy | `default` + `--strategy.absgrad` |
-| `cap_max` | ≈ 0.5M |
 | `max_steps` | 10k |
 | Antialiased | on |
+
+(`cap_max` applies to MCMC only — DefaultStrategy/absgrad does not take `--strategy.cap-max`.)
 
 That path is Apache-2.0, shares the same worker protocol as Quality (MCMC), and is
 what dry-run / GPU Fast jobs exercise in CI and on the 5090 host.

@@ -192,8 +192,12 @@ pub fn unpack_quaternion_smallest_three(bytes: [u8; 4]) -> [f32; 4] {
     rotation
 }
 
+/// Signed 24-bit range used for SPZ fixed-point positions.
+const I24_MIN: i32 = -8_388_608;
+const I24_MAX: i32 = 8_388_607;
+
 fn write_i24_le(out: &mut Vec<u8>, value: i32) {
-    let v = value as u32;
+    let v = value.clamp(I24_MIN, I24_MAX) as u32;
     out.push((v & 0xff) as u8);
     out.push(((v >> 8) & 0xff) as u8);
     out.push(((v >> 16) & 0xff) as u8);
@@ -239,10 +243,11 @@ fn encode_payload(gaussians: &[RawGaussian]) -> Result<(SpzHeader, Vec<u8>), Spz
             scales.push(to_u8((s + 10.0) * 16.0));
         }
         rotations.extend_from_slice(&pack_quaternion_smallest_three(g.rotation_xyzw));
-        for k in 0..sh_dim {
-            let rgb = g.sh_rest_rgb.get(k).copied().unwrap_or([0.0, 0.0, 0.0]);
-            for channel in rgb {
-                sh.push(quantize_sh(channel));
+        // Channel-major SH rest: [R0..Rk][G0..Gk][B0..Bk].
+        for channel in 0..3 {
+            for k in 0..sh_dim {
+                let rgb = g.sh_rest_rgb.get(k).copied().unwrap_or([0.0, 0.0, 0.0]);
+                sh.push(quantize_sh(rgb[channel]));
             }
         }
     }
@@ -313,13 +318,14 @@ fn decode_payload(payload: &[u8]) -> Result<(SpzHeader, Vec<RawGaussian>), SpzEr
             rotations[i * 4 + 3],
         ];
         let rotation_xyzw = unpack_quaternion_smallest_three(rot_bytes);
+        // Inverse of channel-major pack: [R0..Rk][G0..Gk][B0..Bk].
         let mut sh_rest_rgb = Vec::with_capacity(sh_dim);
+        let sh_base = i * sh_dim * 3;
         for k in 0..sh_dim {
-            let base = (i * sh_dim + k) * 3;
             sh_rest_rgb.push([
-                unquantize_sh(sh[base]),
-                unquantize_sh(sh[base + 1]),
-                unquantize_sh(sh[base + 2]),
+                unquantize_sh(sh[sh_base + k]),
+                unquantize_sh(sh[sh_base + sh_dim + k]),
+                unquantize_sh(sh[sh_base + 2 * sh_dim + k]),
             ]);
         }
         out.push(RawGaussian {
@@ -422,5 +428,66 @@ mod tests {
         assert!((back[0].position[0] - 1.25).abs() < 1.0 / 4096.0 * 2.0);
         assert!((back[0].color_sh[0] - 0.1).abs() < 0.02);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn i24_positions_clamp_to_signed_range() {
+        let mut out = Vec::new();
+        write_i24_le(&mut out, i32::MAX);
+        write_i24_le(&mut out, i32::MIN);
+        assert_eq!(read_i24_le(&out[0..3]).unwrap(), I24_MAX);
+        assert_eq!(read_i24_le(&out[3..6]).unwrap(), I24_MIN);
+    }
+
+    #[test]
+    fn degree1_sh_bytes_are_channel_major() {
+        // Distinct per-channel coeffs so layout is unambiguous.
+        let gaussians = vec![RawGaussian {
+            position: [0.0, 0.0, 0.0],
+            color_sh: [0.0, 0.0, 0.0],
+            opacity_logit: 0.0,
+            scales_log: [-5.0, -5.0, -5.0],
+            rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            sh_rest_rgb: vec![
+                [0.10, 0.20, 0.30], // coeff 0 → R/G/B
+                [0.40, 0.50, 0.60], // coeff 1
+                [0.70, 0.80, 0.90], // coeff 2
+            ],
+            sh_degree: 1,
+        }];
+        let (_header, payload) = encode_payload(&gaussians).unwrap();
+        // Header 16 + pos 9 + alpha 1 + color 3 + scale 3 + rot 4 = 36; SH = 9 bytes.
+        assert_eq!(payload.len(), 16 + 9 + 1 + 3 + 3 + 4 + 9);
+        let sh = &payload[36..];
+        let expected = [
+            quantize_sh(0.10),
+            quantize_sh(0.40),
+            quantize_sh(0.70), // R0..R2
+            quantize_sh(0.20),
+            quantize_sh(0.50),
+            quantize_sh(0.80), // G0..G2
+            quantize_sh(0.30),
+            quantize_sh(0.60),
+            quantize_sh(0.90), // B0..B2
+        ];
+        assert_eq!(sh, expected, "expected [R0..Rk][G0..Gk][B0..Bk]");
+
+        let (_h, back) = decode_payload(&payload).unwrap();
+        assert_eq!(back[0].sh_degree, 1);
+        assert_eq!(back[0].sh_rest_rgb.len(), 3);
+        for (want, got) in gaussians[0]
+            .sh_rest_rgb
+            .iter()
+            .zip(back[0].sh_rest_rgb.iter())
+        {
+            for c in 0..3 {
+                assert!(
+                    (want[c] - got[c]).abs() < 0.02,
+                    "SH roundtrip channel {c}: want {} got {}",
+                    want[c],
+                    got[c]
+                );
+            }
+        }
     }
 }

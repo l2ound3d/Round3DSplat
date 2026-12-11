@@ -27,7 +27,7 @@ Documented defaults (not 5090 benches):
 | Preset | Capture | Train |
 | --- | --- | --- |
 | Quality | ~40–160 frames / ~3 fps extract | gsplat **MCMC**, `cap_max≈2M`, 30k steps, **antialiased** |
-| Fast | same | verified **gsplat absgrad** 0.5M / 10k (label BrushFast; see [`docs/fast-preset.md`](docs/fast-preset.md)) |
+| Fast | same | verified **gsplat absgrad** / 10k (label BrushFast; see [`docs/fast-preset.md`](docs/fast-preset.md)) |
 
 ## MVP pipeline
 

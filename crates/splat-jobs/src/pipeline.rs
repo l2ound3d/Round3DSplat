@@ -429,6 +429,38 @@ fn run_colmap_cmd(
     Ok(())
 }
 
+fn sparse0_ready(sparse_dir: &Path) -> bool {
+    let sparse0 = sparse_dir.join("0");
+    sparse0.is_dir()
+        && (sparse0.join("cameras.bin").is_file()
+            || sparse0.join("cameras.txt").is_file()
+            || sparse0.join("images.bin").is_file()
+            || sparse0.join("images.txt").is_file())
+}
+
+/// Run a mapper and treat exit-0-without-`sparse/0` as failure (common for empty global runs).
+#[allow(clippy::too_many_arguments)]
+fn run_mapper_step(
+    paths: &RuntimePaths,
+    frames_dir: &Path,
+    colmap_paths: &ColmapPaths,
+    mapper: MapperKind,
+    hide_console: bool,
+    cancel: Option<&CancelToken>,
+    supervisor: &mut JobSupervisor,
+    job_id: &JobId,
+) -> Result<(), PipelineError> {
+    let cmd = build_mapper_command(frames_dir, colmap_paths, mapper);
+    run_colmap_cmd(paths, &cmd, hide_console, cancel, supervisor, job_id)?;
+    if !sparse0_ready(&colmap_paths.sparse) {
+        return Err(PipelineError::Command(format!(
+            "colmap {} exited 0 but produced no usable sparse/0 model",
+            mapper.colmap_subcommand()
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_colmap(
     paths: &RuntimePaths,
@@ -441,6 +473,9 @@ fn run_colmap(
     job_id: &JobId,
 ) -> Result<MapperKind, PipelineError> {
     let colmap_paths = ColmapPaths::for_sfm_dir(sfm_dir);
+    // Drop stale reconstruction artifacts before a fresh SfM pass.
+    clear_dir_contents(&colmap_paths.sparse)?;
+    clear_dir_contents(&colmap_paths.undistorted)?;
     fs::create_dir_all(&colmap_paths.sparse)?;
 
     for cmd in build_feature_match_commands(frames_dir, &colmap_paths, plan) {
@@ -448,10 +483,11 @@ fn run_colmap(
     }
 
     let primary = plan.mapper;
-    let primary_cmd = build_mapper_command(frames_dir, &colmap_paths, primary);
-    let mapper_used = match run_colmap_cmd(
+    let mapper_used = match run_mapper_step(
         paths,
-        &primary_cmd,
+        frames_dir,
+        &colmap_paths,
+        primary,
         hide_console,
         cancel,
         supervisor,
@@ -465,12 +501,20 @@ fn run_colmap(
         {
             tracing::warn!(
                 error = %err,
-                "global_mapper failed; clearing sparse and falling back to incremental mapper"
+                "global_mapper failed or produced no sparse/0; clearing sparse and falling back to incremental mapper"
             );
             clear_dir_contents(&colmap_paths.sparse)?;
             fs::create_dir_all(&colmap_paths.sparse)?;
-            let fallback = build_mapper_command(frames_dir, &colmap_paths, MapperKind::Incremental);
-            run_colmap_cmd(paths, &fallback, hide_console, cancel, supervisor, job_id)?;
+            run_mapper_step(
+                paths,
+                frames_dir,
+                &colmap_paths,
+                MapperKind::Incremental,
+                hide_console,
+                cancel,
+                supervisor,
+                job_id,
+            )?;
             MapperKind::Incremental
         }
         Err(err) => return Err(err),
