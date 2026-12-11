@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/splat-app",
+    "crates/splat-core",
+    "crates/splat-jobs",
+    "crates/splat-viewer",
+    "crates/splat-media",
+    "crates/splat-export",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/l2ound3d/Round3DSplat"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+egui = "0.31"
+eframe = { version = "0.31", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+] }
+splat-core = { path = "crates/splat-core" }
+splat-jobs = { path = "crates/splat-jobs" }
+splat-viewer = { path = "crates/splat-viewer" }
+splat-media = { path = "crates/splat-media" }
+splat-export = { path = "crates/splat-export" }

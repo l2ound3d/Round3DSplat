@@ -1,0 +1,10 @@
+[package]
+name = "splat-viewer"
+description = "In-app Gaussian splat viewer (wgpu-3dgs-viewer integration stub)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }

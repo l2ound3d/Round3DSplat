@@ -1,0 +1,22 @@
+[package]
+name = "splat-app"
+description = "Round3DSplat egui desktop shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "splat-app"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { workspace = true }
+egui = { workspace = true }
+splat-core = { workspace = true }
+splat-export = { workspace = true }
+splat-jobs = { workspace = true }
+splat-media = { workspace = true }
+splat-viewer = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

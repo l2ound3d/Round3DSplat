@@ -1,0 +1,10 @@
+[package]
+name = "splat-media"
+description = "Video/still ingest and ffmpeg frame extraction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }

@@ -1,0 +1,14 @@
+[package]
+name = "splat-jobs"
+description = "Job queue, process supervisor, and gsplat worker protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+splat-core = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

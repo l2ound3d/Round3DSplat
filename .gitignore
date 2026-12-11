@@ -1,0 +1,37 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Local env / secrets
+.env
+.env.*
+*.pem
+
+# Python worker (future)
+.venv/
+__pycache__/
+*.pyc
+.python-version
+
+# Job / training artifacts
+/jobs/
+/artifacts/
+*.ply
+*.spz
+*.sog
+*.ckpt
+*.pt
+
+# Logs / previews
+*.log
+preview_*.jpg
+preview_*.png
+progress.json
