@@ -7,7 +7,7 @@ use crate::{Gaussian, SplatScene, ViewerError};
 use glam::Vec3;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlyFormat {
@@ -220,15 +220,47 @@ impl VertexLayout {
     }
 }
 
-fn read_f32_bytes(buf: &[u8], loc: FieldLoc) -> f32 {
+fn read_f32_bytes(buf: &[u8], loc: FieldLoc) -> Result<f32, ViewerError> {
     let off = loc.byte_offset;
-    match loc.kind {
-        PropKind::F32 => f32::from_le_bytes(buf[off..off + 4].try_into().unwrap()),
-        PropKind::F64 => f64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as f32,
-        PropKind::I32 => i32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as f32,
+    let need = match loc.kind {
+        PropKind::F32 | PropKind::I32 => 4,
+        PropKind::F64 => 8,
+        PropKind::U8 => 1,
+        PropKind::Other(_) => 0,
+    };
+    if need > 0 && off.saturating_add(need) > buf.len() {
+        return Err(ViewerError::InvalidPly(
+            PathBuf::from("<ply>"),
+            format!(
+                "property byte range {}..{} exceeds vertex stride {}",
+                off,
+                off + need,
+                buf.len()
+            ),
+        ));
+    }
+    Ok(match loc.kind {
+        PropKind::F32 => {
+            let bytes: [u8; 4] = buf[off..off + 4]
+                .try_into()
+                .map_err(|_| ViewerError::InvalidPly(PathBuf::from("<ply>"), "f32 slice".into()))?;
+            f32::from_le_bytes(bytes)
+        }
+        PropKind::F64 => {
+            let bytes: [u8; 8] = buf[off..off + 8]
+                .try_into()
+                .map_err(|_| ViewerError::InvalidPly(PathBuf::from("<ply>"), "f64 slice".into()))?;
+            f64::from_le_bytes(bytes) as f32
+        }
+        PropKind::I32 => {
+            let bytes: [u8; 4] = buf[off..off + 4]
+                .try_into()
+                .map_err(|_| ViewerError::InvalidPly(PathBuf::from("<ply>"), "i32 slice".into()))?;
+            i32::from_le_bytes(bytes) as f32
+        }
         PropKind::U8 => buf[off] as f32,
         PropKind::Other(_) => 0.0,
-    }
+    })
 }
 
 fn read_f32_field(fields: &[&str], loc: Option<FieldLoc>, default: f32) -> f32 {
@@ -276,30 +308,33 @@ fn gaussian_from_fields(layout: &VertexLayout, fields: &[&str]) -> Option<Gaussi
     })
 }
 
-fn gaussian_from_binary(layout: &VertexLayout, buf: &[u8]) -> Gaussian {
-    let get = |loc: Option<FieldLoc>, default: f32| -> f32 {
-        loc.map(|l| read_f32_bytes(buf, l)).unwrap_or(default)
+fn gaussian_from_binary(layout: &VertexLayout, buf: &[u8]) -> Result<Gaussian, ViewerError> {
+    let get = |loc: Option<FieldLoc>, default: f32| -> Result<f32, ViewerError> {
+        match loc {
+            Some(l) => read_f32_bytes(buf, l),
+            None => Ok(default),
+        }
     };
     let color = sh0_rgb(
-        get(layout.f_dc_0, 0.0),
-        get(layout.f_dc_1, 0.0),
-        get(layout.f_dc_2, 0.0),
+        get(layout.f_dc_0, 0.0)?,
+        get(layout.f_dc_1, 0.0)?,
+        get(layout.f_dc_2, 0.0)?,
     );
-    let opacity_logit = get(layout.opacity, 0.0);
+    let opacity_logit = get(layout.opacity, 0.0)?;
     let opacity = (1.0 / (1.0 + (-opacity_logit).exp())).clamp(0.0, 1.0);
-    let sx = get(layout.scale_0, -5.0).exp();
-    let sy = get(layout.scale_1, -5.0).exp();
-    let sz = get(layout.scale_2, -5.0).exp();
-    Gaussian {
+    let sx = get(layout.scale_0, -5.0)?.exp();
+    let sy = get(layout.scale_1, -5.0)?.exp();
+    let sz = get(layout.scale_2, -5.0)?.exp();
+    Ok(Gaussian {
         position: Vec3::new(
-            read_f32_bytes(buf, layout.x),
-            read_f32_bytes(buf, layout.y),
-            read_f32_bytes(buf, layout.z),
+            read_f32_bytes(buf, layout.x)?,
+            read_f32_bytes(buf, layout.y)?,
+            read_f32_bytes(buf, layout.z)?,
         ),
         color,
         opacity,
         radius: radius_from_scales(sx, sy, sz),
-    }
+    })
 }
 
 fn read_ascii<R: BufRead>(
@@ -340,7 +375,7 @@ fn read_binary_le<R: Read>(
     let mut out = Vec::with_capacity(count.min(4_000_000));
     for _ in 0..count {
         reader.read_exact(&mut buf)?;
-        out.push(gaussian_from_binary(layout, &buf));
+        out.push(gaussian_from_binary(layout, &buf)?);
     }
     Ok(out)
 }
@@ -366,6 +401,17 @@ mod tests {
         assert_eq!(scene.len(), 2);
         assert!(scene.source.ends_with("tiny.ply"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_f32_bytes_rejects_short_buffer() {
+        let loc = FieldLoc {
+            index: 0,
+            byte_offset: 0,
+            kind: PropKind::F32,
+        };
+        let err = read_f32_bytes(&[0u8; 2], loc).unwrap_err();
+        assert!(err.to_string().contains("exceeds vertex stride"));
     }
 
     #[test]

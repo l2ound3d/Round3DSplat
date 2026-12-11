@@ -146,14 +146,7 @@ def parse_simple_trainer_progress(
                 out["max_iter"] = max_iter
                 out["iter"] = int(round(frac * max_iter))
 
-    # Estimate PSNR from loss when eval PSNR is absent.
-    if "psnr" not in out and "loss" in out:
-        loss_v = float(out["loss"])
-        if loss_v > 1e-12:
-            import math
-
-            out["psnr"] = -10.0 * math.log10(loss_v)
-
+    # PSNR is only set from real eval lines above — UI estimates ~PSNR from loss.
     useful = any(k in out for k in ("iter", "fraction", "loss", "psnr"))
     return out if useful else None
 
@@ -530,7 +523,6 @@ def real_train(config: dict[str, Any]) -> Path:
         env=env,
     )
     assert proc.stdout is not None
-    last_psnr: float | None = None
     for chunk in iter_cr_lf_chunks(proc.stdout):
         sys.stderr.write(chunk)
         if not chunk.endswith("\n"):
@@ -538,14 +530,12 @@ def real_train(config: dict[str, Any]) -> Path:
         parsed = parse_simple_trainer_progress(chunk, max_iter=max_steps)
         if not parsed:
             continue
-        if "psnr" in parsed:
-            last_psnr = float(parsed["psnr"])
         emit_progress(
             fraction=parsed.get("fraction"),
             iter_=parsed.get("iter"),
-            max_iter=parsed.get("max_iter", max_steps),
+            max_iter=parsed.get("max_iter"),
             loss=parsed.get("loss"),
-            psnr=parsed.get("psnr", last_psnr),
+            psnr=parsed.get("psnr"),
             message=parsed.get("message"),
         )
     code = proc.wait()

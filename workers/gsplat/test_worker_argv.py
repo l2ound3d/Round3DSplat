@@ -269,7 +269,7 @@ class ProgressParseTests(unittest.TestCase):
         self.assertEqual(parsed["max_iter"], 30000)
         self.assertAlmostEqual(parsed["fraction"], 0.45, places=5)
         self.assertAlmostEqual(parsed["loss"], 0.042, places=5)
-        self.assertIn("psnr", parsed)  # estimated from loss
+        self.assertNotIn("psnr", parsed)  # eval-only; UI shows ~PSNR from loss
 
     def test_eval_psnr_line(self) -> None:
         chunk = "PSNR: 28.125, SSIM: 0.9123, LPIPS: 0.045"

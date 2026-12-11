@@ -442,15 +442,16 @@ impl eframe::App for Round3DSplatApp {
                     .monospace()
                     .size(13.0),
                 );
-                let psnr = self
-                    .hud
-                    .psnr
-                    .or_else(|| self.hud.loss.and_then(estimate_psnr_from_loss));
+                let (psnr_tag, psnr_text) = if let Some(p) = self.hud.psnr {
+                    ("PSNR", format!("{p:.2} dB"))
+                } else if let Some(est) = self.hud.loss.and_then(estimate_psnr_from_loss) {
+                    ("~PSNR", format!("{est:.2} dB"))
+                } else {
+                    ("PSNR", "—".into())
+                };
                 hud_ui.label(
                     egui::RichText::new(format!(
-                        "PSNR  {}   loss {}",
-                        psnr.map(|p| format!("{p:.2} dB"))
-                            .unwrap_or_else(|| "—".into()),
+                        "{psnr_tag}  {psnr_text}   loss {}",
                         self.hud
                             .loss
                             .map(|l| format!("{l:.5}"))
@@ -536,12 +537,26 @@ impl Round3DSplatApp {
             match msg {
                 UiPipelineMsg::Status(s) => self.status = s,
                 UiPipelineMsg::Progress(p) => {
-                    self.hud.fraction = p.fraction;
-                    self.hud.iter = p.iter;
-                    self.hud.max_iter = p.max_iter;
-                    self.hud.loss = p.loss;
-                    self.hud.psnr = p.psnr.or_else(|| p.loss.and_then(estimate_psnr_from_loss));
-                    self.hud.message = p.message.clone();
+                    // Sticky: keep last iter/max/psnr when a chunk omits them.
+                    if let Some(f) = p.fraction {
+                        self.hud.fraction = Some(f);
+                    }
+                    if let Some(i) = p.iter {
+                        self.hud.iter = Some(i);
+                    }
+                    if let Some(m) = p.max_iter {
+                        self.hud.max_iter = Some(m);
+                    }
+                    if let Some(loss) = p.loss {
+                        self.hud.loss = Some(loss);
+                    }
+                    // Only real eval PSNR lands in hud.psnr; loss→~PSNR is display-only.
+                    if let Some(psnr) = p.psnr {
+                        self.hud.psnr = Some(psnr);
+                    }
+                    if let Some(msg) = p.message.clone() {
+                        self.hud.message = Some(msg);
+                    }
                     if let Some(job) = self.jobs.jobs.last_mut() {
                         job.progress = Some(p);
                         job.state = splat_jobs::JobState::Running;
