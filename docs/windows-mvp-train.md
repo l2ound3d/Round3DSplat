@@ -40,14 +40,16 @@ These are starting points from the pipeline brief / gsplat docs, **not** measure
 Dry-run (no GPU — safe anywhere):
 
 ```bat
-cargo run -p splat-app -- pipeline --input path\to\video.mp4 --project-root D:\captures\demo --dry-run
+cargo run -p splat-app --bin splat-cli -- pipeline --input path\to\video.mp4 --project-root D:\captures\demo --dry-run --python path\to\.venv\Scripts\python.exe
 ```
 
-Real GPU train (5090 host):
+Real GPU train (5090 host) — requires **both** `--allow-gpu` and `ROUND3DSPLAT_ALLOW_GPU=1`:
 
 ```bat
-cargo run -p splat-app -- pipeline --input path\to\video.mp4 --project-root D:\captures\demo --allow-gpu --preset quality
+cargo run -p splat-app --bin splat-cli -- pipeline --input path\to\video.mp4 --project-root D:\captures\demo --allow-gpu --preset quality --python path\to\.venv\Scripts\python.exe
 ```
+
+Python is resolved from `--python`, `ROUND3DSPLAT_PYTHON`, a project `.venv`, or `uv python find` — never from bare `PATH` (avoids Windows Store stubs / unrelated agent venvs).
 
 ## Direct gsplat `simple_trainer` (Quality)
 
@@ -58,14 +60,18 @@ After COLMAP undistorted images exist (or a COLMAP-format data dir):
 & $env:ROUND3DSPLAT_PYTHON `
   $env:GSPLAT_SIMPLE_TRAINER `
   mcmc `
+  --disable_viewer `
+  --save_ply `
+  --ply_steps 30000 `
+  --strategy.cap-max 2000000 `
+  --data_factor 1 `
   --data_dir D:\captures\demo\sfm\undistorted `
   --result_dir D:\captures\demo\train `
   --max_steps 30000 `
-  --cap_max 2000000 `
   --antialiased
 ```
 
-Set `GSPLAT_SIMPLE_TRAINER` to your checkout of gsplat’s `examples/simple_trainer.py` if it is not found next to the installed package.
+`examples/simple_trainer.py` is **not** in the pip wheel — clone `nerfstudio-project/gsplat` and set `GSPLAT_SIMPLE_TRAINER` to `<repo>/examples/simple_trainer.py`. Fast/absgrad maps to the `default` subcommand plus `--strategy.absgrad`.
 
 Copy the resulting `*.ply` to `export\point_cloud.ply`, or let the Round3DSplat worker do that when `--allow-gpu` succeeds.
 

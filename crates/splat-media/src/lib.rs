@@ -64,7 +64,7 @@ pub fn build_extract_args(video: &Path, out_dir: &Path, policy: FramePolicy) -> 
             // on noisy video — callers can switch to FixedFps.
             args.push("-vf".into());
             args.push(format!("select='gt(scene,0.3)',fps={max_fps}"));
-            args.push("-vsync".into());
+            args.push("-fps_mode".into());
             args.push("vfr".into());
         }
     }
@@ -87,6 +87,7 @@ pub fn extract_frames(
         return Err(MediaError::Unsupported(video.to_path_buf()));
     }
     std::fs::create_dir_all(out_dir)?;
+    clear_frame_images(out_dir)?;
     let args = build_extract_args(video, out_dir, policy);
     let status = Command::new(ffmpeg)
         .args(&args)
@@ -101,6 +102,20 @@ pub fn extract_frames(
     list_frames(out_dir)
 }
 
+/// Remove prior extract artifacts so a re-run does not mix stale frames.
+fn clear_frame_images(out_dir: &Path) -> Result<(), MediaError> {
+    if !out_dir.exists() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(out_dir)? {
+        let path = entry?.path();
+        if is_image_path(&path) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    Ok(())
+}
+
 /// Copy or link still images into `out_dir` (sorted by name).
 pub fn import_stills(
     sources: &[PathBuf],
@@ -108,6 +123,7 @@ pub fn import_stills(
 ) -> Result<Vec<PathBuf>, MediaError> {
     let out_dir = out_dir.as_ref();
     std::fs::create_dir_all(out_dir)?;
+    clear_frame_images(out_dir)?;
     let mut images: Vec<&PathBuf> = sources.iter().filter(|p| is_image_path(p)).collect();
     images.sort();
     let mut out = Vec::with_capacity(images.len());
@@ -192,6 +208,10 @@ mod tests {
             .unwrap();
         assert!(vf.contains("scene"));
         assert!(vf.contains("fps=5"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-fps_mode" && w[1] == "vfr"));
+        assert!(!args.iter().any(|a| a == "-vsync"));
     }
 
     #[test]

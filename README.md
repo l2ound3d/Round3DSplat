@@ -10,7 +10,7 @@ License: **Apache-2.0**.
 
 | Crate | Role |
 | --- | --- |
-| `splat-app` | egui / eframe desktop shell + `pipeline` CLI |
+| `splat-app` | egui GUI (`splat-app`) + console CLI (`splat-cli`) |
 | `splat-core` | Project model, object-scale presets, runtime path discovery |
 | `splat-jobs` | Job queue, MVP pipeline, JSONL worker protocol |
 | `splat-sfm` | COLMAP command builders |
@@ -38,13 +38,16 @@ import media → ffmpeg extract (if video) → COLMAP → gsplat MCMC → PLY
 Dry-run (no GPU — CI-safe):
 
 ```bash
-cargo run -p splat-app -- pipeline \
+cargo run -p splat-app --bin splat-cli -- pipeline \
   --input /path/to/video.mp4 \
   --project-root /tmp/r3d-demo \
-  --dry-run
+  --dry-run \
+  --python /path/to/.venv/bin/python
 ```
 
-Real GPU train is **opt-in**: `--allow-gpu` and `ROUND3DSPLAT_ALLOW_GPU=1`, plus BYO ffmpeg/COLMAP/Python. Cargo feature `gpu-train` documents the same intent; cloud CI leaves it off.
+Real GPU train is **opt-in**: **both** `--allow-gpu` and `ROUND3DSPLAT_ALLOW_GPU=1`, plus BYO ffmpeg/COLMAP/Python. Cargo feature `gpu-train` documents the same intent; cloud CI leaves it off.
+
+Python is **not** taken from bare `PATH` (avoids Windows Store stubs / unrelated agent venvs). Use `--python`, `ROUND3DSPLAT_PYTHON`, a project `.venv`, or `uv python find`.
 
 ### Tool env vars
 
@@ -59,8 +62,8 @@ Real GPU train is **opt-in**: `--allow-gpu` and `ROUND3DSPLAT_ALLOW_GPU=1`, plus
 ## Prerequisites
 
 - **Rust** 1.88.0 (see [`rust-toolchain.toml`](rust-toolchain.toml))
-- **Python 3** on `PATH` for the worker (dry-run needs no CUDA)
-- **GPU training** (optional): NVIDIA driver + CUDA 12.8, PyTorch cu128 with `sm_120`, gsplat — see [`docs/windows-mvp-train.md`](docs/windows-mvp-train.md)
+- **Python 3** via `--python` / `ROUND3DSPLAT_PYTHON` / `.venv` / `uv` (dry-run needs no CUDA)
+- **GPU training** (optional): NVIDIA driver + CUDA 12.8, PyTorch cu128 with `sm_120`, gsplat + cloned `examples/simple_trainer.py` — see [`docs/windows-mvp-train.md`](docs/windows-mvp-train.md)
 
 Smoke check (UI one frame):
 
@@ -72,7 +75,7 @@ ROUND3DSPLAT_SMOKE=1 cargo run -p splat-app
 
 1. Rustup (`x86_64-pc-windows-msvc`) + VS 2022 Build Tools (C++).
 2. BYO COLMAP / ffmpeg / CUDA Python as above.
-3. `cargo run -p splat-app -- pipeline --dry-run ...`
+3. `cargo run -p splat-app --bin splat-cli -- pipeline --dry-run --python …`
 
 ## Status
 

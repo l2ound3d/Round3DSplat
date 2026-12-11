@@ -24,6 +24,29 @@ from typing import Any
 
 PROTOCOL_VERSION = 1
 
+# gsplat examples/simple_trainer.py is NOT shipped in the pip wheel — clone the
+# nerfstudio-project/gsplat repo (or set GSPLAT_SIMPLE_TRAINER) before GPU train.
+_SIMPLE_TRAINER_SETUP = (
+    "gsplat examples/simple_trainer.py was not found. "
+    "The pip wheel does not include examples/. Clone "
+    "https://github.com/nerfstudio-project/gsplat and set "
+    "GSPLAT_SIMPLE_TRAINER to <repo>/examples/simple_trainer.py "
+    "(see docs/windows-mvp-train.md)."
+)
+
+
+def configure_utf8() -> None:
+    """Best-effort UTF-8 stdout/stderr on Windows consoles."""
+    os.environ.setdefault("PYTHONUTF8", "1")
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:  # noqa: BLE001 — console may not support reconfigure
+                pass
+
 
 def emit(event: dict[str, Any]) -> None:
     """Write one JSONL event to stdout and flush."""
@@ -80,7 +103,6 @@ def emit_error(message: str, retriable: bool = False) -> None:
 def write_placeholder_ply(path: Path, note: str) -> None:
     """Minimal ASCII PLY so downstream path plumbing can be tested without GPU."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Very small point set; not a valid 3DGS train artifact — dry-run only.
     body = f"""ply
 format ascii 1.0
 comment Round3DSplat dry-run placeholder ({note})
@@ -117,20 +139,88 @@ def dry_run_train(config: dict[str, Any], job_dir: Path) -> Path:
     return result
 
 
+def strategy_subcommand(settings: dict[str, Any]) -> str:
+    """Map config strategy → simple_trainer subcommand (default|mcmc only)."""
+    raw = settings.get("strategy", "mcmc")
+    if isinstance(raw, dict):
+        raw = raw.get("name") or raw.get("type") or "mcmc"
+    name = str(raw).strip().lower()
+    if name in ("absgrad", "default"):
+        return "default"
+    if name == "mcmc":
+        return "mcmc"
+    raise RuntimeError(
+        f"unsupported gsplat strategy {raw!r}; expected mcmc or absgrad "
+        "(mapped to simple_trainer subcommands mcmc|default)"
+    )
+
+
+def find_simple_trainer() -> Path:
+    """Locate examples/simple_trainer.py (not included in the gsplat pip wheel)."""
+    env = os.environ.get("GSPLAT_SIMPLE_TRAINER", "").strip()
+    candidates: list[Path] = []
+    if env:
+        candidates.append(Path(env))
+    try:
+        import gsplat
+
+        gsplat_root = Path(gsplat.__file__).resolve().parent
+        candidates.append(gsplat_root.parent / "examples" / "simple_trainer.py")
+    except Exception:
+        pass
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise RuntimeError(_SIMPLE_TRAINER_SETUP)
+
+
+def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = None) -> list[str]:
+    """Build argv after the Python interpreter for gsplat simple_trainer.py."""
+    settings = config.get("settings") or {}
+    data_dir = Path(config["data_dir"])
+    output_dir = Path(config["output_dir"])
+    cap_max = int(settings.get("cap_max") or 2_000_000)
+    max_steps = int(settings.get("max_steps") or 30_000)
+    antialiased = bool(settings.get("antialiased", True))
+    sub = strategy_subcommand(settings)
+    script = trainer if trainer is not None else find_simple_trainer()
+
+    argv: list[str] = [
+        str(script),
+        sub,
+        "--disable_viewer",
+        "--save_ply",
+        "--ply_steps",
+        str(max_steps),
+        "--strategy.cap-max",
+        str(cap_max),
+        "--data_factor",
+        "1",
+        "--data_dir",
+        str(data_dir),
+        "--result_dir",
+        str(output_dir),
+        "--max_steps",
+        str(max_steps),
+    ]
+    if sub == "default":
+        # Absgrad densification lives on DefaultStrategy only.
+        argv.append("--strategy.absgrad")
+    if antialiased:
+        argv.append("--antialiased")
+    return argv
+
+
 def real_train(config: dict[str, Any]) -> Path:
     """Invoke gsplat training when GPU is allowed.
 
-    This path intentionally imports torch/gsplat only when called so dry-run
-    works on machines without CUDA (including cloud CI).
+    Imports torch/gsplat only when called so dry-run works without CUDA.
     """
     settings = config.get("settings") or {}
-    data_dir = Path(config["data_dir"])
     output_dir = Path(config["output_dir"])
     result_ply = Path(config["result_ply"])
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Prefer the official examples entrypoint when available on PYTHONPATH /
-    # site-packages. Exact Windows command is documented in windows-mvp-train.md.
     try:
         import torch  # noqa: F401
     except Exception as exc:  # pragma: no cover - env specific
@@ -139,54 +229,16 @@ def real_train(config: dict[str, Any]) -> Path:
             "Use --dry-run or install cu128 torch + gsplat (see docs/windows-mvp-train.md)."
         ) from exc
 
-    strategy = settings.get("strategy", "mcmc")
-    cap_max = int(settings.get("cap_max") or 2_000_000)
     max_steps = int(settings.get("max_steps") or 30_000)
-    antialiased = bool(settings.get("antialiased", True))
+    trainer = find_simple_trainer()
+    argv = build_simple_trainer_argv(config, trainer=trainer)
 
-    emit_progress(fraction=0.0, iter_=0, max_iter=max_steps, message=f"start {strategy}")
-
-    # Attempt to locate simple_trainer from gsplat examples; if missing, fail clearly.
-    trainer = None
-    try:
-        import runpy
-        import gsplat
-
-        gsplat_root = Path(gsplat.__file__).resolve().parent
-        candidates = [
-            gsplat_root.parent / "examples" / "simple_trainer.py",
-            Path(os.environ.get("GSPLAT_SIMPLE_TRAINER", "")),
-        ]
-        for cand in candidates:
-            if cand and cand.is_file():
-                trainer = cand
-                break
-    except Exception as exc:  # pragma: no cover
-        raise RuntimeError(f"gsplat not available: {exc}") from exc
-
-    if trainer is None:
-        raise RuntimeError(
-            "gsplat examples/simple_trainer.py not found. "
-            "Set GSPLAT_SIMPLE_TRAINER to the script path, or run the documented "
-            "Windows train command manually (docs/windows-mvp-train.md)."
-        )
-
-    # Build argv compatible with gsplat simple_trainer.py (mcmc subcommand).
-    argv = [
-        str(trainer),
-        str(strategy),
-        "--data_dir",
-        str(data_dir),
-        "--result_dir",
-        str(output_dir),
-        "--max_steps",
-        str(max_steps),
-        "--cap_max",
-        str(cap_max),
-    ]
-    if antialiased:
-        argv.append("--antialiased")
-
+    emit_progress(
+        fraction=0.0,
+        iter_=0,
+        max_iter=max_steps,
+        message=f"start {strategy_subcommand(settings)}",
+    )
     emit(
         {
             "type": "log",
@@ -195,29 +247,30 @@ def real_train(config: dict[str, Any]) -> Path:
         }
     )
 
-    # runpy does not take argv cleanly for click/tyro CLIs — use subprocess.
     import subprocess
 
     env = os.environ.copy()
     env.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
     proc = subprocess.Popen(
         [sys.executable, *argv],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         env=env,
     )
     assert proc.stdout is not None
     for line in proc.stdout:
         sys.stderr.write(line)
-        # Best-effort iter scrape; UI primarily uses our synthetic updates if none.
         if "step" in line.lower() or "iter" in line.lower():
             emit_progress(message=line.strip()[:200])
     code = proc.wait()
     if code != 0:
         raise RuntimeError(f"simple_trainer exited {code}")
 
-    # Common gsplat output locations — copy/link to canonical export path.
     candidates = list(output_dir.rglob("*.ply"))
     if not candidates:
         raise RuntimeError(f"no PLY produced under {output_dir}")
@@ -233,6 +286,7 @@ def load_config(path: Path) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_utf8()
     parser = argparse.ArgumentParser(description="Round3DSplat gsplat JSONL worker")
     parser.add_argument("--job-dir", type=Path, required=True)
     parser.add_argument("--config", type=Path, required=True)

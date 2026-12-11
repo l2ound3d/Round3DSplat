@@ -1,12 +1,16 @@
 //! Discover / configure external tools (ffmpeg, COLMAP, Python).
 //!
 //! Portable `runtime/` bundles come later. For MVP, bring-your-own paths via
-//! env vars (preferred) or `PATH` lookup. Windows host notes:
-//! `docs/windows-mvp-train.md`.
+//! env vars (preferred) or `PATH` lookup (ffmpeg/COLMAP only).
+//!
+//! Python is **not** taken from bare `PATH` (avoids WindowsApps stubs / Hermes
+//! agent venvs). Use `ROUND3DSPLAT_PYTHON`, `--python`, a project `.venv`, or
+//! `uv`-managed interpreters. Windows host notes: `docs/windows-mvp-train.md`.
 
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Environment variable names (highest priority first per tool).
 pub mod env_keys {
@@ -34,19 +38,24 @@ pub struct RuntimePaths {
 pub enum RuntimeError {
     #[error("tool not found: {tool} (set {hint} or add it to PATH)")]
     NotFound { tool: String, hint: String },
+    #[error("python not found: set {hint}, pass --python, create .venv, or install via uv")]
+    PythonNotFound { hint: String },
+    #[error("GPU preflight failed: {0}")]
+    GpuPreflight(String),
 }
 
 impl RuntimePaths {
-    /// Resolve tools from env overrides, then `PATH`.
+    /// Resolve ffmpeg/COLMAP from env/`PATH`, and Python without PATH fallback.
     pub fn discover() -> Result<Self, RuntimeError> {
+        Self::discover_with_python(None)
+    }
+
+    /// Like [`discover`](Self::discover) but honors an explicit `--python` path.
+    pub fn discover_with_python(python: Option<&Path>) -> Result<Self, RuntimeError> {
         Ok(Self {
             ffmpeg: resolve_tool("ffmpeg", env_keys::FFMPEG, &["ffmpeg", "ffmpeg.exe"])?,
             colmap: resolve_tool("colmap", env_keys::COLMAP, &["colmap", "colmap.exe"])?,
-            python: resolve_tool(
-                "python",
-                env_keys::PYTHON,
-                &["python", "python3", "python.exe"],
-            )?,
+            python: resolve_python(python)?,
             gsplat_worker_dir: env::var_os(env_keys::WORKER_DIR).map(PathBuf::from),
         })
     }
@@ -74,6 +83,111 @@ impl RuntimePaths {
     }
 }
 
+/// Resolve a usable Python interpreter (never bare PATH — avoids Hermes / Store stubs).
+pub fn resolve_python(explicit: Option<&Path>) -> Result<PathBuf, RuntimeError> {
+    if let Some(path) = explicit {
+        if path_is_usable(path) {
+            return Ok(path.to_path_buf());
+        }
+        return Err(RuntimeError::PythonNotFound {
+            hint: format!("--python {}", path.display()),
+        });
+    }
+    if let Ok(value) = env::var(env_keys::PYTHON) {
+        let path = PathBuf::from(&value);
+        if path_is_usable(&path) {
+            return Ok(path);
+        }
+        return Err(RuntimeError::PythonNotFound {
+            hint: env_keys::PYTHON.into(),
+        });
+    }
+    for candidate in venv_python_candidates() {
+        if path_is_usable(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    if let Some(uv_py) = find_uv_python() {
+        return Ok(uv_py);
+    }
+    Err(RuntimeError::PythonNotFound {
+        hint: env_keys::PYTHON.into(),
+    })
+}
+
+fn venv_python_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // Walk cwd and a few parents for project .venv / venv.
+    let mut dir = Some(cwd.as_path());
+    for _ in 0..4 {
+        let Some(d) = dir else { break };
+        out.push(d.join(".venv").join("Scripts").join("python.exe"));
+        out.push(d.join(".venv").join("bin").join("python3"));
+        out.push(d.join(".venv").join("bin").join("python"));
+        out.push(d.join("venv").join("Scripts").join("python.exe"));
+        out.push(d.join("venv").join("bin").join("python3"));
+        dir = d.parent();
+    }
+    out
+}
+
+fn find_uv_python() -> Option<PathBuf> {
+    let uv = find_on_path("uv")?;
+    let output = Command::new(uv).args(["python", "find"]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.lines().next()?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(line);
+    path_is_usable(&path).then_some(path)
+}
+
+/// Verify torch + gsplat import and CUDA sm_120 (Blackwell / RTX 5090) before GPU train.
+pub fn preflight_gpu_python(python: &Path) -> Result<(), RuntimeError> {
+    let script = r#"
+import sys
+try:
+    import torch
+    import gsplat  # noqa: F401
+except Exception as exc:
+    print(f"import_failed:{exc}", file=sys.stderr)
+    sys.exit(2)
+if not torch.cuda.is_available():
+    print("cuda_unavailable", file=sys.stderr)
+    sys.exit(3)
+major, minor = torch.cuda.get_device_capability(0)
+sm = f"sm_{major}{minor}"
+print(sm)
+if (major, minor) != (12, 0):
+    print(f"need_sm_120_got_{sm}", file=sys.stderr)
+    sys.exit(4)
+"#;
+    let output = Command::new(python)
+        .args(["-c", script])
+        .output()
+        .map_err(|e| RuntimeError::GpuPreflight(format!("spawn {}: {e}", python.display())))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Err(RuntimeError::GpuPreflight(format!(
+        "torch+gsplat+sm_120 check failed (status {}): {}{}",
+        output.status,
+        stderr.trim(),
+        if stdout.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", stdout.trim())
+        }
+    )))
+}
+
 fn resolve_tool(tool: &str, env_key: &str, candidates: &[&str]) -> Result<PathBuf, RuntimeError> {
     if let Ok(value) = env::var(env_key) {
         let path = PathBuf::from(value);
@@ -96,8 +210,9 @@ fn resolve_tool(tool: &str, env_key: &str, candidates: &[&str]) -> Result<PathBu
     })
 }
 
-fn path_is_usable(path: &Path) -> bool {
-    path.is_file() || path.exists()
+/// True only for an existing regular file (not a directory / dangling alias).
+pub fn path_is_usable(path: &Path) -> bool {
+    path.is_file()
 }
 
 /// Return the absolute path to `name` if it exists on `PATH`.
@@ -105,7 +220,7 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
         let candidate = dir.join(name);
-        if candidate.is_file() {
+        if path_is_usable(&candidate) {
             return Some(candidate);
         }
         // Windows: accept name without extension when PATH entry is exact.
@@ -113,7 +228,7 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
         {
             for ext in ["exe", "bat", "cmd"] {
                 let with_ext = dir.join(format!("{name}.{ext}"));
-                if with_ext.is_file() {
+                if path_is_usable(&with_ext) {
                     return Some(with_ext);
                 }
             }
@@ -153,6 +268,9 @@ mod tests {
         let dir = env::temp_dir().join(format!("r3d-runtime-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        #[cfg(windows)]
+        let fake = dir.join("my-ffmpeg.exe");
+        #[cfg(not(windows))]
         let fake = dir.join("my-ffmpeg");
         fs::write(&fake, b"#!/bin/sh\n").unwrap();
         #[cfg(unix)]
@@ -171,6 +289,18 @@ mod tests {
     }
 
     #[test]
+    fn path_is_usable_requires_file() {
+        let dir = env::temp_dir().join(format!("r3d-usable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(!path_is_usable(&dir));
+        let file = dir.join("tool.bin");
+        fs::write(&file, b"x").unwrap();
+        assert!(path_is_usable(&file));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn allow_gpu_defaults_false() {
         let _guard = ENV_LOCK.lock().unwrap();
         env::remove_var(env_keys::ALLOW_GPU);
@@ -178,5 +308,19 @@ mod tests {
         env::set_var(env_keys::ALLOW_GPU, "1");
         assert!(RuntimePaths::allow_gpu_from_env());
         env::remove_var(env_keys::ALLOW_GPU);
+    }
+
+    #[test]
+    fn resolve_python_prefers_explicit() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = env::temp_dir().join(format!("r3d-py-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let py = dir.join("python.exe");
+        fs::write(&py, b"x").unwrap();
+        env::remove_var(env_keys::PYTHON);
+        let resolved = resolve_python(Some(&py)).unwrap();
+        assert_eq!(resolved, py);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

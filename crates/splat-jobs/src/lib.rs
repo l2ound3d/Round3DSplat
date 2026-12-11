@@ -32,6 +32,8 @@ pub struct JobStatus {
     pub kind: JobKind,
     pub state: JobState,
     pub progress: Option<WorkerProgress>,
+    /// OS process id of the active worker/child (for process-tree cancel).
+    pub child_pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +72,7 @@ impl JobSupervisor {
             kind: JobKind::Train,
             state: JobState::Queued,
             progress: None,
+            child_pid: None,
         });
         id
     }

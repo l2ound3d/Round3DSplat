@@ -13,5 +13,14 @@ python workers/gsplat/worker.py \
 
 ## Real train
 
-Requires `ROUND3DSPLAT_ALLOW_GPU=1`, `--allow-gpu`, and a working torch/gsplat stack.
+Requires `ROUND3DSPLAT_ALLOW_GPU=1`, `--allow-gpu`, torch/gsplat, and
+`GSPLAT_SIMPLE_TRAINER` pointing at a cloned `examples/simple_trainer.py`
+(not shipped in the pip wheel).
+
 Full Windows 11 + RTX 5090 command: [`docs/windows-mvp-train.md`](../../docs/windows-mvp-train.md).
+
+## Unit tests
+
+```bash
+python workers/gsplat/test_worker_argv.py
+```
