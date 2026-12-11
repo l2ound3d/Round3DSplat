@@ -97,8 +97,20 @@ class BuildArgvTests(unittest.TestCase):
         trainer = Path("/repo/examples/simple_trainer.py")
 
         class FakeStdout:
-            def __iter__(self):
-                return iter(["step 1\n"])
+            def __init__(self, text: str = "step 1\n"):
+                self._data = text
+                self._i = 0
+
+            def read(self, n: int = -1) -> str:
+                if self._i >= len(self._data):
+                    return ""
+                if n is None or n < 0:
+                    chunk = self._data[self._i :]
+                    self._i = len(self._data)
+                    return chunk
+                chunk = self._data[self._i : self._i + n]
+                self._i += len(chunk)
+                return chunk
 
         class FakeProc:
             def __init__(self, out_dir: Path):
@@ -156,9 +168,13 @@ class BuildArgvTests(unittest.TestCase):
     def test_real_train_absgrad_argv(self) -> None:
         trainer = Path("/repo/examples/simple_trainer.py")
 
+        class FakeStdout:
+            def read(self, n: int = -1) -> str:
+                return ""
+
         class FakeProc:
             def __init__(self, out_dir: Path):
-                self.stdout = iter([])
+                self.stdout = FakeStdout()
                 self._out_dir = out_dir
 
             def wait(self):
@@ -202,9 +218,13 @@ class BuildArgvTests(unittest.TestCase):
     def test_nonzero_exit_requires_final_step_ply(self) -> None:
         trainer = Path("/repo/examples/simple_trainer.py")
 
+        class FakeStdout:
+            def read(self, n: int = -1) -> str:
+                return ""
+
         class FakeProc:
             def __init__(self):
-                self.stdout = iter([])
+                self.stdout = FakeStdout()
 
             def wait(self):
                 return 1
@@ -233,6 +253,56 @@ class BuildArgvTests(unittest.TestCase):
                     self.worker.real_train(config)
             self.assertIn("exited 1", str(ctx.exception))
             self.assertIn("point_cloud_29999.ply", str(ctx.exception))
+
+
+class ProgressParseTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.worker = load_worker()
+
+    def test_tqdm_cr_chunk_with_loss_and_fraction(self) -> None:
+        chunk = "loss=0.042| sh degree=0|:  45%|████| 13500/30000 [01:23<01:45, 98.12it/s]"
+        parsed = self.worker.parse_simple_trainer_progress(chunk, max_iter=30_000)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["iter"], 13500)
+        self.assertEqual(parsed["max_iter"], 30000)
+        self.assertAlmostEqual(parsed["fraction"], 0.45, places=5)
+        self.assertAlmostEqual(parsed["loss"], 0.042, places=5)
+        self.assertIn("psnr", parsed)  # estimated from loss
+
+    def test_eval_psnr_line(self) -> None:
+        chunk = "PSNR: 28.125, SSIM: 0.9123, LPIPS: 0.045"
+        parsed = self.worker.parse_simple_trainer_progress(chunk, max_iter=30_000)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertAlmostEqual(parsed["psnr"], 28.125, places=5)
+
+    def test_step_line_uses_max_iter(self) -> None:
+        parsed = self.worker.parse_simple_trainer_progress("Step: 6999 {'mem': 1.2}", max_iter=30_000)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["iter"], 6999)
+        self.assertEqual(parsed["max_iter"], 30000)
+        self.assertAlmostEqual(parsed["fraction"], 6999 / 30000, places=5)
+
+    def test_iter_cr_lf_chunks_splits_carriage_return(self) -> None:
+        class FakeStream:
+            def __init__(self):
+                self._parts = ["loss=0.1| 10/100\r", "loss=0.05| 50/100\n", ""]
+                self._i = 0
+
+            def read(self, n: int = -1) -> str:
+                if self._i >= len(self._parts):
+                    return ""
+                part = self._parts[self._i]
+                self._i += 1
+                return part
+
+        chunks = list(self.worker.iter_cr_lf_chunks(FakeStream()))
+        self.assertEqual(len(chunks), 2)
+        self.assertIn("10/100", chunks[0])
+        self.assertIn("50/100", chunks[1])
 
 
 if __name__ == "__main__":

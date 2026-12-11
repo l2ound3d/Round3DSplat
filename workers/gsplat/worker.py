@@ -71,6 +71,7 @@ def emit_progress(
     iter_: int | None = None,
     max_iter: int | None = None,
     loss: float | None = None,
+    psnr: float | None = None,
     message: str | None = None,
 ) -> None:
     payload: dict[str, Any] = {"type": "progress"}
@@ -82,9 +83,107 @@ def emit_progress(
         payload["max_iter"] = max_iter
     if loss is not None:
         payload["loss"] = loss
+    if psnr is not None:
+        payload["psnr"] = psnr
     if message is not None:
         payload["message"] = message
     emit(payload)
+
+
+def parse_simple_trainer_progress(
+    chunk: str,
+    *,
+    max_iter: int | None = None,
+) -> dict[str, Any] | None:
+    """Parse one simple_trainer / tqdm / eval chunk into progress fields.
+
+    Handles both ``\\n`` and ``\\r`` delimited tqdm updates. Returns None when the
+    chunk carries no usable iter/loss/PSNR signal.
+    """
+    import re
+
+    text = chunk.strip()
+    if not text:
+        return None
+
+    out: dict[str, Any] = {"message": text[:200]}
+
+    # Eval line: "PSNR: 28.123, SSIM: ..."
+    m_psnr = re.search(r"PSNR:\s*([0-9]+(?:\.[0-9]+)?)", text, flags=re.IGNORECASE)
+    if m_psnr:
+        out["psnr"] = float(m_psnr.group(1))
+
+    # Train desc: "loss=0.123| sh degree=0|"
+    m_loss = re.search(r"loss=([0-9]+(?:\.[0-9]+)?)", text, flags=re.IGNORECASE)
+    if m_loss:
+        out["loss"] = float(m_loss.group(1))
+
+    # tqdm counter: "13500/30000" (prefer the last match — postfix style)
+    m_frac = None
+    for m in re.finditer(r"(\d+)\s*/\s*(\d+)", text):
+        m_frac = m
+    if m_frac is not None:
+        cur = int(m_frac.group(1))
+        total = int(m_frac.group(2))
+        if total > 0:
+            out["iter"] = cur
+            out["max_iter"] = total
+            out["fraction"] = min(1.0, cur / total)
+    else:
+        # "Step: 6999" or bare "step 1234"
+        m_step = re.search(r"(?:Step:\s*|step\s+)(\d+)", text, flags=re.IGNORECASE)
+        if m_step is not None:
+            cur = int(m_step.group(1))
+            out["iter"] = cur
+            if max_iter and max_iter > 0:
+                out["max_iter"] = max_iter
+                out["fraction"] = min(1.0, cur / max_iter)
+        else:
+            m_pct = re.search(r"(\d+(?:\.\d+)?)\s*%", text)
+            if m_pct is not None and max_iter and max_iter > 0:
+                frac = min(1.0, float(m_pct.group(1)) / 100.0)
+                out["fraction"] = frac
+                out["max_iter"] = max_iter
+                out["iter"] = int(round(frac * max_iter))
+
+    # Estimate PSNR from loss when eval PSNR is absent.
+    if "psnr" not in out and "loss" in out:
+        loss_v = float(out["loss"])
+        if loss_v > 1e-12:
+            import math
+
+            out["psnr"] = -10.0 * math.log10(loss_v)
+
+    useful = any(k in out for k in ("iter", "fraction", "loss", "psnr"))
+    return out if useful else None
+
+
+def iter_cr_lf_chunks(stream: Any):
+    """Yield trainer output chunks split on either ``\\r`` or ``\\n``."""
+    buf = ""
+    while True:
+        block = stream.read(4096)
+        if not block:
+            if buf.strip():
+                yield buf
+            break
+        buf += block
+        while True:
+            i_r = buf.find("\r")
+            i_n = buf.find("\n")
+            if i_r < 0 and i_n < 0:
+                break
+            if i_r < 0:
+                i = i_n
+            elif i_n < 0:
+                i = i_r
+            else:
+                i = min(i_r, i_n)
+            yield buf[:i]
+            j = i + 1
+            while j < len(buf) and buf[j] in "\r\n":
+                j += 1
+            buf = buf[j:]
 
 
 def emit_done(success: bool, outputs: list[str] | None = None, message: str | None = None) -> None:
@@ -431,10 +530,24 @@ def real_train(config: dict[str, Any]) -> Path:
         env=env,
     )
     assert proc.stdout is not None
-    for line in proc.stdout:
-        sys.stderr.write(line)
-        if "step" in line.lower() or "iter" in line.lower():
-            emit_progress(message=line.strip()[:200])
+    last_psnr: float | None = None
+    for chunk in iter_cr_lf_chunks(proc.stdout):
+        sys.stderr.write(chunk)
+        if not chunk.endswith("\n"):
+            sys.stderr.write("\n")
+        parsed = parse_simple_trainer_progress(chunk, max_iter=max_steps)
+        if not parsed:
+            continue
+        if "psnr" in parsed:
+            last_psnr = float(parsed["psnr"])
+        emit_progress(
+            fraction=parsed.get("fraction"),
+            iter_=parsed.get("iter"),
+            max_iter=parsed.get("max_iter", max_steps),
+            loss=parsed.get("loss"),
+            psnr=parsed.get("psnr", last_psnr),
+            message=parsed.get("message"),
+        )
     code = proc.wait()
     src = select_train_ply(
         output_dir,

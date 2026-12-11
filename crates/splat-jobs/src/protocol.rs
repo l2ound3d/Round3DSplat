@@ -53,6 +53,9 @@ pub struct WorkerProgress {
     pub max_iter: Option<u64>,
     #[serde(default)]
     pub loss: Option<f64>,
+    /// Eval PSNR from the trainer when known (dB).
+    #[serde(default)]
+    pub psnr: Option<f64>,
     #[serde(default)]
     pub eta_secs: Option<f64>,
     #[serde(default)]
@@ -151,6 +154,7 @@ mod tests {
             iter: Some(1000),
             max_iter: Some(30_000),
             loss: Some(0.042),
+            psnr: None,
             eta_secs: Some(120.0),
             message: Some("mcmc".into()),
         });

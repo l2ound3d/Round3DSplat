@@ -134,7 +134,10 @@ fn venv_python_candidates() -> Vec<PathBuf> {
 
 fn find_uv_python() -> Option<PathBuf> {
     let uv = find_on_path("uv")?;
-    let output = Command::new(uv).args(["python", "find"]).output().ok()?;
+    let mut cmd = Command::new(uv);
+    cmd.args(["python", "find"]);
+    apply_create_no_window(&mut cmd);
+    let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -215,9 +218,21 @@ print(str(trainer))
     run_python_preflight(python, script, "simple_trainer+tyro")
 }
 
+fn apply_create_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd;
+}
+
 fn run_python_preflight(python: &Path, script: &str, label: &str) -> Result<(), RuntimeError> {
-    let output = Command::new(python)
-        .args(["-c", script])
+    let mut cmd = Command::new(python);
+    cmd.args(["-c", script]);
+    apply_create_no_window(&mut cmd);
+    let output = cmd
         .output()
         .map_err(|e| RuntimeError::GpuPreflight(format!("spawn {}: {e}", python.display())))?;
     if output.status.success() {

@@ -43,6 +43,10 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+enum PlyLoadMsg {
+    Done(Result<(PathBuf, SplatScene), String>),
+}
+
 struct Round3DSplatApp {
     project: ProjectManifest,
     jobs: JobSupervisor,
@@ -62,6 +66,8 @@ struct Round3DSplatApp {
     hud: TrainHud,
     pipeline_rx: Option<mpsc::Receiver<UiPipelineMsg>>,
     cancel: Option<CancelToken>,
+    ply_rx: Option<mpsc::Receiver<PlyLoadMsg>>,
+    ply_loading: bool,
 }
 
 impl Round3DSplatApp {
@@ -86,7 +92,7 @@ impl Round3DSplatApp {
             camera: OrbitCamera::default(),
             frame_policy: FramePolicy::default(),
             export_format: ExportFormat::Ply,
-            status: "Drop media or a .ply — orbit drag, scroll zoom.".into(),
+            status: "Drop media or a .ply — LMB orbit, MMB/RMB pan, scroll zoom.".into(),
             input_path: String::new(),
             project_root: String::new(),
             python_path: String::new(),
@@ -99,28 +105,42 @@ impl Round3DSplatApp {
             hud: TrainHud::default(),
             pipeline_rx: None,
             cancel: None,
+            ply_rx: None,
+            ply_loading: false,
         }
     }
 
     fn load_ply_path(&mut self, path: &Path) {
-        match load_splat(path) {
-            Ok(scene) => {
-                self.camera.frame_bounds(scene.center, scene.radius);
-                self.ply_path = path.display().to_string();
-                self.status = format!(
-                    "Loaded {} Gaussians from {}",
-                    scene.len(),
-                    path.file_name().and_then(|s| s.to_str()).unwrap_or("ply")
-                );
-                if let Some(gpu) = &self.viewport {
-                    gpu.upload_scene(&scene, self.view_quality);
-                }
-                self.scene = Some(scene);
-            }
-            Err(err) => {
-                self.status = format!("PLY load failed: {err}");
-            }
+        let path = path.to_path_buf();
+        self.ply_path = path.display().to_string();
+        self.ply_loading = true;
+        self.status = format!(
+            "Loading {}…",
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("ply")
+        );
+        let (tx, rx) = mpsc::channel();
+        self.ply_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = load_splat(&path)
+                .map(|scene| (path.clone(), scene))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(PlyLoadMsg::Done(result));
+        });
+    }
+
+    fn apply_loaded_scene(&mut self, path: PathBuf, scene: SplatScene) {
+        self.camera.frame_bounds(scene.center, scene.radius);
+        self.ply_path = path.display().to_string();
+        self.status = format!(
+            "Loaded {} Gaussians from {}",
+            scene.len(),
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("ply")
+        );
+        if let Some(gpu) = &self.viewport {
+            gpu.upload_scene(&scene, self.view_quality);
         }
+        self.scene = Some(scene);
+        self.ply_loading = false;
     }
 
     fn ingest_dropped_path(&mut self, path: PathBuf) {
@@ -172,6 +192,7 @@ impl eframe::App for Round3DSplatApp {
             self.ingest_dropped_path(path);
         }
 
+        self.poll_ply_load(ctx);
         self.poll_pipeline(ctx);
 
         egui::TopBottomPanel::top("menu")
@@ -262,7 +283,10 @@ impl eframe::App for Round3DSplatApp {
                     });
                     ui.label("PLY path");
                     ui.text_edit_singleline(&mut self.ply_path);
-                    if ui.button("Load PLY").clicked() {
+                    if ui
+                        .add_enabled(!self.ply_loading, egui::Button::new("Load PLY"))
+                        .clicked()
+                    {
                         let p = PathBuf::from(self.ply_path.trim());
                         if p.as_os_str().is_empty() {
                             self.status = "Set a PLY path first.".into();
@@ -270,7 +294,10 @@ impl eframe::App for Round3DSplatApp {
                             self.load_ply_path(&p);
                         }
                     }
-                    if let Some(scene) = &self.scene {
+                    ui.checkbox(&mut self.camera.flip_up, "Flip up axis (−Y)");
+                    if self.ply_loading {
+                        ui.label(egui::RichText::new("Loading PLY…").small().weak());
+                    } else if let Some(scene) = &self.scene {
                         ui.label(
                             egui::RichText::new(format!("{} Gaussians", scene.len()))
                                 .small()
@@ -346,10 +373,16 @@ impl eframe::App for Round3DSplatApp {
                 let (rect, response) =
                     ui.allocate_exact_size(full.size(), egui::Sense::click_and_drag());
 
-                // Orbit / zoom.
-                if response.dragged() {
+                // Orbit (LMB) / pan (MMB or RMB) / zoom.
+                if response.dragged_by(egui::PointerButton::Primary) {
                     let delta = response.drag_delta();
                     self.camera.orbit(delta.x, delta.y);
+                }
+                if response.dragged_by(egui::PointerButton::Middle)
+                    || response.dragged_by(egui::PointerButton::Secondary)
+                {
+                    let delta = response.drag_delta();
+                    self.camera.pan(delta.x, delta.y);
                 }
                 let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                 if response.hovered() && scroll.abs() > 0.0 {
@@ -374,6 +407,14 @@ impl eframe::App for Round3DSplatApp {
                         paint_viewport(ui, rect, gpu, &self.camera, self.view_quality);
                     }
                 }
+
+                ui.painter().text(
+                    egui::pos2(rect.right() - 12.0, rect.top() + 12.0),
+                    egui::Align2::RIGHT_TOP,
+                    "point-sprite preview",
+                    egui::FontId::proportional(12.0),
+                    egui::Color32::from_rgb(140, 150, 165),
+                );
 
                 // Live training HUD overlay.
                 let hud_rect = egui::Rect::from_min_size(
@@ -423,17 +464,25 @@ impl eframe::App for Round3DSplatApp {
                     hud_ui.label(egui::RichText::new(msg).small().weak());
                 }
 
-                if self.scene.is_none() {
+                if self.ply_loading {
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        "Drop a trained .ply  ·  drag to orbit",
+                        "Loading PLY…",
+                        egui::FontId::proportional(18.0),
+                        egui::Color32::from_rgb(160, 170, 185),
+                    );
+                } else if self.scene.is_none() {
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Drop a trained .ply  ·  LMB orbit · MMB/RMB pan",
                         egui::FontId::proportional(18.0),
                         egui::Color32::from_rgb(120, 128, 140),
                     );
                 }
 
-                if response.hovered() || self.pipeline_rx.is_some() {
+                if response.hovered() || self.pipeline_rx.is_some() || self.ply_loading {
                     ctx.request_repaint();
                 }
             });
@@ -441,6 +490,33 @@ impl eframe::App for Round3DSplatApp {
 }
 
 impl Round3DSplatApp {
+    fn poll_ply_load(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.ply_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(PlyLoadMsg::Done(Ok((path, scene)))) => {
+                self.ply_rx = None;
+                self.apply_loaded_scene(path, scene);
+                ctx.request_repaint();
+            }
+            Ok(PlyLoadMsg::Done(Err(err))) => {
+                self.ply_rx = None;
+                self.ply_loading = false;
+                self.status = format!("PLY load failed: {err}");
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.ply_rx = None;
+                self.ply_loading = false;
+                self.status = "PLY load failed: worker disconnected".into();
+            }
+        }
+    }
+
     fn poll_pipeline(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.pipeline_rx else {
             return;
@@ -464,7 +540,7 @@ impl Round3DSplatApp {
                     self.hud.iter = p.iter;
                     self.hud.max_iter = p.max_iter;
                     self.hud.loss = p.loss;
-                    self.hud.psnr = p.loss.and_then(estimate_psnr_from_loss);
+                    self.hud.psnr = p.psnr.or_else(|| p.loss.and_then(estimate_psnr_from_loss));
                     self.hud.message = p.message.clone();
                     if let Some(job) = self.jobs.jobs.last_mut() {
                         job.progress = Some(p);
@@ -486,9 +562,19 @@ impl Round3DSplatApp {
                             }
                         }
                         Err(s) => {
+                            let cancelled = s.to_ascii_lowercase().contains("cancel")
+                                || self
+                                    .cancel
+                                    .as_ref()
+                                    .map(CancelToken::is_cancelled)
+                                    .unwrap_or(false);
                             self.status = s;
                             if let Some(job) = self.jobs.jobs.last_mut() {
-                                job.state = splat_jobs::JobState::Failed;
+                                job.state = if cancelled {
+                                    splat_jobs::JobState::Cancelled
+                                } else {
+                                    splat_jobs::JobState::Failed
+                                };
                             }
                         }
                     }

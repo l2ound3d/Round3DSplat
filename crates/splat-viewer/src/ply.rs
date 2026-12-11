@@ -1,8 +1,10 @@
 //! Minimal 3DGS PLY loader (ASCII + binary little-endian).
+//!
+//! Property locations are resolved once from the header (field index + byte
+//! offset). Per-vertex parsing never builds a HashMap.
 
 use crate::{Gaussian, SplatScene, ViewerError};
 use glam::Vec3;
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -51,15 +53,44 @@ impl PropKind {
     }
 }
 
+/// Resolved header locations for the fields we care about.
+#[derive(Debug, Clone)]
+struct VertexLayout {
+    /// Total vertex byte size (binary).
+    stride: usize,
+    x: FieldLoc,
+    y: FieldLoc,
+    z: FieldLoc,
+    f_dc_0: Option<FieldLoc>,
+    f_dc_1: Option<FieldLoc>,
+    f_dc_2: Option<FieldLoc>,
+    opacity: Option<FieldLoc>,
+    scale_0: Option<FieldLoc>,
+    scale_1: Option<FieldLoc>,
+    scale_2: Option<FieldLoc>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FieldLoc {
+    /// Property index within the vertex element (ASCII column).
+    index: usize,
+    /// Byte offset within the binary vertex record.
+    byte_offset: usize,
+    kind: PropKind,
+}
+
 /// Load a 3D Gaussian Splatting PLY into a [`SplatScene`].
 pub fn load_ply(path: impl AsRef<Path>) -> Result<SplatScene, ViewerError> {
     let path = path.as_ref();
     let file = File::open(path).map_err(|e| ViewerError::Io(path.to_path_buf(), e))?;
     let mut reader = BufReader::new(file);
     let (format, vertex_count, props) = parse_header(&mut reader, path)?;
+    let layout = VertexLayout::from_props(&props).ok_or_else(|| {
+        ViewerError::InvalidPly(path.to_path_buf(), "missing x/y/z vertex properties".into())
+    })?;
     let gaussians = match format {
-        PlyFormat::Ascii => read_ascii(&mut reader, vertex_count, &props)?,
-        PlyFormat::BinaryLe => read_binary_le(&mut reader, vertex_count, &props)?,
+        PlyFormat::Ascii => read_ascii(&mut reader, vertex_count, &layout)?,
+        PlyFormat::BinaryLe => read_binary_le(&mut reader, vertex_count, &layout)?,
     };
     if gaussians.is_empty() {
         return Err(ViewerError::Empty(path.to_path_buf()));
@@ -154,46 +185,129 @@ fn parse_header<R: BufRead>(
     Ok((format, vertex_count, props))
 }
 
-fn index_map(props: &[Prop]) -> HashMap<&str, usize> {
-    props
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.name.as_str(), i))
-        .collect()
+impl VertexLayout {
+    fn from_props(props: &[Prop]) -> Option<Self> {
+        let mut byte_offsets = Vec::with_capacity(props.len());
+        let mut running = 0usize;
+        for p in props {
+            byte_offsets.push(running);
+            running += p.kind.size();
+        }
+
+        let loc = |name: &str| -> Option<FieldLoc> {
+            props.iter().enumerate().find_map(|(i, p)| {
+                (p.name == name).then_some(FieldLoc {
+                    index: i,
+                    byte_offset: byte_offsets[i],
+                    kind: p.kind,
+                })
+            })
+        };
+
+        Some(Self {
+            stride: running,
+            x: loc("x")?,
+            y: loc("y")?,
+            z: loc("z")?,
+            f_dc_0: loc("f_dc_0"),
+            f_dc_1: loc("f_dc_1"),
+            f_dc_2: loc("f_dc_2"),
+            opacity: loc("opacity"),
+            scale_0: loc("scale_0"),
+            scale_1: loc("scale_1"),
+            scale_2: loc("scale_2"),
+        })
+    }
 }
 
-fn gaussian_from_values(vals: &HashMap<&str, f32>) -> Option<Gaussian> {
-    let x = *vals.get("x")?;
-    let y = *vals.get("y")?;
-    let z = *vals.get("z")?;
-    let f_dc_0 = vals.get("f_dc_0").copied().unwrap_or(0.0);
-    let f_dc_1 = vals.get("f_dc_1").copied().unwrap_or(0.0);
-    let f_dc_2 = vals.get("f_dc_2").copied().unwrap_or(0.0);
-    // SH0 DC → linear RGB (approx).
+fn read_f32_bytes(buf: &[u8], loc: FieldLoc) -> f32 {
+    let off = loc.byte_offset;
+    match loc.kind {
+        PropKind::F32 => f32::from_le_bytes(buf[off..off + 4].try_into().unwrap()),
+        PropKind::F64 => f64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as f32,
+        PropKind::I32 => i32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as f32,
+        PropKind::U8 => buf[off] as f32,
+        PropKind::Other(_) => 0.0,
+    }
+}
+
+fn read_f32_field(fields: &[&str], loc: Option<FieldLoc>, default: f32) -> f32 {
+    let Some(loc) = loc else {
+        return default;
+    };
+    fields
+        .get(loc.index)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
+}
+
+fn sh0_rgb(f_dc_0: f32, f_dc_1: f32, f_dc_2: f32) -> [f32; 3] {
     const SH_C0: f32 = 0.282_094_79;
-    let r = (0.5 + SH_C0 * f_dc_0).clamp(0.0, 1.0);
-    let g = (0.5 + SH_C0 * f_dc_1).clamp(0.0, 1.0);
-    let b = (0.5 + SH_C0 * f_dc_2).clamp(0.0, 1.0);
-    let opacity_logit = vals.get("opacity").copied().unwrap_or(0.0);
-    let opacity = 1.0 / (1.0 + (-opacity_logit).exp());
-    let sx = vals.get("scale_0").copied().unwrap_or(-5.0).exp();
-    let sy = vals.get("scale_1").copied().unwrap_or(-5.0).exp();
-    let sz = vals.get("scale_2").copied().unwrap_or(-5.0).exp();
-    let radius = (sx * sx + sy * sy + sz * sz).sqrt().max(1e-4);
+    [
+        (0.5 + SH_C0 * f_dc_0).clamp(0.0, 1.0),
+        (0.5 + SH_C0 * f_dc_1).clamp(0.0, 1.0),
+        (0.5 + SH_C0 * f_dc_2).clamp(0.0, 1.0),
+    ]
+}
+
+fn radius_from_scales(sx: f32, sy: f32, sz: f32) -> f32 {
+    (sx * sx + sy * sy + sz * sz).sqrt().max(1e-4)
+}
+
+fn gaussian_from_fields(layout: &VertexLayout, fields: &[&str]) -> Option<Gaussian> {
+    let x: f32 = fields.get(layout.x.index)?.parse().ok()?;
+    let y: f32 = fields.get(layout.y.index)?.parse().ok()?;
+    let z: f32 = fields.get(layout.z.index)?.parse().ok()?;
+    let color = sh0_rgb(
+        read_f32_field(fields, layout.f_dc_0, 0.0),
+        read_f32_field(fields, layout.f_dc_1, 0.0),
+        read_f32_field(fields, layout.f_dc_2, 0.0),
+    );
+    let opacity_logit = read_f32_field(fields, layout.opacity, 0.0);
+    let opacity = (1.0 / (1.0 + (-opacity_logit).exp())).clamp(0.0, 1.0);
+    let sx = read_f32_field(fields, layout.scale_0, -5.0).exp();
+    let sy = read_f32_field(fields, layout.scale_1, -5.0).exp();
+    let sz = read_f32_field(fields, layout.scale_2, -5.0).exp();
     Some(Gaussian {
         position: Vec3::new(x, y, z),
-        color: [r, g, b],
-        opacity: opacity.clamp(0.0, 1.0),
-        radius,
+        color,
+        opacity,
+        radius: radius_from_scales(sx, sy, sz),
     })
+}
+
+fn gaussian_from_binary(layout: &VertexLayout, buf: &[u8]) -> Gaussian {
+    let get = |loc: Option<FieldLoc>, default: f32| -> f32 {
+        loc.map(|l| read_f32_bytes(buf, l)).unwrap_or(default)
+    };
+    let color = sh0_rgb(
+        get(layout.f_dc_0, 0.0),
+        get(layout.f_dc_1, 0.0),
+        get(layout.f_dc_2, 0.0),
+    );
+    let opacity_logit = get(layout.opacity, 0.0);
+    let opacity = (1.0 / (1.0 + (-opacity_logit).exp())).clamp(0.0, 1.0);
+    let sx = get(layout.scale_0, -5.0).exp();
+    let sy = get(layout.scale_1, -5.0).exp();
+    let sz = get(layout.scale_2, -5.0).exp();
+    Gaussian {
+        position: Vec3::new(
+            read_f32_bytes(buf, layout.x),
+            read_f32_bytes(buf, layout.y),
+            read_f32_bytes(buf, layout.z),
+        ),
+        color,
+        opacity,
+        radius: radius_from_scales(sx, sy, sz),
+    }
 }
 
 fn read_ascii<R: BufRead>(
     reader: &mut R,
     count: usize,
-    props: &[Prop],
+    layout: &VertexLayout,
 ) -> Result<Vec<Gaussian>, ViewerError> {
-    let names: Vec<&str> = props.iter().map(|p| p.name.as_str()).collect();
+    let need = (layout.x.index.max(layout.y.index).max(layout.z.index)) + 1;
     let mut out = Vec::with_capacity(count.min(4_000_000));
     let mut line = String::new();
     for _ in 0..count {
@@ -203,16 +317,10 @@ fn read_ascii<R: BufRead>(
             continue;
         }
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < names.len() {
+        if fields.len() < need {
             continue;
         }
-        let mut vals = HashMap::new();
-        for (name, field) in names.iter().zip(fields.iter()) {
-            if let Ok(v) = field.parse::<f32>() {
-                vals.insert(*name, v);
-            }
-        }
-        if let Some(g) = gaussian_from_values(&vals) {
+        if let Some(g) = gaussian_from_fields(layout, &fields) {
             out.push(g);
         }
     }
@@ -222,52 +330,17 @@ fn read_ascii<R: BufRead>(
 fn read_binary_le<R: Read>(
     reader: &mut R,
     count: usize,
-    props: &[Prop],
+    layout: &VertexLayout,
 ) -> Result<Vec<Gaussian>, ViewerError> {
-    let stride: usize = props.iter().map(|p| p.kind.size()).sum();
+    let stride = layout.stride;
     if stride == 0 {
         return Ok(Vec::new());
     }
-    let idx = index_map(props);
     let mut buf = vec![0u8; stride];
     let mut out = Vec::with_capacity(count.min(4_000_000));
     for _ in 0..count {
         reader.read_exact(&mut buf)?;
-        let mut vals: HashMap<&str, f32> = HashMap::new();
-        let mut offset = 0usize;
-        for prop in props {
-            let v = match prop.kind {
-                PropKind::F32 => {
-                    let v = f32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap());
-                    offset += 4;
-                    v
-                }
-                PropKind::F64 => {
-                    let v = f64::from_le_bytes(buf[offset..offset + 8].try_into().unwrap()) as f32;
-                    offset += 8;
-                    v
-                }
-                PropKind::I32 => {
-                    let v = i32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap()) as f32;
-                    offset += 4;
-                    v
-                }
-                PropKind::U8 => {
-                    let v = buf[offset] as f32;
-                    offset += 1;
-                    v
-                }
-                PropKind::Other(n) => {
-                    offset += n as usize;
-                    continue;
-                }
-            };
-            vals.insert(prop.name.as_str(), v);
-        }
-        let _ = &idx;
-        if let Some(g) = gaussian_from_values(&vals) {
-            out.push(g);
-        }
+        out.push(gaussian_from_binary(layout, &buf));
     }
     Ok(out)
 }
@@ -293,5 +366,32 @@ mod tests {
         assert_eq!(scene.len(), 2);
         assert!(scene.source.ends_with("tiny.ply"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layout_resolves_header_offsets_once() {
+        let props = vec![
+            Prop {
+                name: "x".into(),
+                kind: PropKind::F32,
+            },
+            Prop {
+                name: "y".into(),
+                kind: PropKind::F32,
+            },
+            Prop {
+                name: "z".into(),
+                kind: PropKind::F32,
+            },
+            Prop {
+                name: "opacity".into(),
+                kind: PropKind::F32,
+            },
+        ];
+        let layout = VertexLayout::from_props(&props).unwrap();
+        assert_eq!(layout.stride, 16);
+        assert_eq!(layout.x.byte_offset, 0);
+        assert_eq!(layout.opacity.unwrap().byte_offset, 12);
+        assert_eq!(layout.opacity.unwrap().index, 3);
     }
 }

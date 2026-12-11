@@ -116,7 +116,14 @@ pub fn spawn_pipeline_thread(
                     r.dry_run
                 ))
             }
-            Err(e) => Err(format!("Pipeline failed: {e}")),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.to_ascii_lowercase().contains("cancel") {
+                    Err(format!("Pipeline cancelled: {msg}"))
+                } else {
+                    Err(format!("Pipeline failed: {msg}"))
+                }
+            }
         };
         let _ = tx.send(UiPipelineMsg::Finished(msg));
     });

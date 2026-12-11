@@ -10,6 +10,8 @@ pub struct OrbitCamera {
     pub pitch: f32,
     pub distance: f32,
     pub fov_y_radians: f32,
+    /// When true, world up is `-Y` (common COLMAP / OpenCV convention flip).
+    pub flip_up: bool,
 }
 
 impl Default for OrbitCamera {
@@ -20,23 +22,33 @@ impl Default for OrbitCamera {
             pitch: 0.35,
             distance: 3.0,
             fov_y_radians: 60f32.to_radians(),
+            flip_up: false,
         }
     }
 }
 
 impl OrbitCamera {
+    pub fn up(&self) -> Vec3 {
+        if self.flip_up {
+            -Vec3::Y
+        } else {
+            Vec3::Y
+        }
+    }
+
     pub fn eye(&self) -> Vec3 {
         let cp = self.pitch.cos();
+        let y_sign = if self.flip_up { -1.0 } else { 1.0 };
         let offset = Vec3::new(
             self.distance * self.yaw.cos() * cp,
-            self.distance * self.pitch.sin(),
+            y_sign * self.distance * self.pitch.sin(),
             self.distance * self.yaw.sin() * cp,
         );
         self.target + offset
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let view = Mat4::look_at_rh(self.eye(), self.target, Vec3::Y);
+        let view = Mat4::look_at_rh(self.eye(), self.target, self.up());
         let proj = Mat4::perspective_rh(self.fov_y_radians, aspect.max(0.01), 0.05, 1.0e4);
         proj * view
     }
@@ -44,6 +56,15 @@ impl OrbitCamera {
     pub fn orbit(&mut self, dx: f32, dy: f32) {
         self.yaw += dx * 0.01;
         self.pitch = (self.pitch + dy * 0.01).clamp(-1.4, 1.4);
+    }
+
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        let eye = self.eye();
+        let forward = (self.target - eye).normalize_or_zero();
+        let right = forward.cross(self.up()).normalize_or_zero();
+        let up = right.cross(forward).normalize_or_zero();
+        let scale = self.distance * 0.0025;
+        self.target += right * (-dx * scale) + up * (dy * scale);
     }
 
     pub fn zoom(&mut self, delta: f32) {

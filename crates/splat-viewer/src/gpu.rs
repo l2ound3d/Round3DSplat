@@ -304,15 +304,17 @@ fn vs_main(in: VsIn) -> VsOut {
         vec2<f32>( 1.0,  1.0),
     );
     let corner = corners[in.vid];
+    // Keep clip.w for correct depth; scale NDC offsets by center.w so the
+    // sprite stays screen-sized after the perspective divide.
     var center = u.view_proj * vec4<f32>(in.position, 1.0);
+    let w = max(abs(center.w), 1e-4);
     let px = in.radius * u.viewport.z;
-    let dx = px / max(u.viewport.x, 1.0);
-    let dy = px / max(u.viewport.y, 1.0);
-    center = center / max(center.w, 1e-4);
+    let dx = (px / max(u.viewport.x, 1.0)) * w;
+    let dy = (px / max(u.viewport.y, 1.0)) * w;
     center.x += corner.x * dx;
     center.y += corner.y * dy;
     var out: VsOut;
-    out.clip = vec4<f32>(center.xyz, 1.0);
+    out.clip = center;
     out.uv = corner;
     out.color = vec4<f32>(in.color, in.opacity);
     return out;
