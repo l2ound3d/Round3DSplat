@@ -113,7 +113,7 @@ pub fn run_mvp_pipeline(
     paths: &RuntimePaths,
     req: &PipelineRequest,
 ) -> Result<PipelineResult, PipelineError> {
-    run_mvp_pipeline_with_cancel(supervisor, paths, req, None)
+    run_mvp_pipeline_with_hooks(supervisor, paths, req, None, None)
 }
 
 pub fn run_mvp_pipeline_with_cancel(
@@ -121,6 +121,17 @@ pub fn run_mvp_pipeline_with_cancel(
     paths: &RuntimePaths,
     req: &PipelineRequest,
     cancel: Option<&CancelToken>,
+) -> Result<PipelineResult, PipelineError> {
+    run_mvp_pipeline_with_hooks(supervisor, paths, req, cancel, None)
+}
+
+/// Run the MVP pipeline with optional cancel + live progress hook (UI Jobs / HUD).
+pub fn run_mvp_pipeline_with_hooks(
+    supervisor: &mut JobSupervisor,
+    paths: &RuntimePaths,
+    req: &PipelineRequest,
+    cancel: Option<&CancelToken>,
+    on_progress: Option<&dyn Fn(WorkerProgress)>,
 ) -> Result<PipelineResult, PipelineError> {
     let job_id = supervisor.alloc_pipeline_id();
     supervisor.jobs.push(JobStatus {
@@ -132,11 +143,7 @@ pub fn run_mvp_pipeline_with_cancel(
     });
 
     let outcome = (|| {
-        if let Some(c) = cancel {
-            if c.is_cancelled() {
-                return Err(PipelineError::Cancelled);
-            }
-        }
+        check_cancelled(cancel)?;
 
         if !req.dry_run && !req.gpu_enabled() {
             return Err(PipelineError::GpuDisabled);
@@ -151,6 +158,7 @@ pub fn run_mvp_pipeline_with_cancel(
         let job_dir = JobSupervisor::job_dir_hint(root, &job_id);
         fs::create_dir_all(&frames_dir)?;
         fs::create_dir_all(&sfm_dir)?;
+        clear_dir_contents(&train_dir)?;
         fs::create_dir_all(&train_dir)?;
         fs::create_dir_all(&export_dir)?;
         fs::create_dir_all(&job_dir)?;
@@ -166,6 +174,14 @@ pub fn run_mvp_pipeline_with_cancel(
         let settings = req.preset.train_settings();
         let _trainer = TrainerKind::GsplatMcmc;
 
+        // Fail fast before expensive COLMAP when GPU train is requested.
+        let worker_dir = resolve_worker_dir(paths, req)?;
+        if !req.dry_run && req.gpu_enabled() {
+            preflight_gpu_python(&paths.python)?;
+            splat_core::preflight_gsplat_trainer(&paths.python)?;
+        }
+        check_cancelled(cancel)?;
+
         let frames = if req.dry_run {
             fs::write(frames_dir.join("frame_000001.jpg"), b"dry-run")?;
             vec![frames_dir.join("frame_000001.jpg")]
@@ -174,13 +190,27 @@ pub fn run_mvp_pipeline_with_cancel(
             if splat_media::is_video_path(&req.input) {
                 plan.matcher = MatcherKind::Sequential;
             }
-            let frames = ingest_media(
+            let frames = ingest_media_cancellable(
                 paths.ffmpeg.as_path(),
                 &req.input,
                 &frames_dir,
                 req.frame_policy,
+                req.hide_console,
+                cancel,
+                supervisor,
+                &job_id,
             )?;
-            run_colmap(paths, &frames_dir, &sfm_dir, &plan, req.hide_console)?;
+            check_cancelled(cancel)?;
+            run_colmap(
+                paths,
+                &frames_dir,
+                &sfm_dir,
+                &plan,
+                req.hide_console,
+                cancel,
+                supervisor,
+                &job_id,
+            )?;
             frames
         };
 
@@ -199,10 +229,6 @@ pub fn run_mvp_pipeline_with_cancel(
             undistorted
         };
 
-        if !req.dry_run && req.gpu_enabled() {
-            preflight_gpu_python(&paths.python)?;
-        }
-
         let result_ply = export_dir.join("point_cloud.ply");
         let config = WorkerTrainConfig {
             protocol_version: PROTOCOL_VERSION,
@@ -217,7 +243,6 @@ pub fn run_mvp_pipeline_with_cancel(
         let config_path = job_dir.join("config.json");
         fs::write(&config_path, serde_json::to_string_pretty(&config)?)?;
 
-        let worker_dir = resolve_worker_dir(paths, req)?;
         let done = spawn_gsplat_worker(
             supervisor,
             &job_id,
@@ -228,6 +253,7 @@ pub fn run_mvp_pipeline_with_cancel(
             config.dry_run,
             req.hide_console,
             cancel,
+            on_progress,
         )?;
 
         if !done.success {
@@ -259,6 +285,21 @@ pub fn run_mvp_pipeline_with_cancel(
     }
     supervisor.clear_child_pid(&job_id);
     outcome
+}
+
+fn clear_dir_contents(dir: &Path) -> Result<(), PipelineError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
 }
 
 fn check_cancelled(cancel: Option<&CancelToken>) -> Result<(), PipelineError> {
@@ -294,23 +335,77 @@ fn resolve_worker_dir(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn ingest_media_cancellable(
+    ffmpeg: &Path,
+    input: &Path,
+    frames_dir: &Path,
+    policy: FramePolicy,
+    hide_console: bool,
+    cancel: Option<&CancelToken>,
+    supervisor: &mut JobSupervisor,
+    job_id: &JobId,
+) -> Result<Vec<PathBuf>, PipelineError> {
+    check_cancelled(cancel)?;
+    if input.is_dir() || splat_media::is_image_path(input) {
+        return Ok(ingest_media(ffmpeg, input, frames_dir, policy)?);
+    }
+    if !splat_media::is_video_path(input) {
+        return Err(PipelineError::Media(splat_media::MediaError::Unsupported(
+            input.to_path_buf(),
+        )));
+    }
+    fs::create_dir_all(frames_dir)?;
+    // Clear prior frames via media helper path by running extract with cancelable child.
+    for entry in fs::read_dir(frames_dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if splat_media::is_image_path(&path) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    let args = splat_media::build_extract_args(input, frames_dir, policy);
+    let mut command = Command::new(ffmpeg);
+    command.args(&args);
+    apply_hide_console(&mut command, hide_console);
+    let mut child = command.spawn().map_err(|e| {
+        PipelineError::Media(splat_media::MediaError::Ffmpeg(format!("spawn: {e}")))
+    })?;
+    supervisor.set_child_pid(job_id, Some(child.id()));
+    let status = wait_child_cancellable(&mut child, cancel)?;
+    supervisor.clear_child_pid(job_id);
+    if !status.success() {
+        return Err(PipelineError::Media(splat_media::MediaError::Ffmpeg(
+            format!("exit {status}"),
+        )));
+    }
+    Ok(splat_media::list_frames(frames_dir)?)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_colmap(
     paths: &RuntimePaths,
     frames_dir: &Path,
     sfm_dir: &Path,
     plan: &ColmapPlan,
     hide_console: bool,
+    cancel: Option<&CancelToken>,
+    supervisor: &mut JobSupervisor,
+    job_id: &JobId,
 ) -> Result<(), PipelineError> {
     let colmap_paths = ColmapPaths::for_sfm_dir(sfm_dir);
     fs::create_dir_all(&colmap_paths.sparse)?;
     let cmds = build_colmap_commands(frames_dir, &colmap_paths, plan);
     for cmd in cmds {
+        check_cancelled(cancel)?;
         let mut command = Command::new(&paths.colmap);
         command.args(cmd.argv());
         apply_hide_console(&mut command, hide_console);
-        let status = command
-            .status()
+        let mut child = command
+            .spawn()
             .map_err(|e| PipelineError::Command(format!("colmap {}: {e}", cmd.subcommand)))?;
+        supervisor.set_child_pid(job_id, Some(child.id()));
+        let status = wait_child_cancellable(&mut child, cancel)?;
+        supervisor.clear_child_pid(job_id);
         if !status.success() {
             return Err(PipelineError::Command(format!(
                 "colmap {} exited with {status}",
@@ -319,6 +414,23 @@ fn run_colmap(
         }
     }
     Ok(())
+}
+
+fn wait_child_cancellable(
+    child: &mut Child,
+    cancel: Option<&CancelToken>,
+) -> Result<std::process::ExitStatus, PipelineError> {
+    loop {
+        if cancel.map(CancelToken::is_cancelled).unwrap_or(false) {
+            kill_process_tree(child, true);
+            let _ = child.wait();
+            return Err(PipelineError::Cancelled);
+        }
+        match child.try_wait()? {
+            Some(status) => return Ok(status),
+            None => thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
 }
 
 fn apply_hide_console(cmd: &mut Command, hide_console: bool) {
@@ -343,6 +455,7 @@ fn spawn_gsplat_worker(
     dry_run: bool,
     hide_console: bool,
     cancel: Option<&CancelToken>,
+    on_progress: Option<&dyn Fn(WorkerProgress)>,
 ) -> Result<WorkerDone, PipelineError> {
     let script = worker_dir.join("worker.py");
     if !script.is_file() {
@@ -394,15 +507,53 @@ fn spawn_gsplat_worker(
         .take()
         .ok_or_else(|| PipelineError::Worker("worker stdout missing".into()))?;
     let mut last_done: Option<WorkerDone> = None;
+    // BufReader::lines blocks on stdout; a watcher kills the process tree when cancel
+    // flips so the reader unblocks without waiting for the next JSONL line.
+    let cancel_flag = cancel.cloned();
+    let killer_pid = child.id();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let cancel_watch = thread::spawn(move || {
+        let Some(token) = cancel_flag else {
+            let _ = stop_rx.recv();
+            return;
+        };
+        loop {
+            if stop_rx.try_recv().is_ok() {
+                return;
+            }
+            if token.is_cancelled() {
+                kill_pid_tree(killer_pid, true);
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+
     let reader = BufReader::new(stdout);
     for line in reader.lines() {
         if cancel.map(CancelToken::is_cancelled).unwrap_or(false) {
-            kill_process_tree(&mut child);
+            kill_process_tree(&mut child, true);
             let _ = child.wait();
             let _ = stderr_thread.join();
+            let _ = stop_tx.send(());
+            let _ = cancel_watch.join();
             return Err(PipelineError::Cancelled);
         }
-        let line = line?;
+        let line = match line {
+            Ok(l) => l,
+            Err(_) if cancel.map(CancelToken::is_cancelled).unwrap_or(false) => {
+                let _ = child.wait();
+                let _ = stderr_thread.join();
+                let _ = stop_tx.send(());
+                let _ = cancel_watch.join();
+                return Err(PipelineError::Cancelled);
+            }
+            Err(e) => {
+                let _ = stop_tx.send(());
+                let _ = cancel_watch.join();
+                return Err(PipelineError::Io(e));
+            }
+        };
         match parse_event_line(&line) {
             Ok(ParsedLine::Blank) => {}
             Ok(ParsedLine::Event(WorkerEvent::Done(d))) => {
@@ -414,6 +565,9 @@ fn spawn_gsplat_worker(
             }
             Ok(ParsedLine::Event(WorkerEvent::Progress(p))) => {
                 tracing::debug!(?p.iter, ?p.fraction, "worker progress");
+                if let Some(cb) = on_progress {
+                    cb(p.clone());
+                }
                 supervisor.set_progress(job_id, p);
             }
             Ok(ParsedLine::Event(WorkerEvent::Hello(h))) => {
@@ -426,30 +580,42 @@ fn spawn_gsplat_worker(
 
     let status = child.wait()?;
     let _ = stderr_thread.join();
+    let _ = stop_tx.send(());
+    let _ = cancel_watch.join();
+    if cancel.map(CancelToken::is_cancelled).unwrap_or(false) && last_done.is_none() {
+        return Err(PipelineError::Cancelled);
+    }
     if !status.success() && last_done.as_ref().map(|d| d.success) != Some(true) {
         return Err(PipelineError::Worker(format!("python exited {status}")));
     }
     last_done.ok_or_else(|| PipelineError::Worker("worker produced no done event".into()))
 }
 
-fn kill_process_tree(child: &mut Child) {
-    let pid = child.id();
+fn kill_process_tree(child: &mut Child, hide_console: bool) {
+    kill_pid_tree(child.id(), hide_console);
+    let _ = child.kill();
+}
+
+fn kill_pid_tree(pid: u32, hide_console: bool) {
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        apply_hide_console(&mut cmd, hide_console);
+        let _ = cmd.status();
     }
     #[cfg(not(windows))]
     {
-        let _ = child.kill();
+        let _ = hide_console;
         let _ = Command::new("kill")
             .args(["-TERM", &format!("-{pid}")])
             .status();
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
     }
-    let _ = child.kill();
 }
 
 impl JobSupervisor {
@@ -492,20 +658,7 @@ impl JobSupervisor {
             .find(|j| &j.id == id)
             .and_then(|j| j.child_pid);
         if let Some(pid) = pid {
-            #[cfg(windows)]
-            {
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .status();
-            }
+            kill_pid_tree(pid, true);
             self.set_state(id, JobState::Cancelled);
             self.clear_child_pid(id);
             true

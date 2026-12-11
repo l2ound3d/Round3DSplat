@@ -11,12 +11,15 @@ use splat_core::{ProjectManifest, TrainPreset};
 use splat_export::ExportFormat;
 use splat_jobs::{CancelToken, JobSupervisor};
 use splat_media::FramePolicy;
-use splat_viewer::OrbitCamera;
-use std::path::PathBuf;
+use splat_viewer::{
+    estimate_psnr_from_loss, init_viewport_gpu, load_splat, paint_viewport, OrbitCamera,
+    SplatScene, TrainHud, ViewQuality, ViewportGpu,
+};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::sync::Arc;
 
 fn main() -> eframe::Result<()> {
-    // Best-effort tracing to debugger / file; no console on Windows GUI builds.
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -26,17 +29,22 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([960.0, 640.0])
-            .with_min_inner_size([640.0, 480.0])
-            .with_title("Round3DSplat"),
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([900.0, 560.0])
+            .with_title("Round3DSplat")
+            .with_drag_and_drop(true),
         ..Default::default()
     };
 
     eframe::run_native(
         "Round3DSplat",
         options,
-        Box::new(|_cc| Ok(Box::new(Round3DSplatApp::default()))),
+        Box::new(|cc| Ok(Box::new(Round3DSplatApp::new(cc)))),
     )
+}
+
+enum PlyLoadMsg {
+    Done(Result<(PathBuf, SplatScene), String>),
 }
 
 struct Round3DSplatApp {
@@ -49,26 +57,118 @@ struct Round3DSplatApp {
     input_path: String,
     project_root: String,
     python_path: String,
+    ply_path: String,
     dry_run: bool,
+    allow_gpu: bool,
+    view_quality: ViewQuality,
+    scene: Option<SplatScene>,
+    viewport: Option<Arc<ViewportGpu>>,
+    hud: TrainHud,
     pipeline_rx: Option<mpsc::Receiver<UiPipelineMsg>>,
     cancel: Option<CancelToken>,
+    ply_rx: Option<mpsc::Receiver<PlyLoadMsg>>,
+    ply_loading: bool,
 }
 
-impl Default for Round3DSplatApp {
-    fn default() -> Self {
+impl Round3DSplatApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // Dark pro-tool chrome.
+        let mut visuals = egui::Visuals::dark();
+        visuals.window_fill = egui::Color32::from_rgb(18, 20, 24);
+        visuals.panel_fill = egui::Color32::from_rgb(22, 24, 28);
+        visuals.extreme_bg_color = egui::Color32::from_rgb(12, 13, 16);
+        visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(28, 30, 36);
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(36, 40, 48);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(48, 54, 64);
+        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(58, 66, 78);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(70, 110, 160);
+        cc.egui_ctx.set_visuals(visuals);
+
+        let viewport = init_viewport_gpu(cc).map(|(gpu, _)| gpu);
+
         Self {
             project: ProjectManifest::new("untitled", TrainPreset::Quality),
             jobs: JobSupervisor::new(),
             camera: OrbitCamera::default(),
             frame_policy: FramePolicy::default(),
             export_format: ExportFormat::Ply,
-            status: "MVP pipeline ready — dry-run below or use splat-cli.".into(),
+            status: "Drop media or a .ply — LMB orbit, MMB/RMB pan, scroll zoom.".into(),
             input_path: String::new(),
             project_root: String::new(),
             python_path: String::new(),
+            ply_path: String::new(),
             dry_run: true,
+            allow_gpu: false,
+            view_quality: ViewQuality::Quality,
+            scene: None,
+            viewport,
+            hud: TrainHud::default(),
             pipeline_rx: None,
             cancel: None,
+            ply_rx: None,
+            ply_loading: false,
+        }
+    }
+
+    fn load_ply_path(&mut self, path: &Path) {
+        let path = path.to_path_buf();
+        self.ply_path = path.display().to_string();
+        self.ply_loading = true;
+        self.status = format!(
+            "Loading {}…",
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("ply")
+        );
+        let (tx, rx) = mpsc::channel();
+        self.ply_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = load_splat(&path)
+                .map(|scene| (path.clone(), scene))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(PlyLoadMsg::Done(result));
+        });
+    }
+
+    fn apply_loaded_scene(&mut self, path: PathBuf, scene: SplatScene) {
+        self.camera.frame_bounds(scene.center, scene.radius);
+        self.ply_path = path.display().to_string();
+        self.status = format!(
+            "Loaded {} Gaussians from {}",
+            scene.len(),
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("ply")
+        );
+        if let Some(gpu) = &self.viewport {
+            gpu.upload_scene(&scene, self.view_quality);
+        }
+        self.scene = Some(scene);
+        self.ply_loading = false;
+    }
+
+    fn ingest_dropped_path(&mut self, path: PathBuf) {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "ply" {
+            self.load_ply_path(&path);
+            return;
+        }
+        if splat_media::is_video_path(&path) || splat_media::is_image_path(&path) || path.is_dir() {
+            self.input_path = path.display().to_string();
+            if self.project_root.trim().is_empty() {
+                if let Some(parent) = path.parent() {
+                    self.project_root = parent.join("r3d-project").display().to_string();
+                }
+            }
+            self.status = format!("Queued media {}", path.display());
+            return;
+        }
+        self.status = format!("Ignored drop: {}", path.display());
+    }
+
+    fn refresh_view_quality(&mut self) {
+        if let (Some(scene), Some(gpu)) = (&self.scene, &self.viewport) {
+            gpu.upload_scene(scene, self.view_quality);
         }
     }
 }
@@ -80,135 +180,432 @@ impl eframe::App for Round3DSplatApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
+        // Drag-drop media / PLY ingest.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        for path in dropped {
+            self.ingest_dropped_path(path);
+        }
+
+        self.poll_ply_load(ctx);
         self.poll_pipeline(ctx);
 
-        egui::TopBottomPanel::top("menu").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Round3DSplat");
-                ui.separator();
-                ui.label(egui::RichText::new("object-scale Gaussian splat creator").weak());
+        egui::TopBottomPanel::top("menu")
+            .frame(
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(14, 15, 18))
+                    .inner_margin(8.0),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading(
+                        egui::RichText::new("Round3DSplat")
+                            .color(egui::Color32::from_rgb(230, 234, 240)),
+                    );
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("object-scale · pro viewport")
+                            .weak()
+                            .small(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("export {:?}", self.export_format))
+                                .weak()
+                                .small(),
+                        );
+                    });
+                });
             });
-        });
 
         egui::SidePanel::left("sidebar")
-            .default_width(280.0)
+            .default_width(300.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(22, 24, 28))
+                    .inner_margin(10.0),
+            )
             .show(ctx, |ui| {
-                ui.heading("Project");
-                ui.label(format!("Name: {}", self.project.name));
-                ui.label(format!("Preset: {:?}", self.project.preset));
-                ui.label(format!("Trainer: {:?}", self.project.trainer));
-                ui.add_space(8.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading("Project");
+                    ui.label(format!("Name: {}", self.project.name));
+                    ui.label(format!("Trainer: {:?}", self.project.trainer));
+                    ui.add_space(6.0);
 
-                ui.heading("Preset");
-                if ui
-                    .selectable_label(self.project.preset == TrainPreset::Quality, "Quality")
-                    .clicked()
-                {
-                    self.project.preset = TrainPreset::Quality;
-                    self.project.trainer = self.project.preset.default_trainer();
-                }
-                if ui
-                    .selectable_label(self.project.preset == TrainPreset::Fast, "Fast")
-                    .clicked()
-                {
-                    self.project.preset = TrainPreset::Fast;
-                    self.project.trainer = self.project.preset.default_trainer();
-                }
-                ui.label(
-                    egui::RichText::new(self.project.preset.train_settings().documentation())
-                        .small()
-                        .weak(),
-                );
+                    ui.heading("Train preset");
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(
+                                self.project.preset == TrainPreset::Quality,
+                                "Quality",
+                            )
+                            .clicked()
+                        {
+                            self.project.preset = TrainPreset::Quality;
+                            self.project.trainer = self.project.preset.default_trainer();
+                        }
+                        if ui
+                            .selectable_label(self.project.preset == TrainPreset::Fast, "Fast")
+                            .clicked()
+                        {
+                            self.project.preset = TrainPreset::Fast;
+                            self.project.trainer = self.project.preset.default_trainer();
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(self.project.preset.train_settings().documentation())
+                            .small()
+                            .weak(),
+                    );
 
-                ui.add_space(12.0);
-                ui.heading("MVP pipeline");
-                ui.label("Input (video / image / dir)");
-                ui.text_edit_singleline(&mut self.input_path);
-                ui.label("Project root");
-                ui.text_edit_singleline(&mut self.project_root);
-                ui.label("Python (optional — or ROUND3DSPLAT_PYTHON / .venv)");
-                ui.text_edit_singleline(&mut self.python_path);
-                ui.checkbox(&mut self.dry_run, "Dry-run (no GPU)");
-                ui.horizontal(|ui| {
-                    let busy = self.pipeline_rx.is_some();
+                    ui.add_space(10.0);
+                    ui.heading("Viewport");
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(self.view_quality == ViewQuality::Quality, "Quality")
+                            .clicked()
+                        {
+                            self.view_quality = ViewQuality::Quality;
+                            self.refresh_view_quality();
+                        }
+                        if ui
+                            .selectable_label(self.view_quality == ViewQuality::Fast, "Fast")
+                            .clicked()
+                        {
+                            self.view_quality = ViewQuality::Fast;
+                            self.refresh_view_quality();
+                        }
+                    });
+                    ui.label("PLY path");
+                    ui.text_edit_singleline(&mut self.ply_path);
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Run pipeline"))
+                        .add_enabled(!self.ply_loading, egui::Button::new("Load PLY"))
                         .clicked()
                     {
-                        self.start_pipeline_from_ui();
-                    }
-                    if busy && ui.button("Cancel").clicked() {
-                        if let Some(token) = &self.cancel {
-                            token.cancel();
+                        let p = PathBuf::from(self.ply_path.trim());
+                        if p.as_os_str().is_empty() {
+                            self.status = "Set a PLY path first.".into();
+                        } else {
+                            self.load_ply_path(&p);
                         }
-                        self.status = "Cancel requested…".into();
                     }
-                });
+                    ui.checkbox(&mut self.camera.flip_up, "Flip up axis (−Y)");
+                    if self.ply_loading {
+                        ui.label(egui::RichText::new("Loading PLY…").small().weak());
+                    } else if let Some(scene) = &self.scene {
+                        ui.label(
+                            egui::RichText::new(format!("{} Gaussians", scene.len()))
+                                .small()
+                                .weak(),
+                        );
+                    }
 
-                ui.add_space(12.0);
-                ui.heading("Jobs");
-                ui.label(format!("Queued / tracked: {}", self.jobs.jobs.len()));
-                for job in &self.jobs.jobs {
-                    let prog = job
-                        .progress
-                        .as_ref()
-                        .map(|p| format!(" {:.0}%", p.fraction.unwrap_or(0.0) * 100.0))
-                        .unwrap_or_default();
-                    ui.label(format!("{} {:?}{prog}", job.id.0, job.state));
-                }
-                if ui.button("Enqueue train (record only)").clicked() {
-                    let id = self.jobs.enqueue_train(self.project.trainer);
-                    self.status = format!("Enqueued job {} ({:?}).", id.0, self.project.trainer);
-                }
+                    ui.add_space(10.0);
+                    ui.heading("MVP pipeline");
+                    ui.label("Input (video / image / dir)");
+                    ui.text_edit_singleline(&mut self.input_path);
+                    ui.label("Project root");
+                    ui.text_edit_singleline(&mut self.project_root);
+                    ui.label("Python (optional)");
+                    ui.text_edit_singleline(&mut self.python_path);
+                    ui.checkbox(&mut self.dry_run, "Dry-run (no GPU)");
+                    ui.add_enabled_ui(!self.dry_run, |ui| {
+                        ui.checkbox(
+                            &mut self.allow_gpu,
+                            "Allow GPU (also needs ROUND3DSPLAT_ALLOW_GPU=1)",
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        let busy = self.pipeline_rx.is_some();
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Run pipeline"))
+                            .clicked()
+                        {
+                            self.start_pipeline_from_ui();
+                        }
+                        if busy && ui.button("Cancel").clicked() {
+                            if let Some(token) = &self.cancel {
+                                token.cancel();
+                            }
+                            self.status = "Cancel requested…".into();
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    ui.heading("Jobs");
+                    if self.jobs.jobs.is_empty() {
+                        ui.label(egui::RichText::new("No jobs yet").weak().small());
+                    }
+                    for job in &self.jobs.jobs {
+                        let prog = job
+                            .progress
+                            .as_ref()
+                            .map(|p| {
+                                let pct = p.fraction.unwrap_or(0.0) * 100.0;
+                                let iter = p.iter.unwrap_or(0);
+                                let max = p.max_iter.unwrap_or(0);
+                                format!(" {pct:.0}% {iter}/{max}")
+                            })
+                            .unwrap_or_default();
+                        ui.label(format!("{} {:?}{prog}", job.id.0, job.state));
+                    }
+                    if ui.button("Enqueue train (record only)").clicked() {
+                        let id = self.jobs.enqueue_train(self.project.trainer);
+                        self.status =
+                            format!("Enqueued job {} ({:?}).", id.0, self.project.trainer);
+                    }
+
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(&self.status).small());
+                    let _ = &self.frame_policy;
+                });
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(48.0);
-                ui.heading("Round3DSplat");
-                ui.label("egui shell · Rust jobs · gsplat worker");
-                ui.add_space(16.0);
-                ui.label(&self.status);
-                ui.add_space(24.0);
-                ui.label(format!(
-                    "Viewer stub · orbit d={:.1} · frames {:?} · export {:?}",
-                    self.camera.distance, self.frame_policy, self.export_format
-                ));
-                ui.label(
-                    egui::RichText::new(
-                        "CLI: cargo run -p splat-app --bin splat-cli -- pipeline --input … --project-root … --dry-run",
-                    )
-                    .small()
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(egui::Color32::from_rgb(10, 11, 14)))
+            .show(ctx, |ui| {
+                let full = ui.available_rect_before_wrap();
+                let (rect, response) =
+                    ui.allocate_exact_size(full.size(), egui::Sense::click_and_drag());
+
+                // Orbit (LMB) / pan (MMB or RMB) / zoom.
+                if response.dragged_by(egui::PointerButton::Primary) {
+                    let delta = response.drag_delta();
+                    self.camera.orbit(delta.x, delta.y);
+                }
+                if response.dragged_by(egui::PointerButton::Middle)
+                    || response.dragged_by(egui::PointerButton::Secondary)
+                {
+                    let delta = response.drag_delta();
+                    self.camera.pan(delta.x, delta.y);
+                }
+                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                if response.hovered() && scroll.abs() > 0.0 {
+                    self.camera.zoom(scroll * 0.01);
+                }
+
+                // Dominant viewport backdrop.
+                ui.painter()
+                    .rect_filled(rect, 0.0, egui::Color32::from_rgb(8, 9, 12));
+                // Subtle grid horizon line for empty state atmosphere.
+                let mid_y = rect.center().y;
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left() + 24.0, mid_y),
+                        egui::pos2(rect.right() - 24.0, mid_y),
+                    ],
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(32, 36, 44)),
+                );
+
+                if let Some(gpu) = &self.viewport {
+                    if self.scene.is_some() {
+                        paint_viewport(ui, rect, gpu, &self.camera, self.view_quality);
+                    }
+                }
+
+                ui.painter().text(
+                    egui::pos2(rect.right() - 12.0, rect.top() + 12.0),
+                    egui::Align2::RIGHT_TOP,
+                    "point-sprite preview",
+                    egui::FontId::proportional(12.0),
+                    egui::Color32::from_rgb(140, 150, 165),
+                );
+
+                // Live training HUD overlay.
+                let hud_rect = egui::Rect::from_min_size(
+                    rect.min + egui::vec2(12.0, 12.0),
+                    egui::vec2(280.0, 88.0),
+                );
+                ui.painter().rect_filled(
+                    hud_rect,
+                    4.0,
+                    egui::Color32::from_rgba_unmultiplied(12, 14, 18, 200),
+                );
+                let mut hud_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(hud_rect.shrink(8.0))
+                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                );
+                let frac = self.hud.fraction.unwrap_or(0.0);
+                hud_ui.label(
+                    egui::RichText::new(format!(
+                        "Train  {:>3.0}%   iter {}/{}",
+                        frac * 100.0,
+                        self.hud.iter.unwrap_or(0),
+                        self.hud.max_iter.unwrap_or(0)
+                    ))
+                    .monospace()
+                    .size(13.0),
+                );
+                let (psnr_tag, psnr_text) = if let Some(p) = self.hud.psnr {
+                    ("PSNR", format!("{p:.2} dB"))
+                } else if let Some(est) = self.hud.loss.and_then(estimate_psnr_from_loss) {
+                    ("~PSNR", format!("{est:.2} dB"))
+                } else {
+                    ("PSNR", "—".into())
+                };
+                hud_ui.label(
+                    egui::RichText::new(format!(
+                        "{psnr_tag}  {psnr_text}   loss {}",
+                        self.hud
+                            .loss
+                            .map(|l| format!("{l:.5}"))
+                            .unwrap_or_else(|| "—".into())
+                    ))
+                    .monospace()
+                    .size(12.0)
                     .weak(),
                 );
+                if let Some(msg) = &self.hud.message {
+                    hud_ui.label(egui::RichText::new(msg).small().weak());
+                }
+
+                if self.ply_loading {
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Loading PLY…",
+                        egui::FontId::proportional(18.0),
+                        egui::Color32::from_rgb(160, 170, 185),
+                    );
+                } else if self.scene.is_none() {
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Drop a trained .ply  ·  LMB orbit · MMB/RMB pan",
+                        egui::FontId::proportional(18.0),
+                        egui::Color32::from_rgb(120, 128, 140),
+                    );
+                }
+
+                if response.hovered() || self.pipeline_rx.is_some() || self.ply_loading {
+                    ctx.request_repaint();
+                }
             });
-        });
     }
 }
 
 impl Round3DSplatApp {
-    fn poll_pipeline(&mut self, ctx: &egui::Context) {
-        let Some(rx) = self.pipeline_rx.as_ref() else {
+    fn poll_ply_load(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.ply_rx else {
             return;
         };
-        let mut done = false;
+        match rx.try_recv() {
+            Ok(PlyLoadMsg::Done(Ok((path, scene)))) => {
+                self.ply_rx = None;
+                self.apply_loaded_scene(path, scene);
+                ctx.request_repaint();
+            }
+            Ok(PlyLoadMsg::Done(Err(err))) => {
+                self.ply_rx = None;
+                self.ply_loading = false;
+                self.status = format!("PLY load failed: {err}");
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.ply_rx = None;
+                self.ply_loading = false;
+                self.status = "PLY load failed: worker disconnected".into();
+            }
+        }
+    }
+
+    fn poll_pipeline(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.pipeline_rx else {
+            return;
+        };
+        let mut messages = Vec::new();
         while let Ok(msg) = rx.try_recv() {
+            messages.push(msg);
+        }
+        if messages.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            return;
+        }
+
+        let mut done = false;
+        let mut ply_to_load: Option<PathBuf> = None;
+        for msg in messages {
             match msg {
                 UiPipelineMsg::Status(s) => self.status = s,
+                UiPipelineMsg::Progress(p) => {
+                    // Sticky: keep last iter/max/psnr when a chunk omits them.
+                    if let Some(f) = p.fraction {
+                        self.hud.fraction = Some(f);
+                    }
+                    if let Some(i) = p.iter {
+                        self.hud.iter = Some(i);
+                    }
+                    if let Some(m) = p.max_iter {
+                        self.hud.max_iter = Some(m);
+                    }
+                    if let Some(loss) = p.loss {
+                        self.hud.loss = Some(loss);
+                    }
+                    // Only real eval PSNR lands in hud.psnr; loss→~PSNR is display-only.
+                    if let Some(psnr) = p.psnr {
+                        self.hud.psnr = Some(psnr);
+                    }
+                    if let Some(msg) = p.message.clone() {
+                        self.hud.message = Some(msg);
+                    }
+                    if let Some(job) = self.jobs.jobs.last_mut() {
+                        job.progress = Some(p);
+                        job.state = splat_jobs::JobState::Running;
+                    }
+                }
                 UiPipelineMsg::Finished(result) => {
-                    self.status = match result {
-                        Ok(s) | Err(s) => s,
-                    };
+                    match result {
+                        Ok(s) => {
+                            self.status = s;
+                            if let Some(job) = self.jobs.jobs.last_mut() {
+                                job.state = splat_jobs::JobState::Succeeded;
+                            }
+                            let ply = PathBuf::from(self.project_root.trim())
+                                .join("export")
+                                .join("point_cloud.ply");
+                            if ply.is_file() {
+                                ply_to_load = Some(ply);
+                            }
+                        }
+                        Err(s) => {
+                            let cancelled = s.to_ascii_lowercase().contains("cancel")
+                                || self
+                                    .cancel
+                                    .as_ref()
+                                    .map(CancelToken::is_cancelled)
+                                    .unwrap_or(false);
+                            self.status = s;
+                            if let Some(job) = self.jobs.jobs.last_mut() {
+                                job.state = if cancelled {
+                                    splat_jobs::JobState::Cancelled
+                                } else {
+                                    splat_jobs::JobState::Failed
+                                };
+                            }
+                        }
+                    }
                     done = true;
                 }
             }
             ctx.request_repaint();
         }
+        if let Some(ply) = ply_to_load {
+            self.load_ply_path(&ply);
+        }
         if done {
             self.pipeline_rx = None;
             self.cancel = None;
         } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
 
@@ -230,7 +627,7 @@ impl Round3DSplatApp {
             input: PathBuf::from(self.input_path.trim()),
             preset: self.project.preset,
             dry_run: self.dry_run,
-            allow_gpu: false,
+            allow_gpu: self.allow_gpu && !self.dry_run,
             worker_dir: None,
             python,
             fps: match self.frame_policy {
@@ -239,6 +636,12 @@ impl Round3DSplatApp {
             },
             hide_console: true,
         };
+        // Seed a job row the UI list can update with live progress.
+        let _id = self.jobs.enqueue_train(self.project.trainer);
+        if let Some(job) = self.jobs.jobs.last_mut() {
+            job.state = splat_jobs::JobState::Running;
+        }
+        self.hud = TrainHud::default();
         let token = CancelToken::new();
         self.cancel = Some(token.clone());
         self.status = "Starting pipeline…".into();

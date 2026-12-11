@@ -4,6 +4,7 @@ use anyhow::Context;
 use splat_core::{resolve_python, RuntimePaths};
 use splat_jobs::{
     run_mvp_pipeline_with_cancel, CancelToken, JobSupervisor, PipelineRequest, PipelineResult,
+    WorkerProgress,
 };
 use splat_media::FramePolicy;
 use splat_sfm::ColmapPlan;
@@ -37,7 +38,6 @@ pub fn resolve_runtime_paths(dry_run: bool, python: Option<&Path>) -> anyhow::Re
     } else {
         let mut paths = RuntimePaths::discover_with_python(Some(python.as_path()))
             .context("runtime path discovery")?;
-        // discover_with_python already set python; keep worker override if env set.
         if paths.gsplat_worker_dir.is_none() {
             if let Ok(v) = std::env::var(splat_core::env_keys::WORKER_DIR) {
                 paths.gsplat_worker_dir = Some(PathBuf::from(v));
@@ -71,6 +71,7 @@ pub fn run_pipeline(
 #[derive(Debug, Clone)]
 pub enum UiPipelineMsg {
     Status(String),
+    Progress(WorkerProgress),
     Finished(Result<String, String>),
 }
 
@@ -82,7 +83,16 @@ pub fn spawn_pipeline_thread(
     std::thread::spawn(move || {
         let _ = tx.send(UiPipelineMsg::Status("Pipeline running…".into()));
         let mut supervisor = JobSupervisor::new();
-        let result = run_pipeline(&args, &mut supervisor, Some(&cancel));
+        let progress_tx = tx.clone();
+        let on_progress = move |p: WorkerProgress| {
+            let _ = progress_tx.send(UiPipelineMsg::Progress(p));
+        };
+        let result = run_mvp_pipeline_with_cancel_and_progress(
+            &mut supervisor,
+            &args,
+            Some(&cancel),
+            Some(&on_progress),
+        );
         let msg = match result {
             Ok(r) => {
                 let progress = supervisor
@@ -106,9 +116,38 @@ pub fn spawn_pipeline_thread(
                     r.dry_run
                 ))
             }
-            Err(e) => Err(format!("Pipeline failed: {e}")),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.to_ascii_lowercase().contains("cancel") {
+                    Err(format!("Pipeline cancelled: {msg}"))
+                } else {
+                    Err(format!("Pipeline failed: {msg}"))
+                }
+            }
         };
         let _ = tx.send(UiPipelineMsg::Finished(msg));
     });
     rx
+}
+
+fn run_mvp_pipeline_with_cancel_and_progress(
+    supervisor: &mut JobSupervisor,
+    args: &PipelineCliArgs,
+    cancel: Option<&CancelToken>,
+    on_progress: Option<&dyn Fn(WorkerProgress)>,
+) -> anyhow::Result<PipelineResult> {
+    let paths = resolve_runtime_paths(args.dry_run, args.python.as_deref())?;
+    let req = PipelineRequest {
+        project_root: args.project_root.clone(),
+        input: args.input.clone(),
+        preset: args.preset,
+        dry_run: args.dry_run,
+        allow_gpu: args.allow_gpu || cfg!(feature = "gpu-train"),
+        frame_policy: FramePolicy::FixedFps { fps: args.fps },
+        colmap_plan: ColmapPlan::default(),
+        worker_dir: args.worker_dir.clone(),
+        hide_console: args.hide_console,
+    };
+    splat_jobs::run_mvp_pipeline_with_hooks(supervisor, &paths, &req, cancel, on_progress)
+        .map_err(Into::into)
 }
