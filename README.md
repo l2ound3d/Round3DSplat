@@ -71,6 +71,15 @@ Smoke check (UI one frame):
 ROUND3DSPLAT_SMOKE=1 cargo run -p splat-app
 ```
 
+Anisotropic viewer smoke (Windows, loads PLY + screenshot):
+
+```powershell
+$env:ROUND3DSPLAT_LOAD_PLY="D:\captures\round3dsplat-object-spike\e2e-splat-cli\export\point_cloud.ply"
+$env:ROUND3DSPLAT_SMOKE_SCREENSHOT="media\m3-aniso-viewer-smoke.png"
+$env:ROUND3DSPLAT_SMOKE="1"
+cargo run -p splat-app --release
+```
+
 ### Windows 11
 
 1. Rustup (`x86_64-pc-windows-msvc`) + VS 2022 Build Tools (C++).
@@ -79,6 +88,6 @@ ROUND3DSPLAT_SMOKE=1 cargo run -p splat-app
 
 ## Status
 
-MVP pipeline wired (CLI + egui). In-app **wgpu** PLY viewer with orbit camera, dark pro-tool layout, drag-drop ingest, Quality/Fast view toggle, and live train progress/PSNR HUD. SOG/SPZ export / Brush spawn still stubby. Portable `runtime/` bundle is future work.
+MVP pipeline wired (CLI + egui). In-app **wgpu** anisotropic 3DGS PLY viewer (cov3d→cov2d, Gaussian falloff, back-to-front sort) with orbit camera, FPS/splat HUD, dark pro-tool layout, drag-drop ingest, Quality/Fast view toggle, and live train progress/PSNR HUD. SOG/SPZ export / Brush spawn still stubby. Portable `runtime/` bundle is future work.
 
-> Note: `wgpu-3dgs-viewer` currently targets newer `wgpu` than egui/eframe 0.31; this repo ships a compatible first-party viewport until the stack is bumped.
+> Note: `wgpu-3dgs-viewer` currently targets newer `wgpu` than egui/eframe 0.31; this repo ships a compatible first-party anisotropic viewport until the stack is bumped.
