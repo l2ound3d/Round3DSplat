@@ -35,6 +35,17 @@ _SIMPLE_TRAINER_SETUP = (
 )
 
 
+def _prepend_path_dir(directory: str) -> None:
+    """Put ``directory`` at the front of ``PATH`` when missing."""
+    if not directory:
+        return
+    path = os.environ.get("PATH", "")
+    parts = path.split(os.pathsep) if path else []
+    if directory in parts:
+        return
+    os.environ["PATH"] = directory + (os.pathsep + path if path else "")
+
+
 def ensure_venv_scripts_on_path() -> None:
     """Prepend this interpreter's Scripts/bin so tools like ninja are found.
 
@@ -46,11 +57,13 @@ def ensure_venv_scripts_on_path() -> None:
     if os.name != "nt":
         # POSIX venvs: ninja often lands in the same bin/ as python.
         pass
-    path = os.environ.get("PATH", "")
-    scripts_s = str(scripts)
-    parts = path.split(os.pathsep) if path else []
-    if scripts_s not in parts:
-        os.environ["PATH"] = scripts_s + (os.pathsep + path if path else "")
+    _prepend_path_dir(str(scripts))
+    # gsplat JIT needs ``nvcc``; CUDA_HOME alone is not enough if bin/ is off PATH.
+    for key in ("CUDA_HOME", "CUDA_PATH"):
+        root = os.environ.get(key, "").strip().strip('"')
+        if root:
+            _prepend_path_dir(str(Path(root) / "bin"))
+            break
 
 
 def configure_utf8() -> None:
