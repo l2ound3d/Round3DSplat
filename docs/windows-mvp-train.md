@@ -81,7 +81,7 @@ Pinned Python packages for this host: [`workers/gsplat/requirements-5090.txt`](.
 
 | Env | Purpose |
 | --- | --- |
-| `ROUND3DSPLAT_DATA_FACTOR` | Downsample factor for gsplat Parser (`images_{N}/` auto-built) |
+| `ROUND3DSPLAT_DATA_FACTOR` | Override gsplat `data_factor` (`1`/`2`/`4`; else preset: Quality=1, Fast=2) |
 | `ROUND3DSPLAT_MAX_STEPS` | Override preset `max_steps` for short benches |
 
 The worker converts COLMAP 4.x sparse models to TXT (and drops incompatible `.bin`) so the pinned legacy `pycolmap.SceneManager` can load them. If `fused-ssim` CUDA fails to build on Windows, install a pure-PyTorch `fused_ssim` fallback with the same API.

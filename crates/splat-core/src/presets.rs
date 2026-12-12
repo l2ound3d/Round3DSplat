@@ -41,6 +41,9 @@ pub enum GsplatStrategy {
     Absgrad,
 }
 
+/// Allowed gsplat `Parser` downsample factors (`images` / `images_2` / `images_4`).
+pub const DATA_FACTORS: [u32; 3] = [1, 2, 4];
+
 /// Concrete knobs passed to the gsplat worker / simple_trainer-style CLI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrainSettings {
@@ -52,6 +55,13 @@ pub struct TrainSettings {
     /// Optional appearance opt (exposure-varying sets); off by default for MVP.
     pub app_opt: bool,
     pub trainer: TrainerKind,
+    /// Image downsample factor for gsplat (`1` = full res, `2`/`4` = `images_{N}/`).
+    #[serde(default = "default_data_factor")]
+    pub data_factor: u32,
+}
+
+fn default_data_factor() -> u32 {
+    1
 }
 
 impl TrainSettings {
@@ -66,6 +76,7 @@ impl TrainSettings {
             sh_degree: 3,
             app_opt: false,
             trainer: TrainerKind::GsplatMcmc,
+            data_factor: 1,
         }
     }
 
@@ -79,6 +90,8 @@ impl TrainSettings {
             sh_degree: 3,
             app_opt: false,
             trainer: TrainerKind::GsplatMcmc,
+            // Half-res by default — cuts VRAM/wall on high-res stills (Fountain 3k).
+            data_factor: 2,
         }
     }
 
@@ -91,15 +104,20 @@ impl TrainSettings {
         }
     }
 
+    /// Return `factor` when it is 1, 2, or 4; otherwise `None`.
+    pub fn parse_data_factor(factor: u32) -> Option<u32> {
+        DATA_FACTORS.contains(&factor).then_some(factor)
+    }
+
     /// Human-readable notes shipped beside the preset (not metrics).
     pub fn documentation(&self) -> &'static str {
         match self.strategy {
             GsplatStrategy::Mcmc => {
-                "Quality: gsplat MCMC + antialiased; cap_max≈2M, 30k steps. \
+                "Quality: gsplat MCMC + antialiased; cap_max≈2M, 30k steps, data_factor=1. \
                  Oriented to gsplat eval docs / project brief — not a 5090 bench."
             }
             GsplatStrategy::Absgrad => {
-                "Fast: verified gsplat absgrad (10k steps, antialiased). \
+                "Fast: verified gsplat absgrad (10k steps, antialiased, data_factor=2). \
                  See docs/fast-preset.md — UI label remains BrushFast but the pipeline \
                  runs absgrad until Brush spawn is reliable."
             }
@@ -129,6 +147,24 @@ mod tests {
         assert!(q.antialiased);
         assert_eq!(q.max_steps, 30_000);
         assert_eq!(q.cap_max, 2_000_000);
+        assert_eq!(q.data_factor, 1);
+    }
+
+    #[test]
+    fn fast_defaults_half_res_data_factor() {
+        let f = TrainSettings::fast_gsplat();
+        assert_eq!(f.strategy, GsplatStrategy::Absgrad);
+        assert_eq!(f.max_steps, 10_000);
+        assert_eq!(f.data_factor, 2);
+    }
+
+    #[test]
+    fn data_factor_accepts_only_one_two_four() {
+        assert_eq!(TrainSettings::parse_data_factor(1), Some(1));
+        assert_eq!(TrainSettings::parse_data_factor(2), Some(2));
+        assert_eq!(TrainSettings::parse_data_factor(4), Some(4));
+        assert_eq!(TrainSettings::parse_data_factor(3), None);
+        assert_eq!(TrainSettings::parse_data_factor(0), None);
     }
 
     #[test]

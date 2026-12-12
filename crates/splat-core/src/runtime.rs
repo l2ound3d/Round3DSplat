@@ -173,8 +173,11 @@ fn portable_python_candidates() -> Vec<PathBuf> {
         return out;
     };
     let runtime = exe.join("runtime");
+    // Embeddable / relocated installs put python.exe at the tree root.
     out.push(runtime.join("python").join("python.exe"));
     out.push(runtime.join("python").join("python"));
+    // Windows venv staged as runtime/python/ (Scripts/python.exe).
+    out.push(runtime.join("python").join("Scripts").join("python.exe"));
     out.push(runtime.join("python").join("bin").join("python3"));
     out.push(runtime.join("python").join("bin").join("python"));
     out.push(runtime.join(".venv").join("Scripts").join("python.exe"));

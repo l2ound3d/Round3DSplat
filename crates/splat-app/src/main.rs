@@ -68,6 +68,8 @@ struct Round3DSplatApp {
     ply_path: String,
     dry_run: bool,
     allow_gpu: bool,
+    /// gsplat image downsample (1 / 2 / 4); resets to preset default when preset changes.
+    data_factor: u32,
     view_quality: ViewQuality,
     scene: Option<SplatScene>,
     viewport: Option<Arc<ViewportGpu>>,
@@ -126,6 +128,7 @@ impl Round3DSplatApp {
             ply_path: String::new(),
             dry_run: true,
             allow_gpu: false,
+            data_factor: TrainPreset::Quality.train_settings().data_factor,
             view_quality: ViewQuality::Quality,
             scene: None,
             viewport,
@@ -464,6 +467,7 @@ impl eframe::App for Round3DSplatApp {
                         {
                             self.project.preset = TrainPreset::Quality;
                             self.project.trainer = self.project.preset.default_trainer();
+                            self.data_factor = self.project.preset.train_settings().data_factor;
                         }
                         if ui
                             .selectable_label(self.project.preset == TrainPreset::Fast, "Fast")
@@ -471,12 +475,33 @@ impl eframe::App for Round3DSplatApp {
                         {
                             self.project.preset = TrainPreset::Fast;
                             self.project.trainer = self.project.preset.default_trainer();
+                            self.data_factor = self.project.preset.train_settings().data_factor;
                         }
                     });
                     ui.label(
                         egui::RichText::new(self.project.preset.train_settings().documentation())
                             .small()
                             .weak(),
+                    );
+
+                    ui.add_space(6.0);
+                    ui.heading("Data factor");
+                    ui.horizontal(|ui| {
+                        for factor in splat_core::DATA_FACTORS {
+                            if ui
+                                .selectable_label(self.data_factor == factor, factor.to_string())
+                                .clicked()
+                            {
+                                self.data_factor = factor;
+                            }
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            "gsplat image downsample (1 = full, 2/4 = images_N). Fast defaults to 2.",
+                        )
+                        .small()
+                        .weak(),
                     );
 
                     ui.add_space(10.0);
@@ -1103,6 +1128,7 @@ impl Round3DSplatApp {
             },
             hide_console: true,
             mapper: self.mapper_mode,
+            data_factor: Some(self.data_factor),
         };
         // Seed a job row the UI list can update with live progress.
         let _id = self.jobs.enqueue_train(self.project.trainer);

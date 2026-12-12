@@ -60,7 +60,9 @@ Python is **not** taken from bare `PATH` (avoids Windows Store stubs / unrelated
 | `ROUND3DSPLAT_GSPLAT_WORKER` | Path to `workers/gsplat` |
 | `ROUND3DSPLAT_ALLOW_GPU` | `1` to allow real training |
 
-Portable packaging: `.\scripts\package-portable.ps1 -Zip` — see [`docs/portable-build.md`](docs/portable-build.md).
+Portable packaging: `.\scripts\package-portable.ps1 -Zip` → `dist/Round3DSplat-win64/` — see [`docs/portable-build.md`](docs/portable-build.md).
+
+Train image downsample: presets set `data_factor` (Quality **1**, Fast **2**); override with `splat-cli --data-factor`, the app selector, or `ROUND3DSPLAT_DATA_FACTOR` (`1`/`2`/`4`).
 
 ## Prerequisites
 

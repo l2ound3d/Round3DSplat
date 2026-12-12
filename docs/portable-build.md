@@ -5,19 +5,21 @@ Ship Round3DSplat as a self-contained folder (zip) that resolves ffmpeg, COLMAP,
 ## Layout
 
 ```text
-Round3DSplat-portable/
+Round3DSplat-win64/
   Round3DSplat.exe          # GUI (renamed from splat-app.exe)
   splat-cli.exe
   README-portable.txt
   runtime/
-    ffmpeg.exe              # optional until you copy it
+    ffmpeg.exe              # optional until you copy it (+ sibling DLLs if any)
     bin/
       colmap.exe            # optional
-    python/                 # optional torch+gsplat env
-      python.exe
+      *.dll                 # COLMAP CUDA siblings (Qt, OpenImageIO, …)
+    python/                 # optional torch+gsplat env / venv
+      python.exe            # embeddable layout
+      Scripts/python.exe    # Windows venv layout
       …
     workers/
-      gsplat/               # copied from repo workers/gsplat
+      gsplat/               # always staged from repo workers/gsplat
 ```
 
 ## Build the zip skeleton
@@ -38,7 +40,9 @@ Optional host tools:
   -PythonDir C:\path\to\gsplat-venv
 ```
 
-Output defaults to `dist/Round3DSplat-portable/` plus `dist/Round3DSplat-portable.zip`.
+`-PythonJunction` junctions `runtime/python` to `-PythonDir` instead of copying (faster local smoke; zip still works but prefer a real copy for redistribution).
+
+Output defaults to `dist/Round3DSplat-win64/` plus `dist/Round3DSplat-win64.zip`.
 
 `-SkipBuild` restages from an existing `target/release` without rebuilding.
 
@@ -54,6 +58,7 @@ Implemented in `splat-core` (`RuntimePaths::discover`):
 Python portable candidates include:
 
 - `runtime/python/python.exe`
+- `runtime/python/Scripts/python.exe` (Windows venv staged as `runtime/python/`)
 - `runtime/python/bin/python3`
 - `runtime/.venv/Scripts/python.exe`
 
@@ -66,8 +71,8 @@ Worker candidates:
 
 | Slot | Source on this host (examples) |
 | --- | --- |
-| ffmpeg | Any static Windows build → `runtime/ffmpeg.exe` |
-| COLMAP | CUDA COLMAP 4.x → `runtime/bin/colmap.exe` (+ its DLL directory on `PATH` or beside the exe if needed) |
+| ffmpeg | Any static Windows build → `runtime/ffmpeg.exe` (+ sibling DLLs when present) |
+| COLMAP | CUDA COLMAP 4.x → `runtime/bin/colmap.exe` **and** sibling `*.dll` from the same `bin/` (packager copies them) |
 | Python | A venv / embeddable with PyTorch cu128 + gsplat (sm_120) → `runtime/python/` |
 | Worker | Always staged by the packager from `workers/gsplat` |
 
@@ -78,7 +83,7 @@ A full CUDA+torch tree is often **several GB**; accept occasional rebuilds when 
 ## Verify
 
 ```powershell
-cd dist\Round3DSplat-portable
+cd dist\Round3DSplat-win64
 .\splat-cli.exe pipeline --help
 $env:ROUND3DSPLAT_SMOKE = "1"
 .\Round3DSplat.exe

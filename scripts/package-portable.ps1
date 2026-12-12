@@ -3,16 +3,16 @@
   Build a portable Round3DSplat zip layout for Windows.
 
 .DESCRIPTION
-  Compiles release binaries, copies them into dist/Round3DSplat-portable/,
-  stages a runtime/ tree (ffmpeg, COLMAP, Python, gsplat worker), and optionally
-  zips the result. Tool binaries under runtime/ are not downloaded — populate
-  them from your host install (see docs/portable-build.md).
+  Compiles release binaries, copies them into dist/Round3DSplat-win64/,
+  stages a runtime/ tree (ffmpeg, COLMAP + DLLs, Python/venv, gsplat worker),
+  and optionally zips the result. Tool binaries under runtime/ are not
+  downloaded — populate them from your host install (see docs/portable-build.md).
 
 .PARAMETER Configuration
   Cargo profile to build (default: release).
 
 .PARAMETER OutDir
-  Output folder (default: <repo>/dist/Round3DSplat-portable).
+  Output folder (default: <repo>/dist/Round3DSplat-win64).
 
 .PARAMETER SkipBuild
   Skip cargo build; only stage existing target/<Configuration> binaries.
@@ -24,18 +24,24 @@
   Optional path to ffmpeg.exe to copy into runtime/.
 
 .PARAMETER Colmap
-  Optional path to colmap.exe to copy into runtime/bin/.
+  Optional path to colmap.exe; copies the exe plus sibling *.dll into runtime/bin/.
 
 .PARAMETER PythonDir
-  Optional Python install / venv root to copy (or junction) into runtime/python/.
+  Optional Python install / venv root to copy into runtime/python/.
   Prefer a self-contained embeddable/venv already holding torch+gsplat.
+  Use -PythonJunction to junction instead of copying (faster / saves disk).
+
+.PARAMETER PythonJunction
+  Create a directory junction at runtime/python → PythonDir instead of a full copy.
 
 .EXAMPLE
   .\scripts\package-portable.ps1 -Zip
 
 .EXAMPLE
-  .\scripts\package-portable.ps1 -Ffmpeg C:\Tools\ffmpeg\bin\ffmpeg.exe `
-    -Colmap C:\Users\sojii\Tools\colmap-4.2.1-cuda\bin\colmap.exe -Zip
+  .\scripts\package-portable.ps1 -Zip `
+    -Ffmpeg C:\Tools\ffmpeg\bin\ffmpeg.exe `
+    -Colmap C:\Users\sojii\Tools\colmap-4.2.1-cuda\bin\colmap.exe `
+    -PythonDir C:\path\to\.venv -PythonJunction
 #>
 [CmdletBinding()]
 param(
@@ -46,14 +52,15 @@ param(
     [switch]$Zip,
     [string]$Ffmpeg = "",
     [string]$Colmap = "",
-    [string]$PythonDir = ""
+    [string]$PythonDir = "",
+    [switch]$PythonJunction
 )
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if (-not $OutDir) {
-    $OutDir = Join-Path $RepoRoot "dist\Round3DSplat-portable"
+    $OutDir = Join-Path $RepoRoot "dist\Round3DSplat-win64"
 }
 $OutDir = [System.IO.Path]::GetFullPath($OutDir)
 $RepoRootFull = [System.IO.Path]::GetFullPath($RepoRoot)
@@ -125,7 +132,11 @@ Copy-Item $CliExe (Join-Path $OutDir "splat-cli.exe")
 # Stage gsplat worker sources (small; CUDA deps stay in runtime/python).
 $WorkerSrc = Join-Path $RepoRoot "workers\gsplat"
 $WorkerDst = Join-Path $Runtime "workers\gsplat"
+if (-not (Test-Path $WorkerSrc)) {
+    throw "Missing workers/gsplat at $WorkerSrc"
+}
 Copy-Item -Recurse $WorkerSrc $WorkerDst
+Write-Host "Staged workers/gsplat -> $WorkerDst"
 
 function Copy-OptionalTool {
     param([string]$Source, [string]$Destination)
@@ -142,8 +153,54 @@ function Copy-OptionalTool {
     Write-Host "Copied $(Split-Path -Leaf $Source) -> $Destination"
 }
 
-Copy-OptionalTool -Source $Ffmpeg -Destination (Join-Path $Runtime "ffmpeg.exe")
-Copy-OptionalTool -Source $Colmap -Destination (Join-Path $Runtime "bin\colmap.exe")
+function Copy-FfmpegTree {
+    param([string]$Source)
+    if (-not $Source) { return }
+    if (-not (Test-Path $Source)) {
+        Write-Warning "Skip missing ffmpeg: $Source"
+        return
+    }
+    $destExe = Join-Path $Runtime "ffmpeg.exe"
+    Copy-Item -Force $Source $destExe
+    Write-Host "Copied ffmpeg.exe -> $destExe"
+    # Some builds ship companion DLLs beside the exe (static Gyan builds often have none).
+    $srcDir = Split-Path -Parent (Resolve-Path $Source).Path
+    $dllCount = 0
+    Get-ChildItem -LiteralPath $srcDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
+        Copy-Item -Force $_.FullName (Join-Path $Runtime $_.Name)
+        $dllCount++
+    }
+    if ($dllCount -gt 0) {
+        Write-Host "Copied $dllCount ffmpeg sibling DLL(s) into runtime/"
+    }
+}
+
+function Copy-ColmapTree {
+    param([string]$Source)
+    if (-not $Source) { return }
+    if (-not (Test-Path $Source)) {
+        Write-Warning "Skip missing COLMAP: $Source"
+        return
+    }
+    $binDir = Join-Path $Runtime "bin"
+    if (-not (Test-Path $binDir)) {
+        New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+    }
+    $destExe = Join-Path $binDir "colmap.exe"
+    Copy-Item -Force $Source $destExe
+    Write-Host "Copied colmap.exe -> $destExe"
+    # COLMAP CUDA builds need dozens of sibling DLLs (Qt, CUDA, OpenImageIO, …).
+    $srcDir = Split-Path -Parent (Resolve-Path $Source).Path
+    $dllCount = 0
+    Get-ChildItem -LiteralPath $srcDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
+        Copy-Item -Force $_.FullName (Join-Path $binDir $_.Name)
+        $dllCount++
+    }
+    Write-Host "Copied $dllCount COLMAP sibling DLL(s) into runtime/bin/"
+}
+
+Copy-FfmpegTree -Source $Ffmpeg
+Copy-ColmapTree -Source $Colmap
 
 if ($PythonDir) {
     if (-not (Test-Path $PythonDir)) {
@@ -151,16 +208,35 @@ if ($PythonDir) {
     }
     $PyDst = Join-Path $Runtime "python"
     if (Test-Path $PyDst) {
+        # Remove placeholder dir created above so Copy-Item / junction can recreate it.
         Remove-Item -Recurse -Force $PyDst
     }
-    Write-Host "Copying Python tree from $PythonDir (may take a while)…"
-    Copy-Item -Recurse $PythonDir $PyDst
+    $PySrc = (Resolve-Path $PythonDir).Path
+    if ($PythonJunction) {
+        Write-Host "Junction runtime/python -> $PySrc"
+        New-Item -ItemType Junction -Path $PyDst -Target $PySrc | Out-Null
+    } else {
+        Write-Host "Copying Python tree from $PySrc (may take a while)…"
+        Copy-Item -Recurse $PySrc $PyDst
+    }
+    $pyExeCandidates = @(
+        (Join-Path $PyDst "python.exe"),
+        (Join-Path $PyDst "Scripts\python.exe"),
+        (Join-Path $PyDst "bin\python3"),
+        (Join-Path $PyDst "bin\python")
+    )
+    $foundPy = $pyExeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $foundPy) {
+        Write-Warning "PythonDir staged but no python.exe found under runtime/python — check layout"
+    } else {
+        Write-Host "Python ready: $foundPy"
+    }
 }
 
 # Placeholder README inside the portable folder.
 @"
-Round3DSplat portable layout
-============================
+Round3DSplat portable layout (win64)
+====================================
 
 Binaries:
   Round3DSplat.exe   GUI
@@ -169,7 +245,7 @@ Binaries:
 Runtime discovery order:
   1) CLI overrides (--python, …)
   2) ROUND3DSPLAT_* env vars
-  3) runtime/ beside this exe (ffmpeg.exe, bin/colmap.exe, python/, workers/gsplat/)
+  3) runtime/ beside this exe (ffmpeg.exe, bin/colmap.exe + DLLs, python/, workers/gsplat/)
   4) PATH (ffmpeg / COLMAP only)
 
 Populate missing tools from your host install, then run Round3DSplat.exe.
@@ -186,6 +262,8 @@ if ($Zip) {
     if (Test-Path $ZipPath) {
         Remove-Item -Force $ZipPath
     }
+    # Junctions / reparse points are not always zip-friendly; Compress-Archive
+    # follows them as files when possible. Prefer -PythonJunction only for local smoke.
     Compress-Archive -Path $OutDir -DestinationPath $ZipPath
     Write-Host "Wrote $ZipPath"
 }
