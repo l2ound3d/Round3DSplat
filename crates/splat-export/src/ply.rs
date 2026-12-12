@@ -102,6 +102,82 @@ struct VertexLayout {
     f_rest: Vec<FieldLoc>,
 }
 
+/// Write raw Gaussians as binary little-endian 3DGS PLY (SH0 + optional rest).
+pub fn write_raw_gaussians(
+    path: impl AsRef<Path>,
+    gaussians: &[RawGaussian],
+) -> Result<(), PlyError> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| PlyError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+    let sh_degree = gaussians.iter().map(|g| g.sh_degree).max().unwrap_or(0);
+    let sh_rest_count = match sh_degree {
+        0 => 0,
+        1 => 9,
+        2 => 24,
+        3 => 45,
+        _ => 72,
+    };
+
+    let mut header = format!(
+        "ply\nformat binary_little_endian 1.0\nelement vertex {}\n\
+property float x\nproperty float y\nproperty float z\n\
+property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n",
+        gaussians.len()
+    );
+    for i in 0..sh_rest_count {
+        header.push_str(&format!("property float f_rest_{i}\n"));
+    }
+    header.push_str(
+        "property float opacity\n\
+property float scale_0\nproperty float scale_1\nproperty float scale_2\n\
+property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n\
+end_header\n",
+    );
+
+    let mut out = Vec::with_capacity(header.len() + gaussians.len() * 64);
+    out.extend_from_slice(header.as_bytes());
+    for g in gaussians {
+        for v in g.position {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in g.color_sh {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        // PLY stores f_rest as [R…][G…][B…] channel groups.
+        let sh_dim = sh_rest_count / 3;
+        for channel in 0..3 {
+            for k in 0..sh_dim {
+                let v = g.sh_rest_rgb.get(k).map(|rgb| rgb[channel]).unwrap_or(0.0);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&g.opacity_logit.to_le_bytes());
+        for v in g.scales_log {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        // PLY rot_0 is w; RawGaussian stores xyzw.
+        let (x, y, z, w) = (
+            g.rotation_xyzw[0],
+            g.rotation_xyzw[1],
+            g.rotation_xyzw[2],
+            g.rotation_xyzw[3],
+        );
+        for v in [w, x, y, z] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    std::fs::write(path, out).map_err(|source| PlyError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(())
+}
+
 /// Read a 3DGS (or xyz-only placeholder) PLY into raw Gaussians.
 pub fn read_raw_gaussians(path: impl AsRef<Path>) -> Result<Vec<RawGaussian>, PlyError> {
     let path = path.as_ref();

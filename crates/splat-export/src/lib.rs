@@ -3,13 +3,14 @@
 mod ply;
 mod spz;
 
-pub use ply::{read_raw_gaussians, PlyError, RawGaussian};
+pub use ply::{read_raw_gaussians, write_raw_gaussians, PlyError, RawGaussian};
 pub use spz::{
     pack_quaternion_smallest_three, read_spz_v3, spz_path_beside_ply,
     unpack_quaternion_smallest_three, write_spz_v3, SpzError, SpzHeader, COLOR_SCALE, SPZ_MAGIC,
     SPZ_VERSION_V3,
 };
 
+use splat_core::{scale_linear_from_log, CropFilter};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +27,8 @@ pub enum ExportFormat {
 pub enum ExportError {
     #[error("export not implemented yet: {0:?}")]
     NotImplemented(ExportFormat),
+    #[error("crop/filter kept zero Gaussians — refusing to overwrite export")]
+    EmptyCrop,
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -92,6 +95,78 @@ pub fn export_spz_beside_ply(ply_path: impl AsRef<Path>) -> Result<PathBuf, Expo
     let gaussians = read_raw_gaussians(ply_path)?;
     write_spz_v3(&dest, &gaussians)?;
     Ok(dest)
+}
+
+/// Filter Gaussians with [`CropFilter`] (AABB + max-scale).
+pub fn filter_raw_gaussians(gaussians: &[RawGaussian], filter: &CropFilter) -> Vec<RawGaussian> {
+    if !filter.culling_active() {
+        return gaussians.to_vec();
+    }
+    gaussians
+        .iter()
+        .filter(|g| filter.keeps(g.position, scale_linear_from_log(g.scales_log)))
+        .cloned()
+        .collect()
+}
+
+/// Replace `dest` with the contents of `tmp` (deletes `dest` first on Windows).
+fn replace_file(tmp: &Path, dest: &Path) -> Result<(), ExportError> {
+    if dest.exists() {
+        std::fs::remove_file(dest)?;
+    }
+    std::fs::rename(tmp, dest)?;
+    Ok(())
+}
+
+/// Export a cropped/filtered PLY (and optional SPZ) — same-path overwrite safe.
+///
+/// Reads `source_ply` fully, applies `filter`, writes PLY to `ply_dest` via a
+/// temp sibling (so `source == dest` works on Windows), then optionally writes
+/// sibling `.spz`.
+pub fn export_cropped(
+    source_ply: impl AsRef<Path>,
+    ply_dest: impl AsRef<Path>,
+    filter: &CropFilter,
+    write_spz: bool,
+) -> Result<(PathBuf, Option<PathBuf>), ExportError> {
+    let source = source_ply.as_ref();
+    let ply_dest = ply_dest.as_ref().to_path_buf();
+    let gaussians = read_raw_gaussians(source)?;
+    let kept = filter_raw_gaussians(&gaussians, filter);
+    // Refuse empty crops before any dest write/replace (including same-path).
+    if kept.is_empty() {
+        return Err(ExportError::EmptyCrop);
+    }
+
+    if let Some(parent) = ply_dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let ply_tmp = {
+        let stem = ply_dest
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("point_cloud.ply");
+        ply_dest.with_file_name(format!(".{stem}.partial"))
+    };
+    write_raw_gaussians(&ply_tmp, &kept)?;
+    replace_file(&ply_tmp, &ply_dest)?;
+
+    let spz = if write_spz {
+        let spz_dest = spz_path_beside_ply(&ply_dest);
+        let spz_tmp = {
+            let stem = spz_dest
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("point_cloud.spz");
+            spz_dest.with_file_name(format!(".{stem}.partial"))
+        };
+        write_spz_v3(&spz_tmp, &kept)?;
+        replace_file(&spz_tmp, &spz_dest)?;
+        Some(spz_dest)
+    } else {
+        None
+    };
+    Ok((ply_dest, spz))
 }
 
 #[cfg(test)]
@@ -200,6 +275,136 @@ end_header
         assert_eq!(ply2, ply);
         assert_eq!(spz, dir.join("point_cloud.spz"));
         assert!(spz.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_two_gaussian_ply(path: &Path) {
+        let body = b"\
+ply
+format ascii 1.0
+element vertex 2
+property float x
+property float y
+property float z
+property float f_dc_0
+property float f_dc_1
+property float f_dc_2
+property float opacity
+property float scale_0
+property float scale_1
+property float scale_2
+property float rot_0
+property float rot_1
+property float rot_2
+property float rot_3
+end_header
+0 0 0 0 0 0 0 -2 -2 -2 1 0 0 0
+10 0 0 0 0 0 0 -2 -2 -2 1 0 0 0
+";
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn export_cropped_filters_and_same_file_safe() {
+        use splat_core::{Aabb, CropFilter};
+        let dir = std::env::temp_dir().join(format!("r3d-crop-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ply = dir.join("point_cloud.ply");
+        write_two_gaussian_ply(&ply);
+
+        let filter = CropFilter {
+            crop_enabled: true,
+            show_wireframe: false,
+            aabb: Aabb::new([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]),
+            aabb_reset: Aabb::default(),
+            max_scale_enabled: false,
+            max_scale: 1.0,
+        };
+        // Overwrite the same path — must not fail on Windows.
+        let (out, spz) = export_cropped(&ply, &ply, &filter, true).unwrap();
+        assert_eq!(out, ply);
+        assert!(spz.unwrap().is_file());
+        let kept = read_raw_gaussians(&ply).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].position, [0.0, 0.0, 0.0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_cropped_empty_refuses_before_touching_dest() {
+        use splat_core::{Aabb, CropFilter};
+        let dir = std::env::temp_dir().join(format!("r3d-empty-crop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("in.ply");
+        write_minimal_gaussian_ply(&src);
+        let dest = dir.join("out.ply");
+        let marker = b"do-not-overwrite-me\n";
+        std::fs::write(&dest, marker).unwrap();
+
+        // AABB excludes the only Gaussian at origin.
+        let filter = CropFilter {
+            crop_enabled: true,
+            show_wireframe: false,
+            aabb: Aabb::new([10.0, 10.0, 10.0], [11.0, 11.0, 11.0]),
+            aabb_reset: Aabb::default(),
+            max_scale_enabled: false,
+            max_scale: 1.0,
+        };
+        let err = export_cropped(&src, &dest, &filter, true).unwrap_err();
+        assert!(matches!(err, ExportError::EmptyCrop));
+        assert_eq!(std::fs::read(&dest).unwrap(), marker);
+        assert!(!dir.join(".out.ply.partial").exists());
+        assert!(!dir.join("out.spz").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_cropped_max_scale_filters_floaters() {
+        use splat_core::CropFilter;
+        let dir = std::env::temp_dir().join(format!("r3d-maxscale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ply = dir.join("in.ply");
+        // scale_0 = 0 → linear 1.0; scale_0 = 2 → linear ~7.4
+        let body = b"\
+ply
+format ascii 1.0
+element vertex 2
+property float x
+property float y
+property float z
+property float f_dc_0
+property float f_dc_1
+property float f_dc_2
+property float opacity
+property float scale_0
+property float scale_1
+property float scale_2
+property float rot_0
+property float rot_1
+property float rot_2
+property float rot_3
+end_header
+0 0 0 0 0 0 0 0 0 0 1 0 0 0
+1 0 0 0 0 0 0 2 2 2 1 0 0 0
+";
+        std::fs::write(&ply, body).unwrap();
+        let filter = CropFilter {
+            crop_enabled: false,
+            show_wireframe: false,
+            aabb: Default::default(),
+            aabb_reset: Default::default(),
+            max_scale_enabled: true,
+            max_scale: 2.0,
+        };
+        let dest = dir.join("out.ply");
+        let (out, none) = export_cropped(&ply, &dest, &filter, false).unwrap();
+        assert!(none.is_none());
+        let kept = read_raw_gaussians(&out).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].position[0], 0.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

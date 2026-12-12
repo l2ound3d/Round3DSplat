@@ -116,19 +116,32 @@ if (
 function Unlink-JunctionsUnder {
     # PS 5.1 Remove-Item -Recurse follows junctions and can wipe the target tree
     # (e.g. a host venv). Unlink reparse points non-recursively first.
+    # Walk directories ourselves and NEVER descend into a reparse point — otherwise
+    # Get-ChildItem -Recurse enumerates (and later tools may delete) the junction target.
     param([Parameter(Mandatory = $true)][string]$Root)
     if (-not (Test-Path -LiteralPath $Root)) { return }
-    Get-ChildItem -LiteralPath $Root -Force -Recurse -ErrorAction SilentlyContinue |
-        Where-Object {
-            $_.Attributes -band [IO.FileAttributes]::ReparsePoint
-        } |
-        Sort-Object { $_.FullName.Length } -Descending |
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($Root)
+    $reparse = New-Object System.Collections.Generic.List[string]
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            $isReparse = [bool]($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+            if ($isReparse) {
+                [void]$reparse.Add($_.FullName)
+            } elseif ($_.PSIsContainer) {
+                $stack.Push($_.FullName)
+            }
+        }
+    }
+    $reparse |
+        Sort-Object { $_.Length } -Descending |
         ForEach-Object {
-            Write-Host "Unlinking junction $($_.FullName)"
+            Write-Host "Unlinking junction $_"
             # Non-recursive: removes the link only, not the target.
-            cmd /c "rmdir `"$($_.FullName)`""
+            cmd /c "rmdir `"$_`""
             if ($LASTEXITCODE -ne 0) {
-                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
+                Remove-Item -LiteralPath $_ -Force -ErrorAction Stop
             }
         }
 }

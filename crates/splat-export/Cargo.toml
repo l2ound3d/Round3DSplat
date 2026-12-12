@@ -8,4 +8,5 @@ repository.workspace = true
 
 [dependencies]
 flate2 = "1"
+splat-core = { workspace = true }
 thiserror = { workspace = true }

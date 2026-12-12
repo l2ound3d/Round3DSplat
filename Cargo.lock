@@ -2388,6 +2388,7 @@ name = "splat-export"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "splat-core",
  "thiserror 2.0.21",
 ]
 
@@ -2428,6 +2429,7 @@ dependencies = [
  "eframe",
  "egui",
  "glam",
+ "splat-core",
  "thiserror 2.0.21",
  "tracing",
 ]

@@ -2,12 +2,14 @@
 //!
 //! Splats live in a storage buffer uploaded once; orbit only rewrites a `u32`
 //! index buffer used as `splats[indices[instance_index]]` in the vertex shader.
+//! Live AABB / max-scale cull happens when rebuilding that index buffer.
 
-use crate::sort::sort_indices_back_to_front;
+use crate::sort::sort_indices_back_to_front_filtered;
 use crate::{OrbitCamera, SplatScene, ViewQuality};
 use eframe::egui_wgpu::{self, wgpu};
 use egui::{PaintCallbackInfo, Rect};
 use glam::{Mat4, Vec3};
+use splat_core::{Aabb, CropFilter};
 use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt;
 
@@ -32,6 +34,19 @@ struct Uniforms {
     viewport: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct WireUniforms {
+    view_proj: [[f32; 4]; 4],
+    color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct WireVertex {
+    position: [f32; 3],
+}
+
 struct GpuResources {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -44,10 +59,20 @@ struct GpuResources {
     instance_count: u32,
     /// CPU-side positions for depth keys (matches uploaded splat order).
     positions: Vec<[f32; 3]>,
+    /// Linear scales matching `positions` (for max-scale cull).
+    scales: Vec<[f32; 3]>,
     /// Last uploaded draw order.
     indices: Vec<u32>,
     last_eye: Vec3,
     splats_dirty: bool,
+    /// Last crop/scale filter applied to the index buffer (skip re-sort when unchanged).
+    last_filter: Option<CropFilter>,
+    /// Wireframe AABB overlay.
+    wire_pipeline: wgpu::RenderPipeline,
+    wire_uniform_buf: wgpu::Buffer,
+    wire_bind_group: wgpu::BindGroup,
+    wire_vertex_buf: wgpu::Buffer,
+    wire_vertex_count: u32,
 }
 
 /// Shared handle registered into egui-wgpu callback resources.
@@ -110,6 +135,7 @@ struct FrameCallback {
     eye: Vec3,
     rect: Rect,
     focal: [f32; 2],
+    filter: CropFilter,
 }
 
 impl egui_wgpu::CallbackTrait for FrameCallback {
@@ -138,12 +164,24 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
         }
 
         let eye_moved = (res.last_eye - self.eye).length_squared() > 1e-8;
-        if res.splats_dirty || eye_moved {
-            // Ascending view-z: farthest (most negative under look_at_rh) first.
-            let indices = sort_indices_back_to_front(self.view, &res.positions);
+        // Rebuild when camera moves, scene uploads, crop/scale filter changes, or
+        // when turning cull off (need_uncull). Skip when camera + filter + scene
+        // are unchanged — even if cull is still active.
+        let filter_changed = res.last_filter.as_ref() != Some(&self.filter);
+        let cull_live = self.filter.culling_active();
+        let need_uncull = !cull_live && (res.instance_count as usize) != res.positions.len();
+        if res.splats_dirty || eye_moved || filter_changed || need_uncull {
+            let indices = sort_indices_back_to_front_filtered(
+                self.view,
+                &res.positions,
+                Some(&res.scales),
+                Some(&self.filter),
+            );
             upload_indices(device, queue, res, &indices);
+            res.instance_count = indices.len() as u32;
             res.indices = indices;
             res.last_eye = self.eye;
+            res.last_filter = Some(self.filter.clone());
             res.splats_dirty = false;
         }
 
@@ -158,6 +196,20 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
             ],
         };
         queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        // Wireframe AABB uses the same view_proj (flip_up lives in the camera matrices).
+        if self.filter.show_wireframe {
+            let verts = wire_vertices_for_aabb(&self.filter.aabb);
+            queue.write_buffer(&res.wire_vertex_buf, 0, bytemuck::cast_slice(&verts));
+            res.wire_vertex_count = verts.len() as u32;
+            let wire_u = WireUniforms {
+                view_proj: self.view_proj.to_cols_array_2d(),
+                color: [0.35, 0.85, 1.0, 1.0],
+            };
+            queue.write_buffer(&res.wire_uniform_buf, 0, bytemuck::bytes_of(&wire_u));
+        } else {
+            res.wire_vertex_count = 0;
+        }
         Vec::new()
     }
 
@@ -171,12 +223,17 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
         let Some(res) = guard.as_ref() else {
             return;
         };
-        if res.instance_count == 0 || res.splat_buf.is_none() || res.index_buf.is_none() {
-            return;
+        if res.instance_count > 0 && res.splat_buf.is_some() && res.index_buf.is_some() {
+            render_pass.set_pipeline(&res.pipeline);
+            render_pass.set_bind_group(0, &res.bind_group, &[]);
+            render_pass.draw(0..4, 0..res.instance_count);
         }
-        render_pass.set_pipeline(&res.pipeline);
-        render_pass.set_bind_group(0, &res.bind_group, &[]);
-        render_pass.draw(0..4, 0..res.instance_count);
+        if res.wire_vertex_count > 0 {
+            render_pass.set_pipeline(&res.wire_pipeline);
+            render_pass.set_bind_group(0, &res.wire_bind_group, &[]);
+            render_pass.set_vertex_buffer(0, res.wire_vertex_buf.slice(..));
+            render_pass.draw(0..res.wire_vertex_count, 0..1);
+        }
     }
 }
 
@@ -284,6 +341,83 @@ pub fn warm_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, gpu: &V
         &splat_buf,
         &index_buf,
     );
+
+    let wire_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("splat_aabb_wire"),
+        source: wgpu::ShaderSource::Wgsl(WIRE_SHADER.into()),
+    });
+    let wire_bind_group_layout =
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wire_bind_layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+    let wire_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("wire_pipeline_layout"),
+        bind_group_layouts: &[&wire_bind_group_layout],
+        push_constant_ranges: &[],
+    });
+    let wire_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("aabb_wire_pipeline"),
+        layout: Some(&wire_pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &wire_shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<WireVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+            }],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &wire_shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::LineList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    });
+    let wire_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("wire_uniforms"),
+        size: std::mem::size_of::<WireUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let wire_vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("wire_vertices"),
+        size: (std::mem::size_of::<WireVertex>() * 24) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let wire_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("wire_bind_group"),
+        layout: &wire_bind_group_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wire_uniform_buf.as_entire_binding(),
+        }],
+    });
+
     *guard = Some(GpuResources {
         pipeline,
         bind_group_layout,
@@ -295,9 +429,16 @@ pub fn warm_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, gpu: &V
         index_capacity: 16,
         instance_count: 0,
         positions: Vec::new(),
+        scales: Vec::new(),
         indices: Vec::new(),
         last_eye: Vec3::splat(f32::NAN),
         splats_dirty: false,
+        last_filter: None,
+        wire_pipeline,
+        wire_uniform_buf,
+        wire_bind_group,
+        wire_vertex_buf,
+        wire_vertex_count: 0,
     });
 }
 
@@ -328,6 +469,13 @@ fn make_bind_group(
     })
 }
 
+fn wire_vertices_for_aabb(aabb: &Aabb) -> Vec<WireVertex> {
+    aabb.edge_endpoints()
+        .into_iter()
+        .map(|p| WireVertex { position: p })
+        .collect()
+}
+
 fn upload_splats(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -335,6 +483,7 @@ fn upload_splats(
     data: &[GpuGaussian],
 ) {
     res.positions = data.iter().map(|g| g.position).collect();
+    res.scales = data.iter().map(|g| g.scale).collect();
     res.instance_count = data.len() as u32;
     let bytes = bytemuck::cast_slice(data);
     let need = bytes.len().max(64) as u64;
@@ -404,12 +553,16 @@ fn upload_indices(
 }
 
 /// Paint the anisotropic splat viewport into `rect` using egui's wgpu callback.
+///
+/// `filter` drives live cull in the index rebuild and optional AABB wireframe
+/// (same `view_proj` / `flip_up` as the splat camera).
 pub fn paint_viewport(
     ui: &mut egui::Ui,
     rect: Rect,
     gpu: &Arc<ViewportGpu>,
     camera: &OrbitCamera,
     _quality: ViewQuality,
+    filter: &CropFilter,
 ) {
     let aspect = rect.width() / rect.height().max(1.0);
     let view = camera.view_matrix();
@@ -422,6 +575,7 @@ pub fn paint_viewport(
         eye: camera.eye(),
         rect,
         focal: [fx, fy],
+        filter: filter.clone(),
     };
     ui.painter()
         .add(egui_wgpu::Callback::new_paint_callback(rect, cb));
@@ -431,6 +585,31 @@ pub fn paint_viewport(
 pub fn drawn_splat_count(gpu: &ViewportGpu) -> u32 {
     gpu.drawn_count()
 }
+
+const WIRE_SHADER: &str = r#"
+struct WireUniforms {
+    view_proj: mat4x4<f32>,
+    color: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: WireUniforms;
+
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@location(0) position: vec3<f32>) -> VsOut {
+    var out: VsOut;
+    out.clip = u.view_proj * vec4<f32>(position, 1.0);
+    return out;
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return u.color;
+}
+"#;
 
 const SHADER: &str = r#"
 struct Uniforms {
