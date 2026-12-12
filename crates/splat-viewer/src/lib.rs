@@ -59,6 +59,26 @@ impl SplatScene {
         }
     }
 
+    /// Build a lightweight preview scene from SfM sparse points (tiny isotropic blobs).
+    pub fn from_preview_points(
+        source: PathBuf,
+        points: &[([f32; 3], [f32; 3])],
+        point_scale: f32,
+    ) -> Self {
+        let scale = Vec3::splat(point_scale.max(1e-4));
+        let gaussians: Vec<Gaussian> = points
+            .iter()
+            .map(|(pos, color)| Gaussian {
+                position: Vec3::from_array(*pos),
+                color: *color,
+                opacity: 1.0,
+                scale,
+                rotation: [1.0, 0.0, 0.0, 0.0],
+            })
+            .collect();
+        Self::from_gaussians(source, gaussians)
+    }
+
     pub fn len(&self) -> usize {
         self.gaussians.len()
     }

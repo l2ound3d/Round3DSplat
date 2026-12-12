@@ -117,6 +117,37 @@ class BuildArgvTests(unittest.TestCase):
             self.assertEqual(self.worker.resolve_data_factor({"data_factor": None}), 1)
             self.assertEqual(self.worker.resolve_data_factor({}), 1)
 
+    def test_crop_aabb_selects_box_trainer_script(self) -> None:
+        trainer = Path("/repo/examples/simple_trainer.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "undistorted"
+            sparse0 = data / "sparse" / "0"
+            sparse0.mkdir(parents=True)
+            # Enough seed points inside the box for the filter.
+            lines = ["# pts\n"]
+            for i in range(12):
+                lines.append(f"{i} {0.01 * i} 0.0 0.0 255 255 255 0.1\n")
+            (sparse0 / "points3D.txt").write_text("".join(lines), encoding="utf-8")
+            (sparse0 / "cameras.txt").write_text("#\n", encoding="utf-8")
+            (sparse0 / "images.txt").write_text("#\n", encoding="utf-8")
+            (data / "images").mkdir()
+            cfg = self._config("mcmc", data_dir=str(data))
+            cfg["crop_aabb"] = {"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]}
+            with (
+                mock.patch.dict(os.environ, {"ROUND3DSPLAT_DATA_FACTOR": ""}, clear=False),
+                mock.patch.object(self.worker, "emit"),
+                mock.patch.object(self.worker, "ensure_downsampled_images"),
+            ):
+                argv = self.worker.build_simple_trainer_argv(cfg, trainer=trainer)
+                # Env is restored when patch.dict exits — assert inside the block.
+                self.assertEqual(
+                    os.environ.get("GSPLAT_SIMPLE_TRAINER"),
+                    str(trainer.resolve()),
+                )
+                self.assertIn("ROUND3DSPLAT_CROP_AABB", os.environ)
+            self.assertTrue(argv[0].endswith("box_trainer.py"))
+            self.assertIn("--no-normalize-world-space", argv)
+
     def test_missing_trainer_message(self) -> None:
         with mock.patch.dict("os.environ", {"GSPLAT_SIMPLE_TRAINER": ""}, clear=False):
             with mock.patch.dict(sys.modules, {"gsplat": mock.MagicMock(__file__="/site/gsplat/__init__.py")}):
@@ -176,6 +207,7 @@ class BuildArgvTests(unittest.TestCase):
 
             with (
                 mock.patch.object(self.worker, "find_simple_trainer", return_value=trainer),
+                mock.patch.object(self.worker, "find_vcvars64", return_value=None),
                 mock.patch.dict(sys.modules, {"torch": mock.MagicMock()}),
                 mock.patch("subprocess.Popen", side_effect=fake_popen),
                 mock.patch.object(self.worker, "emit"),
@@ -235,6 +267,7 @@ class BuildArgvTests(unittest.TestCase):
 
             with (
                 mock.patch.object(self.worker, "find_simple_trainer", return_value=trainer),
+                mock.patch.object(self.worker, "find_vcvars64", return_value=None),
                 mock.patch.dict(sys.modules, {"torch": mock.MagicMock()}),
                 mock.patch("subprocess.Popen", side_effect=fake_popen),
                 mock.patch.object(self.worker, "emit"),
@@ -277,6 +310,7 @@ class BuildArgvTests(unittest.TestCase):
             )
             with (
                 mock.patch.object(self.worker, "find_simple_trainer", return_value=trainer),
+                mock.patch.object(self.worker, "find_vcvars64", return_value=None),
                 mock.patch.dict(sys.modules, {"torch": mock.MagicMock()}),
                 mock.patch("subprocess.Popen", return_value=FakeProc()),
                 mock.patch.object(self.worker, "emit"),

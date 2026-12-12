@@ -11,7 +11,7 @@ use splat_core::{CropFilter, ProjectManifest, TrainPreset};
 use splat_export::{export_cropped, export_ply_and_spz, export_splat, ExportFormat};
 use splat_jobs::{CancelToken, JobSupervisor};
 use splat_media::FramePolicy;
-use splat_sfm::MapperMode;
+use splat_sfm::{load_points3d, resolve_points3d_path, MapperMode};
 use splat_viewer::{
     drawn_splat_count, estimate_psnr_from_loss, init_viewport_gpu, load_splat, paint_viewport,
     OrbitCamera, SplatScene, TrainHud, ViewQuality, ViewportGpu,
@@ -116,6 +116,9 @@ impl Round3DSplatApp {
         let load_ply = std::env::var_os("ROUND3DSPLAT_LOAD_PLY")
             .map(PathBuf::from)
             .filter(|p| p.is_file());
+        let load_points = std::env::var_os("ROUND3DSPLAT_LOAD_POINTS")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file() || p.is_dir());
 
         let mut app = Self {
             project: ProjectManifest::new("untitled", TrainPreset::Quality),
@@ -154,8 +157,45 @@ impl Round3DSplatApp {
         };
         if let Some(path) = load_ply {
             app.load_ply_path(&path);
+        } else if let Some(path) = load_points {
+            if let Err(err) = app.load_sfm_preview_path(&path) {
+                app.status = format!("SfM preview load failed: {err}");
+            }
         }
         app
+    }
+
+    /// Load COLMAP sparse points into the viewport (tiny Gaussians) and auto-fit crop.
+    fn load_sfm_preview_path(&mut self, path: &Path) -> Result<(), String> {
+        let points_path = if path.is_dir() {
+            let sparse = if path.join("sparse").is_dir() {
+                path.join("sparse")
+            } else if path.file_name().and_then(|n| n.to_str()) == Some("sparse") {
+                path.to_path_buf()
+            } else {
+                path.join("undistorted").join("sparse")
+            };
+            resolve_points3d_path(&sparse)
+                .ok_or_else(|| format!("no points3D.txt/.bin under {}", sparse.display()))?
+        } else {
+            path.to_path_buf()
+        };
+        let pts = load_points3d(&points_path).map_err(|e| e.to_string())?;
+        if pts.is_empty() {
+            return Err(format!("empty sparse cloud: {}", points_path.display()));
+        }
+        let pairs: Vec<([f32; 3], [f32; 3])> = pts.iter().map(|p| (p.position, p.color)).collect();
+        // Scale relative to extent so points stay visible without looking like a dense splat.
+        let scene = SplatScene::from_preview_points(points_path.clone(), &pairs, 0.01);
+        let scale = (scene.radius * 0.008).clamp(0.002, 0.05);
+        let scene = SplatScene::from_preview_points(points_path.clone(), &pairs, scale);
+        self.crop.show_wireframe = true;
+        self.apply_loaded_scene(points_path, scene);
+        self.status = format!(
+            "SfM preview: {} points (crop auto-fit + wireframe on)",
+            pairs.len()
+        );
+        Ok(())
     }
 
     fn load_ply_path(&mut self, path: &Path) {
@@ -819,6 +859,21 @@ impl eframe::App for Round3DSplatApp {
                     ui.horizontal(|ui| {
                         let busy = self.pipeline_rx.is_some();
                         if ui
+                            .add_enabled(!busy, egui::Button::new("Run SfM Preview"))
+                            .clicked()
+                        {
+                            self.start_sfm_preview_from_ui();
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Train Quality in Box"))
+                            .clicked()
+                        {
+                            self.start_quality_in_box_from_ui();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let busy = self.pipeline_rx.is_some();
+                        if ui
                             .add_enabled(!busy, egui::Button::new("Run pipeline"))
                             .clicked()
                         {
@@ -831,6 +886,13 @@ impl eframe::App for Round3DSplatApp {
                             self.status = "Cancel requested…".into();
                         }
                     });
+                    ui.label(
+                        egui::RichText::new(
+                            "Step 1: SfM Preview → sparse cloud + crop. Step 2: Train Quality in Box (MCMC, data_factor=1, 2M) reuses SfM.",
+                        )
+                        .small()
+                        .weak(),
+                    );
 
                     ui.add_space(10.0);
                     ui.heading("Jobs");
@@ -1049,6 +1111,7 @@ impl eframe::App for Round3DSplatApp {
                 } else if self.smoke_exit
                     && self.smoke_screenshot.is_none()
                     && std::env::var_os("ROUND3DSPLAT_LOAD_PLY").is_none()
+                    && std::env::var_os("ROUND3DSPLAT_LOAD_POINTS").is_none()
                     && self.smoke_frames >= 2
                 {
                     tracing::info!("smoke exit after first frames (no PLY)");
@@ -1219,24 +1282,37 @@ impl Round3DSplatApp {
                 }
                 UiPipelineMsg::Finished(result) => {
                     match result {
-                        Ok(s) => {
-                            self.status = s;
+                        Ok(r) => {
+                            self.status = r.summary.clone();
                             if let Some(job) = self.jobs.jobs.last_mut() {
                                 job.state = splat_jobs::JobState::Succeeded;
                             }
-                            let export_dir = PathBuf::from(self.project_root.trim()).join("export");
-                            let ply = export_dir.join("point_cloud.ply");
-                            if ply.is_file() {
-                                ply_to_load = Some(ply.clone());
-                                let reveal = {
-                                    let spz = export_dir.join("point_cloud.spz");
-                                    if spz.is_file() {
-                                        spz
-                                    } else {
-                                        ply
+                            if r.sfm_only {
+                                if let Some(dir) = r.undistorted_dir {
+                                    if let Err(err) = self.load_sfm_preview_path(&dir) {
+                                        self.status =
+                                            format!("{}; preview load failed: {err}", self.status);
                                     }
-                                };
-                                self.last_export_path = Some(reveal);
+                                }
+                            } else {
+                                let export_dir =
+                                    PathBuf::from(self.project_root.trim()).join("export");
+                                let ply = r
+                                    .ply
+                                    .filter(|p| p.is_file())
+                                    .unwrap_or_else(|| export_dir.join("point_cloud.ply"));
+                                if ply.is_file() {
+                                    ply_to_load = Some(ply.clone());
+                                    let reveal = {
+                                        let spz = export_dir.join("point_cloud.spz");
+                                        if spz.is_file() {
+                                            spz
+                                        } else {
+                                            ply
+                                        }
+                                    };
+                                    self.last_export_path = Some(reveal);
+                                }
                             }
                         }
                         Err(s) => {
@@ -1273,7 +1349,65 @@ impl Round3DSplatApp {
     }
 
     fn start_pipeline_from_ui(&mut self) {
-        if self.input_path.trim().is_empty() || self.project_root.trim().is_empty() {
+        self.launch_pipeline_from_ui(
+            self.project.preset,
+            false,
+            false,
+            None,
+            "Starting pipeline…",
+        );
+    }
+
+    fn start_sfm_preview_from_ui(&mut self) {
+        self.launch_pipeline_from_ui(
+            self.project.preset,
+            true,
+            false,
+            None,
+            "Starting SfM preview…",
+        );
+    }
+
+    fn start_quality_in_box_from_ui(&mut self) {
+        let root = PathBuf::from(self.project_root.trim());
+        let undistorted = root.join("sfm").join("undistorted");
+        if !(undistorted.join("images").is_dir() && undistorted.join("sparse").is_dir()) {
+            self.status =
+                "Train Quality in Box needs sfm/undistorted — run SfM Preview first.".into();
+            return;
+        }
+        if self.dry_run {
+            // dry-run still exercises the worker path with crop_aabb in config.
+        } else if !self.allow_gpu {
+            self.status = "Enable Allow GPU (and ROUND3DSPLAT_ALLOW_GPU=1) for box train.".into();
+            return;
+        }
+        self.project.preset = TrainPreset::Quality;
+        self.data_factor = 1;
+        self.crop.crop_enabled = true;
+        self.crop.show_wireframe = true;
+        self.launch_pipeline_from_ui(
+            TrainPreset::Quality,
+            false,
+            true,
+            Some(self.crop.aabb),
+            "Starting Quality train in crop box…",
+        );
+    }
+
+    fn launch_pipeline_from_ui(
+        &mut self,
+        preset: TrainPreset,
+        sfm_only: bool,
+        skip_sfm: bool,
+        crop_aabb: Option<splat_core::Aabb>,
+        status: &str,
+    ) {
+        if self.project_root.trim().is_empty() {
+            self.status = "Set project root first.".into();
+            return;
+        }
+        if !skip_sfm && self.input_path.trim().is_empty() {
             self.status = "Set input and project root first.".into();
             return;
         }
@@ -1285,10 +1419,15 @@ impl Round3DSplatApp {
                 Some(PathBuf::from(trimmed))
             }
         };
+        let input = if self.input_path.trim().is_empty() {
+            PathBuf::from(self.project_root.trim()).join("frames")
+        } else {
+            PathBuf::from(self.input_path.trim())
+        };
         let args = PipelineCliArgs {
             project_root: PathBuf::from(self.project_root.trim()),
-            input: PathBuf::from(self.input_path.trim()),
-            preset: self.project.preset,
+            input,
+            preset,
             dry_run: self.dry_run,
             allow_gpu: self.allow_gpu && !self.dry_run,
             worker_dir: None,
@@ -1299,9 +1438,11 @@ impl Round3DSplatApp {
             },
             hide_console: true,
             mapper: self.mapper_mode,
-            data_factor: Some(self.data_factor),
+            data_factor: Some(if skip_sfm { 1 } else { self.data_factor }),
+            sfm_only,
+            skip_sfm,
+            crop_aabb,
         };
-        // Seed a job row the UI list can update with live progress.
         let _id = self.jobs.enqueue_train(self.project.trainer);
         if let Some(job) = self.jobs.jobs.last_mut() {
             job.state = splat_jobs::JobState::Running;
@@ -1309,7 +1450,7 @@ impl Round3DSplatApp {
         self.hud = TrainHud::default();
         let token = CancelToken::new();
         self.cancel = Some(token.clone());
-        self.status = "Starting pipeline…".into();
+        self.status = status.into();
         self.pipeline_rx = Some(spawn_pipeline_thread(args, token));
     }
 }

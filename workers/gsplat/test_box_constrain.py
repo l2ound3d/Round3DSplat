@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Unit tests for box-constrained seed filter / AABB masks / PLY prune helpers."""
+
+from __future__ import annotations
+
+import importlib.util
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+BOX_PATH = Path(__file__).resolve().parent / "box_constrain.py"
+
+
+def load_box():
+    spec = importlib.util.spec_from_file_location("r3d_box_constrain", BOX_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class BoxConstrainTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.box = load_box()
+
+    def test_parse_crop_aabb_dict_and_flat(self) -> None:
+        amin, amax = self.box.parse_crop_aabb(
+            {"crop_aabb": {"min": [0.0, -1.0, 2.0], "max": [1.0, 1.0, 3.0]}}
+        )
+        np.testing.assert_allclose(amin, [0.0, -1.0, 2.0])
+        np.testing.assert_allclose(amax, [1.0, 1.0, 3.0])
+        amin2, amax2 = self.box.parse_crop_aabb(
+            {"crop_aabb": [1.0, 1.0, 1.0, -1.0, -1.0, -1.0]}
+        )
+        np.testing.assert_allclose(amin2, [-1.0, -1.0, -1.0])
+        np.testing.assert_allclose(amax2, [1.0, 1.0, 1.0])
+        self.assertIsNone(self.box.parse_crop_aabb({}))
+
+    def test_filter_points3d_keeps_inbox_errors_when_too_few(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "points3D.txt"
+            lines = ["# header\n"]
+            # 12 points: 5 inside unit box, 7 outside
+            for i in range(5):
+                lines.append(f"{i} {0.1 * i} 0.0 0.0 255 0 0 0.1\n")
+            for i in range(7):
+                lines.append(f"{100 + i} {10.0 + i} 0.0 0.0 0 255 0 0.1\n")
+            path.write_text("".join(lines), encoding="utf-8")
+            amin = np.asarray([-1.0, -1.0, -1.0], dtype=np.float32)
+            amax = np.asarray([1.0, 1.0, 1.0], dtype=np.float32)
+            with self.assertRaises(self.box.BoxConstrainError) as ctx:
+                self.box.filter_points3d_txt(path, amin, amax, min_kept=10)
+            self.assertIn("kept 5", str(ctx.exception))
+
+            # Enough in-box points
+            for i in range(10):
+                lines.append(f"{200 + i} 0.2 0.1 {0.05 * i} 0 0 255 0.1\n")
+            path.write_text("".join(lines), encoding="utf-8")
+            kept, total = self.box.filter_points3d_txt(path, amin, amax, min_kept=10)
+            self.assertGreaterEqual(kept, 10)
+            self.assertEqual(total, 5 + 7 + 10)
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("10.0", text)
+
+    def test_aabb_mask_look_away_is_empty(self) -> None:
+        # All corners behind camera (negative z)
+        uv = np.zeros((8, 2), dtype=np.float64)
+        depths = np.full(8, -1.0, dtype=np.float64)
+        mask = self.box.aabb_mask_from_corners(uv, depths, 64, 48)
+        self.assertFalse(bool(mask.any()))
+
+    def test_aabb_mask_projects_roi(self) -> None:
+        # Identity K, corners already in pixel space roughly centered
+        uv = np.asarray(
+            [
+                [10.0, 10.0],
+                [50.0, 10.0],
+                [50.0, 40.0],
+                [10.0, 40.0],
+                [12.0, 12.0],
+                [48.0, 12.0],
+                [48.0, 38.0],
+                [12.0, 38.0],
+            ],
+            dtype=np.float64,
+        )
+        depths = np.ones(8, dtype=np.float64)
+        mask = self.box.aabb_mask_from_corners(uv, depths, 64, 48)
+        self.assertTrue(bool(mask[20, 30]))
+        self.assertFalse(bool(mask[0, 0]))
+
+    def test_project_points_cam_basic(self) -> None:
+        w2c = np.eye(4, dtype=np.float64)
+        k = np.asarray([[100.0, 0.0, 32.0], [0.0, 100.0, 24.0], [0.0, 0.0, 1.0]])
+        pts = np.asarray([[0.0, 0.0, 2.0]], dtype=np.float64)
+        uv, z = self.box.project_points_cam(pts, w2c, k)
+        self.assertAlmostEqual(float(z[0]), 2.0)
+        self.assertAlmostEqual(float(uv[0, 0]), 32.0)
+        self.assertAlmostEqual(float(uv[0, 1]), 24.0)
+
+    def test_filter_ply_ascii(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "in.ply"
+            dst = Path(tmp) / "out.ply"
+            src.write_text(
+                "\n".join(
+                    [
+                        "ply",
+                        "format ascii 1.0",
+                        "element vertex 3",
+                        "property float x",
+                        "property float y",
+                        "property float z",
+                        "property float opacity",
+                        "end_header",
+                        "0.0 0.0 0.0 1.0",
+                        "5.0 0.0 0.0 1.0",
+                        "0.1 0.1 0.1 0.5",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            amin = np.asarray([-1.0, -1.0, -1.0], dtype=np.float32)
+            amax = np.asarray([1.0, 1.0, 1.0], dtype=np.float32)
+            kept, total = self.box.filter_ply_positions_ascii_or_binary(
+                src, dst, amin, amax
+            )
+            self.assertEqual(total, 3)
+            self.assertEqual(kept, 2)
+            text = dst.read_text(encoding="utf-8")
+            self.assertIn("element vertex 2", text)
+            self.assertNotIn("5.0", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

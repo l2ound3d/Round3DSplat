@@ -1,0 +1,316 @@
+"""Box-constrained gsplat helpers (seed filter, AABB→2D masks, PLY prune).
+
+Lives under workers/gsplat so we never mutate the upstream gsplat venv/examples.
+"""
+
+from __future__ import annotations
+
+import struct
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+MIN_SEED_POINTS = 10
+
+
+class BoxConstrainError(RuntimeError):
+    """Raised when crop AABB filtering cannot proceed."""
+
+
+def parse_crop_aabb(config: dict[str, Any] | None) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return (min3, max3) float32 arrays, or None when crop is unset."""
+    if not config:
+        return None
+    raw = config.get("crop_aabb")
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        amin = np.asarray(raw.get("min"), dtype=np.float32).reshape(3)
+        amax = np.asarray(raw.get("max"), dtype=np.float32).reshape(3)
+    elif isinstance(raw, (list, tuple)) and len(raw) == 6:
+        flat = np.asarray(raw, dtype=np.float32)
+        amin, amax = flat[:3], flat[3:]
+    else:
+        raise BoxConstrainError(f"invalid crop_aabb: {raw!r}")
+    lo = np.minimum(amin, amax)
+    hi = np.maximum(amin, amax)
+    return lo, hi
+
+
+def aabb_corners(amin: np.ndarray, amax: np.ndarray) -> np.ndarray:
+    """Eight AABB corners as (8, 3)."""
+    x0, y0, z0 = amin.tolist()
+    x1, y1, z1 = amax.tolist()
+    return np.asarray(
+        [
+            [x0, y0, z0],
+            [x1, y0, z0],
+            [x1, y1, z0],
+            [x0, y1, z0],
+            [x0, y0, z1],
+            [x1, y0, z1],
+            [x1, y1, z1],
+            [x0, y1, z1],
+        ],
+        dtype=np.float64,
+    )
+
+
+def point_in_aabb(points: np.ndarray, amin: np.ndarray, amax: np.ndarray) -> np.ndarray:
+    """Boolean mask for points inside inclusive AABB."""
+    pts = np.asarray(points, dtype=np.float32)
+    if pts.ndim == 1:
+        pts = pts.reshape(1, 3)
+    return np.all((pts >= amin) & (pts <= amax), axis=1)
+
+
+def filter_points3d_txt(
+    path: Path,
+    amin: np.ndarray,
+    amax: np.ndarray,
+    *,
+    min_kept: int = MIN_SEED_POINTS,
+) -> tuple[int, int]:
+    """Rewrite ``points3D.txt`` keeping only points inside AABB.
+
+    Returns ``(kept, total)``. Raises if ``kept < min_kept``.
+    """
+    path = Path(path)
+    text = path.read_text(encoding="utf-8", errors="replace")
+    header: list[str] = []
+    kept_lines: list[str] = []
+    total = 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            header.append(line)
+            continue
+        parts = stripped.split()
+        if len(parts) < 4:
+            continue
+        total += 1
+        xyz = np.asarray([float(parts[1]), float(parts[2]), float(parts[3])], dtype=np.float32)
+        if point_in_aabb(xyz, amin, amax)[0]:
+            kept_lines.append(line)
+    kept = len(kept_lines)
+    if kept < min_kept:
+        raise BoxConstrainError(
+            f"crop AABB kept {kept} seed points (< {min_kept}) from {path}"
+        )
+    out = "\n".join(header + kept_lines)
+    if out and not out.endswith("\n"):
+        out += "\n"
+    path.write_text(out, encoding="utf-8")
+    return kept, total
+
+
+def project_points_cam(
+    points_world: np.ndarray,
+    w2c: np.ndarray,
+    k: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project world points with world-to-camera ``w2c`` (4x4) and intrinsics ``K``.
+
+    Returns ``(uv, z)`` where ``uv`` is (N, 2) and ``z`` is camera-forward depth (N,).
+    """
+    pts = np.asarray(points_world, dtype=np.float64)
+    ones = np.ones((pts.shape[0], 1), dtype=np.float64)
+    homo = np.concatenate([pts, ones], axis=1)  # (N, 4)
+    cam = (w2c @ homo.T).T  # (N, 4)
+    xyz = cam[:, :3]
+    z = xyz[:, 2]
+    # Avoid divide-by-zero for points at/near the camera plane.
+    z_safe = np.where(np.abs(z) < 1e-8, np.copysign(1e-8, z + 1e-12), z)
+    uvw = (k @ xyz.T).T
+    uv = uvw[:, :2] / z_safe[:, None]
+    return uv, z
+
+
+def aabb_mask_from_corners(
+    corners_uv: np.ndarray,
+    depths: np.ndarray,
+    width: int,
+    height: int,
+) -> np.ndarray:
+    """Fill a boolean HxW mask from projected AABB corners.
+
+    If fewer than 3 corners are in front of the camera, the camera is looking
+    away / the box is behind — return an all-false mask (no loss outside empty ROI).
+    """
+    h, w = int(height), int(width)
+    mask = np.zeros((h, w), dtype=bool)
+    front = depths > 1e-4
+    pts = corners_uv[front]
+    if pts.shape[0] < 3:
+        return mask
+    # Clip to a generous margin so partial visibility still yields a usable ROI.
+    xs = np.clip(pts[:, 0], -w, 2 * w)
+    ys = np.clip(pts[:, 1], -h, 2 * h)
+    x0 = int(np.floor(xs.min()))
+    x1 = int(np.ceil(xs.max()))
+    y0 = int(np.floor(ys.min()))
+    y1 = int(np.ceil(ys.max()))
+    x0 = max(0, min(w - 1, x0))
+    x1 = max(0, min(w, x1 + 1))
+    y0 = max(0, min(h - 1, y0))
+    y1 = max(0, min(h, y1 + 1))
+    if x1 <= x0 or y1 <= y0:
+        return mask
+    mask[y0:y1, x0:x1] = True
+    return mask
+
+
+def build_aabb_image_masks(
+    image_names: list[str],
+    w2c_mats: list[np.ndarray],
+    Ks: list[np.ndarray],
+    sizes: list[tuple[int, int]],
+    amin: np.ndarray,
+    amax: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """Map image name → HxW bool mask from projected AABB corners."""
+    corners = aabb_corners(amin, amax)
+    out: dict[str, np.ndarray] = {}
+    for name, w2c, k, (width, height) in zip(image_names, w2c_mats, Ks, sizes):
+        uv, z = project_points_cam(corners, w2c, k)
+        out[name] = aabb_mask_from_corners(uv, z, width, height)
+    return out
+
+
+def filter_ply_positions_ascii_or_binary(
+    src: Path,
+    dst: Path,
+    amin: np.ndarray,
+    amax: np.ndarray,
+) -> tuple[int, int]:
+    """Filter a 3DGS PLY by XYZ, writing ``dst``. Returns ``(kept, total)``.
+
+    Minimal ASCII/binary_little_endian vertex filter keyed on ``x,y,z`` properties.
+    """
+    raw = Path(src).read_bytes()
+    header_end = raw.find(b"end_header\n")
+    if header_end < 0:
+        header_end = raw.find(b"end_header\r\n")
+        if header_end < 0:
+            raise BoxConstrainError(f"PLY missing end_header: {src}")
+        header_bytes = raw[: header_end + len(b"end_header\r\n")]
+    else:
+        header_bytes = raw[: header_end + len(b"end_header\n")]
+    header = header_bytes.decode("ascii", errors="replace")
+    lines = header.splitlines()
+    fmt = "ascii"
+    n_vertex = 0
+    props: list[tuple[str, str]] = []
+    for line in lines:
+        if line.startswith("format "):
+            fmt = line.split()[1]
+        elif line.startswith("element vertex"):
+            n_vertex = int(line.split()[-1])
+        elif line.startswith("property "):
+            parts = line.split()
+            props.append((parts[1], parts[2]))
+
+    def prop_index(name: str) -> int:
+        for i, (_t, n) in enumerate(props):
+            if n == name:
+                return i
+        raise BoxConstrainError(f"PLY missing property {name}")
+
+    ix, iy, iz = prop_index("x"), prop_index("y"), prop_index("z")
+    body = raw[len(header_bytes) :]
+
+    kept_records: list[bytes] = []
+    total = n_vertex
+
+    if fmt == "ascii":
+        text = body.decode("utf-8", errors="replace")
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split()
+            if len(parts) < len(props):
+                continue
+            xyz = np.asarray(
+                [float(parts[ix]), float(parts[iy]), float(parts[iz])],
+                dtype=np.float32,
+            )
+            if point_in_aabb(xyz, amin, amax)[0]:
+                kept_records.append((line + "\n").encode("utf-8"))
+        new_header = []
+        for line in lines:
+            if line.startswith("element vertex"):
+                new_header.append(f"element vertex {len(kept_records)}")
+            else:
+                new_header.append(line)
+        out = ("\n".join(new_header) + "\n").encode("ascii") + b"".join(kept_records)
+        Path(dst).write_bytes(out)
+        return len(kept_records), total
+
+    if fmt != "binary_little_endian":
+        raise BoxConstrainError(f"unsupported PLY format {fmt}")
+
+    sizes = {
+        "float": 4,
+        "float32": 4,
+        "double": 8,
+        "float64": 8,
+        "uchar": 1,
+        "uint8": 1,
+        "char": 1,
+        "int": 4,
+        "int32": 4,
+        "uint": 4,
+        "uint32": 4,
+        "short": 2,
+        "ushort": 2,
+    }
+    stride = 0
+    offsets: list[int] = []
+    for t, _n in props:
+        offsets.append(stride)
+        stride += sizes.get(t, 4)
+
+    def read_f32(record: bytes, prop_i: int) -> float:
+        t = props[prop_i][0]
+        off = offsets[prop_i]
+        if t in ("float", "float32"):
+            return struct.unpack_from("<f", record, off)[0]
+        if t in ("double", "float64"):
+            return float(struct.unpack_from("<d", record, off)[0])
+        raise BoxConstrainError(f"unsupported xyz type {t}")
+
+    for i in range(n_vertex):
+        rec = body[i * stride : (i + 1) * stride]
+        if len(rec) < stride:
+            break
+        xyz = np.asarray(
+            [read_f32(rec, ix), read_f32(rec, iy), read_f32(rec, iz)],
+            dtype=np.float32,
+        )
+        if point_in_aabb(xyz, amin, amax)[0]:
+            kept_records.append(rec)
+
+    new_header = []
+    for line in lines:
+        if line.startswith("element vertex"):
+            new_header.append(f"element vertex {len(kept_records)}")
+        else:
+            new_header.append(line)
+    out = ("\n".join(new_header) + "\n").encode("ascii") + b"".join(kept_records)
+    Path(dst).parent.mkdir(parents=True, exist_ok=True)
+    Path(dst).write_bytes(out)
+    return len(kept_records), total
+
+
+def apply_seed_filter(data_dir: Path, amin: np.ndarray, amax: np.ndarray) -> tuple[int, int]:
+    """Filter ``sparse/0/points3D.txt`` (or under ``sparse/``) by AABB."""
+    data_dir = Path(data_dir)
+    candidates = [
+        data_dir / "sparse" / "0" / "points3D.txt",
+        data_dir / "sparse" / "points3D.txt",
+    ]
+    path = next((p for p in candidates if p.is_file()), None)
+    if path is None:
+        raise BoxConstrainError(f"points3D.txt not found under {data_dir}/sparse")
+    return filter_points3d_txt(path, amin, amax)

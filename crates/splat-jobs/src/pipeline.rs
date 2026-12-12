@@ -6,7 +6,9 @@ use crate::protocol::{
 };
 use crate::{JobId, JobKind, JobState, JobStatus, JobSupervisor};
 use serde::Serialize;
-use splat_core::{preflight_gpu_python, RuntimePaths, TrainPreset, TrainSettings, TrainerKind};
+use splat_core::{
+    preflight_gpu_python, Aabb, RuntimePaths, TrainPreset, TrainSettings, TrainerKind,
+};
 use splat_media::{ingest_media, FramePolicy};
 use splat_sfm::{
     build_feature_match_commands, build_mapper_command, build_undistorter_command, ColmapPaths,
@@ -38,6 +40,12 @@ pub struct PipelineRequest {
     pub hide_console: bool,
     /// Override preset `data_factor` (must be 1, 2, or 4 when set).
     pub data_factor: Option<u32>,
+    /// Stop after SfM (undistorted + points3D); skip gsplat train.
+    pub sfm_only: bool,
+    /// Reuse an existing `project_root/sfm/undistorted` (skip ingest + COLMAP).
+    pub skip_sfm: bool,
+    /// Optional AABB passed to the gsplat worker for box-constrained train.
+    pub crop_aabb: Option<Aabb>,
 }
 
 impl PipelineRequest {
@@ -74,9 +82,13 @@ pub struct PipelineResult {
     pub ply: Option<PathBuf>,
     /// SPZ v3 written beside the PLY when export succeeds.
     pub spz: Option<PathBuf>,
-    /// Mapper that produced the sparse model (None on dry-run).
+    /// Mapper that produced the sparse model (None on dry-run / skip-sfm).
     pub mapper_used: Option<MapperKind>,
     pub dry_run: bool,
+    /// True when the run stopped after SfM (no train).
+    pub sfm_only: bool,
+    /// Undistorted COLMAP root (`images/` + `sparse/`) when available.
+    pub undistorted_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -101,6 +113,8 @@ pub enum PipelineError {
     GpuDisabled,
     #[error("COLMAP undistorted data missing at {0}; expected images/ + sparse/ after image_undistorter")]
     MissingUndistorted(PathBuf),
+    #[error("--sfm-only and --skip-sfm are mutually exclusive")]
+    ConflictingSfmFlags,
     #[error("pipeline cancelled")]
     Cancelled,
 }
@@ -115,6 +129,9 @@ pub struct WorkerTrainConfig {
     pub settings: TrainSettings,
     pub dry_run: bool,
     pub allow_gpu: bool,
+    /// Optional crop AABB (`min`/`max`) for box-constrained training.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crop_aabb: Option<Aabb>,
 }
 
 pub fn run_mvp_pipeline(
@@ -154,7 +171,13 @@ pub fn run_mvp_pipeline_with_hooks(
     let outcome = (|| {
         check_cancelled(cancel)?;
 
-        if !req.dry_run && !req.gpu_enabled() {
+        if req.sfm_only && req.skip_sfm {
+            return Err(PipelineError::ConflictingSfmFlags);
+        }
+
+        // SfM-only needs COLMAP, not a GPU trainer.
+        let needs_train = !req.sfm_only;
+        if needs_train && !req.dry_run && !req.gpu_enabled() {
             return Err(PipelineError::GpuDisabled);
         }
 
@@ -167,8 +190,10 @@ pub fn run_mvp_pipeline_with_hooks(
         let job_dir = JobSupervisor::job_dir_hint(root, &job_id);
         fs::create_dir_all(&frames_dir)?;
         fs::create_dir_all(&sfm_dir)?;
-        clear_dir_contents(&train_dir)?;
-        fs::create_dir_all(&train_dir)?;
+        if needs_train {
+            clear_dir_contents(&train_dir)?;
+            fs::create_dir_all(&train_dir)?;
+        }
         fs::create_dir_all(&export_dir)?;
         fs::create_dir_all(&job_dir)?;
 
@@ -191,17 +216,22 @@ pub fn run_mvp_pipeline_with_hooks(
         }
         let _trainer = TrainerKind::GsplatMcmc;
 
-        // Fail fast before expensive COLMAP when GPU train is requested.
         let worker_dir = resolve_worker_dir(paths, req)?;
-        if !req.dry_run && req.gpu_enabled() {
+        if needs_train && !req.dry_run && req.gpu_enabled() {
             preflight_gpu_python(&paths.python)?;
             splat_core::preflight_gsplat_trainer(&paths.python)?;
         }
         check_cancelled(cancel)?;
 
         let mut mapper_used = None;
-        let frames = if req.dry_run {
+        let frames = if req.skip_sfm {
+            // Reuse existing undistorted SfM; do not wipe sparse/.
+            Vec::new()
+        } else if req.dry_run {
             fs::write(frames_dir.join("frame_000001.jpg"), b"dry-run")?;
+            if req.sfm_only {
+                write_dry_run_sfm_preview(&sfm_dir)?;
+            }
             vec![frames_dir.join("frame_000001.jpg")]
         } else {
             let mut plan = req.colmap_plan.clone();
@@ -234,17 +264,40 @@ pub fn run_mvp_pipeline_with_hooks(
 
         check_cancelled(cancel)?;
 
-        let data_dir = if req.dry_run {
+        let undistorted = sfm_dir.join("undistorted");
+        let has_undistorted =
+            undistorted.join("images").is_dir() && undistorted.join("sparse").is_dir();
+        // Ordinary dry-run train uses frames/ as a stub data_dir (no COLMAP).
+        let undistorted_dir = if req.dry_run && !req.skip_sfm && !req.sfm_only {
+            None
+        } else if has_undistorted {
+            Some(undistorted.clone())
+        } else if req.skip_sfm || !req.dry_run {
+            return Err(PipelineError::MissingUndistorted(undistorted));
+        } else {
+            // dry-run sfm-only should have written a preview; tolerate missing tree.
+            Some(undistorted)
+        };
+
+        if req.sfm_only {
+            return Ok(PipelineResult {
+                job_id: job_id.clone(),
+                frames,
+                ply: None,
+                spz: None,
+                mapper_used,
+                dry_run: req.dry_run,
+                sfm_only: true,
+                undistorted_dir,
+            });
+        }
+
+        let data_dir = if req.dry_run && undistorted_dir.is_none() {
             frames_dir.clone()
         } else {
-            let undistorted = sfm_dir.join("undistorted");
-            let images = undistorted.join("images");
-            let sparse = undistorted.join("sparse");
-            if !(images.is_dir() && sparse.is_dir()) {
-                return Err(PipelineError::MissingUndistorted(undistorted));
-            }
-            // COLMAP-format root: contains images/ + sparse/ (not images alone).
-            undistorted
+            undistorted_dir
+                .clone()
+                .ok_or_else(|| PipelineError::MissingUndistorted(sfm_dir.join("undistorted")))?
         };
 
         let result_ply = export_dir.join("point_cloud.ply");
@@ -256,6 +309,7 @@ pub fn run_mvp_pipeline_with_hooks(
             settings,
             dry_run: req.dry_run,
             allow_gpu: req.gpu_enabled(),
+            crop_aabb: req.crop_aabb,
         };
 
         let config_path = job_dir.join("config.json");
@@ -305,6 +359,8 @@ pub fn run_mvp_pipeline_with_hooks(
             spz,
             mapper_used,
             dry_run: config.dry_run,
+            sfm_only: false,
+            undistorted_dir,
         })
     })();
 
@@ -329,6 +385,34 @@ fn clear_dir_contents(dir: &Path) -> Result<(), PipelineError> {
             fs::remove_file(&path)?;
         }
     }
+    Ok(())
+}
+
+/// Minimal undistorted sparse cloud for dry-run `--sfm-only` preview tests.
+fn write_dry_run_sfm_preview(sfm_dir: &Path) -> Result<(), PipelineError> {
+    let sparse0 = sfm_dir.join("undistorted").join("sparse").join("0");
+    let images = sfm_dir.join("undistorted").join("images");
+    fs::create_dir_all(&sparse0)?;
+    fs::create_dir_all(&images)?;
+    fs::write(images.join("frame_000001.jpg"), b"dry-run")?;
+    let points = "\
+# Dry-run SfM preview points3D.txt
+1 0.0 0.0 0.0 220 220 220 0.1
+2 0.5 0.0 0.0 200 80 80 0.1
+3 0.0 0.5 0.0 80 200 80 0.1
+4 0.0 0.0 0.5 80 80 200 0.1
+5 -0.4 -0.2 0.1 180 180 100 0.1
+6 0.3 0.2 -0.2 100 180 180 0.1
+";
+    fs::write(sparse0.join("points3D.txt"), points)?;
+    fs::write(
+        sparse0.join("cameras.txt"),
+        "# Camera list\n1 PINHOLE 100 100 50 50 50 50\n",
+    )?;
+    fs::write(
+        sparse0.join("images.txt"),
+        "# Image list\n1 1 0 0 0 0 0 0 1 frame_000001.jpg\n\n",
+    )?;
     Ok(())
 }
 
@@ -554,7 +638,72 @@ fn run_colmap(
         supervisor,
         job_id,
     )?;
+    // COLMAP 4 undistorter often drops model files in sparse/ (not sparse/0) as .bin.
+    // Normalize to sparse/0 TXT so SfM preview + legacy gsplat SceneManager both work.
+    normalize_undistorted_sparse(paths, &colmap_paths.undistorted, hide_console)?;
     Ok(mapper_used)
+}
+
+/// Ensure `undistorted/sparse/0/{cameras,images,points3D}.txt` exist.
+fn normalize_undistorted_sparse(
+    paths: &RuntimePaths,
+    undistorted: &Path,
+    hide_console: bool,
+) -> Result<(), PipelineError> {
+    let sparse = undistorted.join("sparse");
+    if !sparse.is_dir() {
+        return Ok(());
+    }
+    let sparse0 = sparse.join("0");
+    if !sparse0.is_dir() {
+        fs::create_dir_all(&sparse0)?;
+        for name in [
+            "cameras.bin",
+            "images.bin",
+            "points3D.bin",
+            "cameras.txt",
+            "images.txt",
+            "points3D.txt",
+            "frames.bin",
+            "rigs.bin",
+            "frames.txt",
+            "rigs.txt",
+        ] {
+            let src = sparse.join(name);
+            if src.is_file() {
+                fs::rename(&src, sparse0.join(name))?;
+            }
+        }
+    }
+    let txt_ok = ["cameras.txt", "images.txt", "points3D.txt"]
+        .iter()
+        .all(|n| sparse0.join(n).is_file());
+    if !txt_ok {
+        let mut cmd = Command::new(&paths.colmap);
+        cmd.args([
+            "model_converter",
+            "--input_path",
+            sparse0.to_str().unwrap_or("."),
+            "--output_path",
+            sparse0.to_str().unwrap_or("."),
+            "--output_type",
+            "TXT",
+        ]);
+        #[cfg(windows)]
+        if hide_console {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let status = cmd.status()?;
+        if !status.success() {
+            return Err(PipelineError::Command(format!(
+                "colmap model_converter TXT failed with {status}"
+            )));
+        }
+    }
+    let _ = hide_console;
+    Ok(())
 }
 
 fn wait_child_cancellable(
@@ -852,9 +1001,13 @@ mod tests {
             worker_dir: Some(worker_dir),
             hide_console: true,
             data_factor: None,
+            sfm_only: false,
+            skip_sfm: false,
+            crop_aabb: None,
         };
         let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("dry-run pipeline");
         assert!(result.dry_run);
+        assert!(!result.sfm_only);
         let ply = result.ply.expect("ply path");
         assert!(ply.is_file(), "missing {}", ply.display());
         let spz = result.spz.expect("spz path");
@@ -868,6 +1021,98 @@ mod tests {
             .unwrap();
         assert_eq!(job.state, JobState::Succeeded);
         assert!(job.progress.is_some(), "expected worker progress on job");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dry_run_sfm_only_writes_preview_points_without_gpu() {
+        let root = std::env::temp_dir().join(format!("r3d-sfm-only-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let python = resolve_python(None).unwrap_or_else(|_| which_python());
+        let paths = RuntimePaths::from_paths("ffmpeg", "colmap", &python);
+        let mut supervisor = JobSupervisor::new();
+        let req = PipelineRequest {
+            project_root: root.clone(),
+            input: root.join("dummy.mp4"),
+            preset: TrainPreset::Quality,
+            dry_run: true,
+            allow_gpu: false,
+            frame_policy: FramePolicy::FixedFps { fps: 3 },
+            colmap_plan: ColmapPlan::default(),
+            worker_dir: None,
+            hide_console: true,
+            data_factor: None,
+            sfm_only: true,
+            skip_sfm: false,
+            crop_aabb: None,
+        };
+        let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("sfm-only");
+        assert!(result.sfm_only);
+        assert!(result.ply.is_none());
+        let pts = root.join("sfm/undistorted/sparse/0/points3D.txt");
+        assert!(pts.is_file(), "missing {}", pts.display());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skip_sfm_missing_undistorted_errors() {
+        let root = std::env::temp_dir().join(format!("r3d-skip-sfm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let python = resolve_python(None).unwrap_or_else(|_| which_python());
+        let paths = RuntimePaths::from_paths("ffmpeg", "colmap", &python);
+        let mut supervisor = JobSupervisor::new();
+        let req = PipelineRequest {
+            project_root: root.clone(),
+            input: root.join("dummy.mp4"),
+            preset: TrainPreset::Quality,
+            dry_run: true,
+            allow_gpu: false,
+            frame_policy: FramePolicy::FixedFps { fps: 3 },
+            colmap_plan: ColmapPlan::default(),
+            worker_dir: None,
+            hide_console: true,
+            data_factor: None,
+            sfm_only: false,
+            skip_sfm: true,
+            crop_aabb: None,
+        };
+        let err = run_mvp_pipeline(&mut supervisor, &paths, &req).unwrap_err();
+        assert!(matches!(err, PipelineError::MissingUndistorted(_)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn crop_aabb_serialized_into_worker_config() {
+        let root = std::env::temp_dir().join(format!("r3d-crop-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let python = resolve_python(None).unwrap_or_else(|_| which_python());
+        let paths = RuntimePaths::from_paths("ffmpeg", "colmap", &python);
+        let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workers/gsplat");
+        let aabb = Aabb::new([-1.0, -2.0, -3.0], [1.0, 2.0, 3.0]);
+        let mut supervisor = JobSupervisor::new();
+        let req = PipelineRequest {
+            project_root: root.clone(),
+            input: root.join("dummy.mp4"),
+            preset: TrainPreset::Quality,
+            dry_run: true,
+            allow_gpu: false,
+            frame_policy: FramePolicy::FixedFps { fps: 3 },
+            colmap_plan: ColmapPlan::default(),
+            worker_dir: Some(worker_dir),
+            hide_console: true,
+            data_factor: None,
+            sfm_only: false,
+            skip_sfm: false,
+            crop_aabb: Some(aabb),
+        };
+        let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("crop dry-run");
+        let cfg_path = JobSupervisor::job_dir_hint(&root, &result.job_id).join("config.json");
+        let raw = fs::read_to_string(&cfg_path).unwrap();
+        assert!(raw.contains("crop_aabb"), "config missing crop_aabb: {raw}");
+        assert!(raw.contains("-1.0") || raw.contains("-1"), "{raw}");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -889,10 +1134,40 @@ mod tests {
             worker_dir: None,
             hide_console: false,
             data_factor: None,
+            sfm_only: false,
+            skip_sfm: false,
+            crop_aabb: None,
         };
         let err = run_mvp_pipeline(&mut supervisor, &paths, &req).unwrap_err();
         assert!(matches!(err, PipelineError::GpuDisabled));
         assert_eq!(supervisor.jobs[0].state, JobState::Failed);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sfm_only_bypasses_gpu_gate() {
+        let root = std::env::temp_dir().join(format!("r3d-sfm-gpu-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let paths = RuntimePaths::from_paths("ffmpeg", "colmap", "python");
+        let mut supervisor = JobSupervisor::new();
+        let req = PipelineRequest {
+            project_root: root.clone(),
+            input: root.join("dummy.mp4"),
+            preset: TrainPreset::Quality,
+            dry_run: true,
+            allow_gpu: false,
+            frame_policy: FramePolicy::FixedFps { fps: 3 },
+            colmap_plan: ColmapPlan::default(),
+            worker_dir: None,
+            hide_console: true,
+            data_factor: None,
+            sfm_only: true,
+            skip_sfm: false,
+            crop_aabb: None,
+        };
+        let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("sfm-only no gpu");
+        assert!(result.sfm_only);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -927,6 +1202,9 @@ mod tests {
             worker_dir: None,
             hide_console: false,
             data_factor: None,
+            sfm_only: false,
+            skip_sfm: false,
+            crop_aabb: None,
         };
         std::env::remove_var(splat_core::env_keys::ALLOW_GPU);
         assert!(!req.gpu_enabled());

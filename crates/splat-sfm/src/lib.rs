@@ -1,8 +1,14 @@
-//! COLMAP command builders.
+//! COLMAP command builders + sparse points3D parsers.
 //!
 //! Default SfM uses COLMAP 4.x `global_mapper` (GLOMAP-in-COLMAP) with a
 //! pipeline-level fallback to incremental `mapper`. Execution is left to the
 //! job supervisor; this crate only constructs argv.
+
+mod points3d;
+
+pub use points3d::{
+    load_points3d, load_points3d_bin, load_points3d_txt, resolve_points3d_path, SparsePoint,
+};
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -122,6 +128,8 @@ impl ColmapCommand {
 pub enum SfmError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("invalid points3D {path}: {reason}")]
+    InvalidPoints3d { path: PathBuf, reason: String },
 }
 
 /// Layout under `sfm_dir` for an MVP COLMAP run.

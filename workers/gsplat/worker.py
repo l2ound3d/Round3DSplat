@@ -24,6 +24,12 @@ from typing import Any
 
 PROTOCOL_VERSION = 1
 
+# Ensure sibling modules (box_constrain.py) import when this file is loaded via
+# importlib in unit tests or spawned with a different cwd.
+_WORKER_DIR = Path(__file__).resolve().parent
+if str(_WORKER_DIR) not in sys.path:
+    sys.path.insert(0, str(_WORKER_DIR))
+
 # gsplat examples/simple_trainer.py is NOT shipped in the pip wheel — clone the
 # nerfstudio-project/gsplat repo (or set GSPLAT_SIMPLE_TRAINER) before GPU train.
 _SIMPLE_TRAINER_SETUP = (
@@ -57,11 +63,22 @@ def ensure_venv_scripts_on_path() -> None:
         pass
     # gsplat JIT needs ``nvcc``; CUDA_HOME alone is not enough if bin/ is off PATH.
     # Prepend CUDA first, then Scripts, so Scripts stays at the front.
+    cuda_root = ""
     for key in ("CUDA_HOME", "CUDA_PATH"):
-        root = os.environ.get(key, "").strip().strip('"')
-        if root:
-            _prepend_path_dir(str(Path(root) / "bin"))
+        cuda_root = os.environ.get(key, "").strip().strip('"')
+        if cuda_root:
             break
+    if not cuda_root and os.name == "nt":
+        # Agent shells sometimes omit User env; probe the usual Toolkit install.
+        for ver in ("v12.8", "v12.6", "v12.4", "v12.1"):
+            candidate = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA") / ver
+            if (candidate / "bin" / "nvcc.exe").is_file():
+                cuda_root = str(candidate)
+                os.environ.setdefault("CUDA_HOME", cuda_root)
+                os.environ.setdefault("CUDA_PATH", cuda_root)
+                break
+    if cuda_root:
+        _prepend_path_dir(str(Path(cuda_root) / "bin"))
     _prepend_path_dir(str(scripts))
 
 
@@ -463,6 +480,112 @@ def select_train_ply(
     return max(finals, key=lambda p: p.stat().st_mtime)
 
 
+def _box_trainer_script() -> Path:
+    return Path(__file__).resolve().parent / "box_trainer.py"
+
+
+def find_vcvars64() -> Path | None:
+    """Locate VS Build Tools ``vcvars64.bat`` (needed for gsplat CUDA JIT on Windows)."""
+    if os.name != "nt":
+        return None
+    vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / (
+        "Microsoft Visual Studio/Installer/vswhere.exe"
+    )
+    if vswhere.is_file():
+        import subprocess
+
+        try:
+            out = subprocess.check_output(
+                [
+                    str(vswhere),
+                    "-latest",
+                    "-products",
+                    "*",
+                    "-requires",
+                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    "-property",
+                    "installationPath",
+                ],
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            ).strip()
+        except Exception:  # noqa: BLE001
+            out = ""
+        if out:
+            candidate = Path(out) / "VC/Auxiliary/Build/vcvars64.bat"
+            if candidate.is_file():
+                return candidate
+    for root in (
+        Path(r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools"),
+        Path(r"C:\Program Files\Microsoft Visual Studio\2022\Community"),
+        Path(r"C:\Program Files\Microsoft Visual Studio\2022\Professional"),
+    ):
+        candidate = root / "VC/Auxiliary/Build/vcvars64.bat"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _popen_trainer(argv: list[str], *, cwd: str, env: dict[str, str]) -> Any:
+    """Spawn trainer; on Windows wrap with vcvars64 so JIT can find ``cl.exe``."""
+    import subprocess
+
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
+        vcvars = find_vcvars64()
+        if vcvars is not None:
+            # ``call vcvars64.bat && python …`` so INCLUDE/LIB/PATH match a VS prompt.
+            # Use shell=True so `call` is interpreted by cmd (list argv form breaks quoting).
+            quoted = subprocess.list2cmdline([sys.executable, *argv])
+            cmdline = f'call "{vcvars}" >nul && {quoted}'
+            return subprocess.Popen(
+                cmdline,
+                shell=True,
+                cwd=cwd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                creationflags=creationflags,
+            )
+    return subprocess.Popen(
+        [sys.executable, *argv],
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        creationflags=creationflags,
+    )
+
+
+def prepare_crop_aabb(config: dict[str, Any]) -> tuple[list[float], list[float]] | None:
+    """Apply seed-point AABB filter when ``crop_aabb`` is set; return flat min/max."""
+    from box_constrain import apply_seed_filter, parse_crop_aabb
+
+    crop = parse_crop_aabb(config)
+    if crop is None:
+        return None
+    amin, amax = crop
+    data_dir = Path(config["data_dir"]).expanduser().resolve()
+    if (data_dir / "sparse").exists():
+        kept, total = apply_seed_filter(data_dir, amin, amax)
+        emit(
+            {
+                "type": "log",
+                "level": "info",
+                "message": f"crop AABB seed filter kept {kept}/{total} points3D",
+            }
+        )
+    return amin.tolist(), amax.tolist()
+
+
 def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = None) -> list[str]:
     """Build argv after the Python interpreter for gsplat simple_trainer.py."""
     settings = config.get("settings") or {}
@@ -473,12 +596,26 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
     data_factor = resolve_data_factor(settings)
     antialiased = bool(settings.get("antialiased", True))
     sub = strategy_subcommand(settings)
-    script = (trainer if trainer is not None else find_simple_trainer()).expanduser().resolve()
+    upstream = (trainer if trainer is not None else find_simple_trainer()).expanduser().resolve()
 
     # Skip prep when data_dir is a stub (unit tests) or not yet materialized.
+    crop_mm: tuple[list[float], list[float]] | None = None
     if (data_dir / "sparse").exists() or (data_dir / "images").exists():
         ensure_colmap_txt_sparse(data_dir)
         ensure_downsampled_images(data_dir, data_factor)
+        crop_mm = prepare_crop_aabb(config)
+
+    # Box-constrained path: run our wrapper (masks + periodic prune) instead of
+    # mutating the upstream simple_trainer checkout.
+    if crop_mm is not None:
+        script = _box_trainer_script()
+        os.environ["GSPLAT_SIMPLE_TRAINER"] = str(upstream)
+        amin, amax = crop_mm
+        os.environ["ROUND3DSPLAT_CROP_AABB"] = ",".join(
+            str(x) for x in [*amin, *amax]
+        )
+    else:
+        script = upstream
 
     argv: list[str] = [
         str(script),
@@ -509,6 +646,10 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
         argv.append("--strategy.absgrad")
     if antialiased:
         argv.append("--antialiased")
+    # Crop AABB is authored in COLMAP/undistorted space (SfM preview). Keep the
+    # trainer in that frame so seed filter / 2D masks / prune / final PLY agree.
+    if crop_mm is not None:
+        argv.append("--no-normalize-world-space")
     return argv
 
 
@@ -555,25 +696,22 @@ def real_train(config: dict[str, Any]) -> Path:
         }
     )
 
-    import subprocess
-
     env = os.environ.copy()
     env.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
+    # Prefer an existing TEMP; fall back to D:\_CursorProjects\tmp on this host.
+    if not env.get("TEMP"):
+        d_tmp = Path(r"D:\_CursorProjects\tmp")
+        if d_tmp.is_dir() or True:
+            d_tmp.mkdir(parents=True, exist_ok=True)
+            env["TEMP"] = str(d_tmp)
+            env["TMP"] = str(d_tmp)
     # simple_trainer imports `datasets.*` relative to the examples/ directory.
+    # When argv[0] is box_trainer, cwd stays examples/; box_trainer is resolved by path.
     examples_dir = trainer.parent.resolve()
     train_start = time.time()
-    proc = subprocess.Popen(
-        [sys.executable, *argv],
-        cwd=str(examples_dir),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-    )
+    proc = _popen_trainer(argv, cwd=str(examples_dir), env=env)
     assert proc.stdout is not None
     for chunk in iter_cr_lf_chunks(proc.stdout):
         sys.stderr.write(chunk)
@@ -609,7 +747,23 @@ def real_train(config: dict[str, Any]) -> Path:
             }
         )
     result_ply.parent.mkdir(parents=True, exist_ok=True)
-    result_ply.write_bytes(src.read_bytes())
+    from box_constrain import filter_ply_positions_ascii_or_binary, parse_crop_aabb
+
+    crop = parse_crop_aabb(config)
+    if crop is not None:
+        amin, amax = crop
+        kept, total = filter_ply_positions_ascii_or_binary(src, result_ply, amin, amax)
+        emit(
+            {
+                "type": "log",
+                "level": "info",
+                "message": f"crop AABB final PLY kept {kept}/{total}",
+            }
+        )
+        if kept == 0:
+            raise RuntimeError("crop AABB final PLY filter kept 0 Gaussians")
+    else:
+        result_ply.write_bytes(src.read_bytes())
     emit_progress(fraction=1.0, iter_=max_steps, max_iter=max_steps, message="export ply")
     return result_ply
 
