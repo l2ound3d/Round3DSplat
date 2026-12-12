@@ -1,11 +1,15 @@
 //! Discover / configure external tools (ffmpeg, COLMAP, Python).
 //!
-//! Portable `runtime/` bundles come later. For MVP, bring-your-own paths via
-//! env vars (preferred) or `PATH` lookup (ffmpeg/COLMAP only).
+//! Resolution order:
+//! 1. CLI / explicit overrides (`--python`, …)
+//! 2. Env overrides (`ROUND3DSPLAT_*`)
+//! 3. Paths under `<exe_dir>/runtime/` (and a few exe-adjacent fallbacks)
+//! 4. `PATH` lookup for ffmpeg/COLMAP only
 //!
 //! Python is **not** taken from bare `PATH` (avoids WindowsApps stubs / Hermes
-//! agent venvs). Use `ROUND3DSPLAT_PYTHON`, `--python`, a project `.venv`, or
-//! `uv`-managed interpreters. Windows host notes: `docs/windows-mvp-train.md`.
+//! agent venvs). Use `--python`, `ROUND3DSPLAT_PYTHON`, a portable
+//! `runtime/python`, a project `.venv`, or `uv`-managed interpreters.
+//! Windows host notes: `docs/windows-mvp-train.md`, `docs/portable-build.md`.
 
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -45,7 +49,7 @@ pub enum RuntimeError {
 }
 
 impl RuntimePaths {
-    /// Resolve ffmpeg/COLMAP from env/`PATH`, and Python without PATH fallback.
+    /// Resolve ffmpeg/COLMAP/Python: CLI → env → exe `runtime/` → PATH.
     pub fn discover() -> Result<Self, RuntimeError> {
         Self::discover_with_python(None)
     }
@@ -53,10 +57,20 @@ impl RuntimePaths {
     /// Like [`discover`](Self::discover) but honors an explicit `--python` path.
     pub fn discover_with_python(python: Option<&Path>) -> Result<Self, RuntimeError> {
         Ok(Self {
-            ffmpeg: resolve_tool("ffmpeg", env_keys::FFMPEG, &["ffmpeg", "ffmpeg.exe"])?,
-            colmap: resolve_tool("colmap", env_keys::COLMAP, &["colmap", "colmap.exe"])?,
+            ffmpeg: resolve_tool(
+                "ffmpeg",
+                env_keys::FFMPEG,
+                &portable_tool_candidates("ffmpeg"),
+                &["ffmpeg", "ffmpeg.exe"],
+            )?,
+            colmap: resolve_tool(
+                "colmap",
+                env_keys::COLMAP,
+                &portable_tool_candidates("colmap"),
+                &["colmap", "colmap.exe"],
+            )?,
             python: resolve_python(python)?,
-            gsplat_worker_dir: env::var_os(env_keys::WORKER_DIR).map(PathBuf::from),
+            gsplat_worker_dir: resolve_worker_dir(),
         })
     }
 
@@ -84,6 +98,8 @@ impl RuntimePaths {
 }
 
 /// Resolve a usable Python interpreter (never bare PATH — avoids Hermes / Store stubs).
+///
+/// Order: CLI `--python` → `ROUND3DSPLAT_PYTHON` → exe `runtime/` → project venv → `uv`.
 pub fn resolve_python(explicit: Option<&Path>) -> Result<PathBuf, RuntimeError> {
     if let Some(path) = explicit {
         if path_is_usable(path) {
@@ -102,6 +118,11 @@ pub fn resolve_python(explicit: Option<&Path>) -> Result<PathBuf, RuntimeError> 
             hint: env_keys::PYTHON.into(),
         });
     }
+    for candidate in portable_python_candidates() {
+        if path_is_usable(&candidate) {
+            return Ok(candidate);
+        }
+    }
     for candidate in venv_python_candidates() {
         if path_is_usable(&candidate) {
             return Ok(candidate);
@@ -113,6 +134,79 @@ pub fn resolve_python(explicit: Option<&Path>) -> Result<PathBuf, RuntimeError> 
     Err(RuntimeError::PythonNotFound {
         hint: env_keys::PYTHON.into(),
     })
+}
+
+/// Directory containing the running binary, when available.
+pub fn exe_dir() -> Option<PathBuf> {
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+}
+
+/// `<exe_dir>/runtime` when that folder exists.
+pub fn portable_runtime_dir() -> Option<PathBuf> {
+    let dir = exe_dir()?.join("runtime");
+    dir.is_dir().then_some(dir)
+}
+
+fn portable_tool_candidates(tool: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Some(exe) = exe_dir() else {
+        return out;
+    };
+    let runtime = exe.join("runtime");
+    #[cfg(windows)]
+    let exe_name = format!("{tool}.exe");
+    #[cfg(not(windows))]
+    let exe_name = tool.to_string();
+    // Common portable layouts.
+    out.push(runtime.join(&exe_name));
+    out.push(runtime.join("bin").join(&exe_name));
+    out.push(runtime.join(tool).join(&exe_name));
+    out.push(exe.join(&exe_name));
+    out
+}
+
+fn portable_python_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Some(exe) = exe_dir() else {
+        return out;
+    };
+    let runtime = exe.join("runtime");
+    out.push(runtime.join("python").join("python.exe"));
+    out.push(runtime.join("python").join("python"));
+    out.push(runtime.join("python").join("bin").join("python3"));
+    out.push(runtime.join("python").join("bin").join("python"));
+    out.push(runtime.join(".venv").join("Scripts").join("python.exe"));
+    out.push(runtime.join(".venv").join("bin").join("python3"));
+    out.push(runtime.join(".venv").join("bin").join("python"));
+    out.push(runtime.join("Scripts").join("python.exe"));
+    out
+}
+
+/// Locate `workers/gsplat`: env override, else portable beside the exe.
+pub fn discover_gsplat_worker_dir() -> Option<PathBuf> {
+    if let Some(value) = env::var_os(env_keys::WORKER_DIR) {
+        let path = PathBuf::from(value);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    if let Some(exe) = exe_dir() {
+        for candidate in [
+            exe.join("runtime").join("workers").join("gsplat"),
+            exe.join("workers").join("gsplat"),
+        ] {
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_worker_dir() -> Option<PathBuf> {
+    discover_gsplat_worker_dir()
 }
 
 fn venv_python_candidates() -> Vec<PathBuf> {
@@ -252,7 +346,13 @@ fn run_python_preflight(python: &Path, script: &str, label: &str) -> Result<(), 
     )))
 }
 
-fn resolve_tool(tool: &str, env_key: &str, candidates: &[&str]) -> Result<PathBuf, RuntimeError> {
+fn resolve_tool(
+    tool: &str,
+    env_key: &str,
+    portable: &[PathBuf],
+    path_names: &[&str],
+) -> Result<PathBuf, RuntimeError> {
+    // Env (developer / CI overrides) before portable exe layout, then PATH.
     if let Ok(value) = env::var(env_key) {
         let path = PathBuf::from(value);
         if path_is_usable(&path) {
@@ -263,7 +363,12 @@ fn resolve_tool(tool: &str, env_key: &str, candidates: &[&str]) -> Result<PathBu
             hint: env_key.into(),
         });
     }
-    for name in candidates {
+    for candidate in portable {
+        if path_is_usable(candidate) {
+            return Ok(candidate.clone());
+        }
+    }
+    for name in path_names {
         if let Some(found) = find_on_path(name) {
             return Ok(found);
         }
@@ -346,9 +451,30 @@ mod tests {
         }
 
         env::set_var(env_keys::FFMPEG, &fake);
-        let resolved = resolve_tool("ffmpeg", env_keys::FFMPEG, &["ffmpeg"]).unwrap();
+        let resolved = resolve_tool("ffmpeg", env_keys::FFMPEG, &[], &["ffmpeg"]).unwrap();
         assert_eq!(resolved, fake);
         env::remove_var(env_keys::FFMPEG);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_wins_over_portable_candidate() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = env::temp_dir().join(format!("r3d-portable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let portable = dir.join("portable-ffmpeg.exe");
+        let env_tool = dir.join("env-ffmpeg.exe");
+        fs::write(&portable, b"x").unwrap();
+        fs::write(&env_tool, b"x").unwrap();
+        env::set_var(env_keys::FFMPEG, &env_tool);
+        let resolved =
+            resolve_tool("ffmpeg", env_keys::FFMPEG, &[portable.clone()], &["ffmpeg"]).unwrap();
+        assert_eq!(resolved, env_tool);
+        env::remove_var(env_keys::FFMPEG);
+        let resolved_portable =
+            resolve_tool("ffmpeg", env_keys::FFMPEG, &[portable.clone()], &["ffmpeg"]).unwrap();
+        assert_eq!(resolved_portable, portable);
         let _ = fs::remove_dir_all(&dir);
     }
 

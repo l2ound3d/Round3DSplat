@@ -34,23 +34,40 @@ pub enum ExportError {
     Spz(#[from] SpzError),
 }
 
+/// True when `a` and `b` name the same file (literal or after canonicalize).
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 /// Copy or convert a trained splat into `dest`.
+///
+/// PLY self-export (`source == dest`) skips the copy so Windows does not fail
+/// with "same file"; SPZ conversion still writes the sibling `.spz`.
 pub fn export_splat(
     source_ply: impl AsRef<Path>,
     dest: impl AsRef<Path>,
     format: ExportFormat,
 ) -> Result<PathBuf, ExportError> {
+    let source = source_ply.as_ref();
     let dest = dest.as_ref().to_path_buf();
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
     match format {
         ExportFormat::Ply => {
-            std::fs::copy(source_ply.as_ref(), &dest)?;
+            if !same_path(source, &dest) {
+                std::fs::copy(source, &dest)?;
+            }
             Ok(dest)
         }
         ExportFormat::SpzV3 => {
-            let gaussians = read_raw_gaussians(source_ply.as_ref())?;
+            let gaussians = read_raw_gaussians(source)?;
             write_spz_v3(&dest, &gaussians)?;
             Ok(dest)
         }
@@ -165,6 +182,24 @@ end_header
         let (ply2, spz2) = export_ply_and_spz(&ply, dir.join("copy.ply")).unwrap();
         assert_eq!(ply2, dir.join("copy.ply"));
         assert_eq!(spz2, dir.join("copy.spz"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_export_skips_ply_copy_still_writes_spz() {
+        let dir = std::env::temp_dir().join(format!("r3d-self-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ply = dir.join("point_cloud.ply");
+        write_minimal_gaussian_ply(&ply);
+        let before = std::fs::read(&ply).unwrap();
+        let out = export_splat(&ply, &ply, ExportFormat::Ply).unwrap();
+        assert_eq!(out, ply);
+        assert_eq!(std::fs::read(&ply).unwrap(), before);
+        let (ply2, spz) = export_ply_and_spz(&ply, &ply).unwrap();
+        assert_eq!(ply2, ply);
+        assert_eq!(spz, dir.join("point_cloud.spz"));
+        assert!(spz.is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

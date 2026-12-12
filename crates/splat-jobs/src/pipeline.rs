@@ -322,6 +322,20 @@ fn clear_dir_contents(dir: &Path) -> Result<(), PipelineError> {
     Ok(())
 }
 
+/// Remove `database.db` plus SQLite WAL/SHM sidecars so feature extraction starts clean.
+fn clear_colmap_db(database: &Path) -> Result<(), PipelineError> {
+    for path in [
+        database.to_path_buf(),
+        PathBuf::from(format!("{}-wal", database.display())),
+        PathBuf::from(format!("{}-shm", database.display())),
+    ] {
+        if path.is_file() {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
 fn check_cancelled(cancel: Option<&CancelToken>) -> Result<(), PipelineError> {
     if cancel.map(CancelToken::is_cancelled).unwrap_or(false) {
         Err(PipelineError::Cancelled)
@@ -474,6 +488,7 @@ fn run_colmap(
 ) -> Result<MapperKind, PipelineError> {
     let colmap_paths = ColmapPaths::for_sfm_dir(sfm_dir);
     // Drop stale reconstruction artifacts before a fresh SfM pass.
+    clear_colmap_db(&colmap_paths.database)?;
     clear_dir_contents(&colmap_paths.sparse)?;
     clear_dir_contents(&colmap_paths.undistorted)?;
     fs::create_dir_all(&colmap_paths.sparse)?;
@@ -867,6 +882,24 @@ mod tests {
         assert!(matches!(err, PipelineError::GpuDisabled));
         assert_eq!(supervisor.jobs[0].state, JobState::Failed);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_colmap_db_removes_sqlite_sidecars() {
+        let dir = std::env::temp_dir().join(format!("r3d-colmap-db-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("database.db");
+        let wal = PathBuf::from(format!("{}-wal", db.display()));
+        let shm = PathBuf::from(format!("{}-shm", db.display()));
+        fs::write(&db, b"db").unwrap();
+        fs::write(&wal, b"wal").unwrap();
+        fs::write(&shm, b"shm").unwrap();
+        clear_colmap_db(&db).unwrap();
+        assert!(!db.exists());
+        assert!(!wal.exists());
+        assert!(!shm.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

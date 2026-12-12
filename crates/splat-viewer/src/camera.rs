@@ -22,12 +22,18 @@ impl Default for OrbitCamera {
             pitch: 0.35,
             distance: 3.0,
             fov_y_radians: 60f32.to_radians(),
-            flip_up: false,
+            // COLMAP / OpenCV convention: Flip-Y on by default.
+            flip_up: true,
         }
     }
 }
 
 impl OrbitCamera {
+    /// Restore yaw/pitch/distance/target from scene bounds; keeps `flip_up`.
+    pub fn reset_view(&mut self, center: Vec3, radius: f32) {
+        self.frame_bounds(center, radius);
+    }
+
     pub fn up(&self) -> Vec3 {
         if self.flip_up {
             -Vec3::Y
@@ -88,5 +94,27 @@ impl OrbitCamera {
         self.distance = (radius * 2.5).max(0.75);
         self.pitch = 0.35;
         self.yaw = 0.6;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flip_up_defaults_on() {
+        assert!(OrbitCamera::default().flip_up);
+    }
+
+    #[test]
+    fn reset_view_preserves_flip_up() {
+        let mut cam = OrbitCamera {
+            flip_up: false,
+            ..Default::default()
+        };
+        cam.orbit(10.0, 5.0);
+        cam.reset_view(Vec3::new(1.0, 2.0, 3.0), 4.0);
+        assert!(!cam.flip_up);
+        assert_eq!(cam.target, Vec3::new(1.0, 2.0, 3.0));
     }
 }
