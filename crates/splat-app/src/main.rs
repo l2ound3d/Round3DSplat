@@ -78,6 +78,8 @@ struct Round3DSplatApp {
     ply_loading: bool,
     export_rx: Option<mpsc::Receiver<ExportMsg>>,
     export_busy: bool,
+    /// Last successful export path (for Open folder).
+    last_export_path: Option<PathBuf>,
     fps: f32,
     last_frame: Instant,
     smoke_screenshot: Option<PathBuf>,
@@ -134,6 +136,7 @@ impl Round3DSplatApp {
             ply_loading: false,
             export_rx: None,
             export_busy: false,
+            last_export_path: None,
             fps: 0.0,
             last_frame: Instant::now(),
             smoke_screenshot,
@@ -248,6 +251,34 @@ impl Round3DSplatApp {
             if !already {
                 self.load_ply_path(&ply);
             }
+        }
+    }
+
+    fn open_export_folder(&mut self) {
+        let path = self
+            .last_export_path
+            .clone()
+            .or_else(|| {
+                let ply = PathBuf::from(self.ply_path.trim());
+                ply.is_file().then_some(ply)
+            })
+            .or_else(|| self.scene.as_ref().map(|s| s.source.clone()))
+            .or_else(|| {
+                let root = PathBuf::from(self.project_root.trim());
+                if root.as_os_str().is_empty() {
+                    None
+                } else {
+                    let export = root.join("export");
+                    export.is_dir().then_some(export)
+                }
+            });
+        let Some(path) = path else {
+            self.status = "Nothing to open — export or load a PLY first.".into();
+            return;
+        };
+        match reveal_in_explorer(&path) {
+            Ok(()) => self.status = format!("Opened {}", path.display()),
+            Err(err) => self.status = format!("Open folder failed: {err}"),
         }
     }
 
@@ -499,17 +530,22 @@ impl eframe::App for Round3DSplatApp {
                     });
                     ui.label(
                         egui::RichText::new(
-                            "Pipeline always writes PLY + SPZ v3. Export runs in the background and opens Explorer.",
+                            "Pipeline always writes PLY + SPZ v3. Export runs in the background.",
                         )
                         .small()
                         .weak(),
                     );
-                    if ui
-                        .add_enabled(!self.export_busy, egui::Button::new("Export + open folder"))
-                        .clicked()
-                    {
-                        self.start_export_background();
-                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!self.export_busy, egui::Button::new("Export"))
+                            .clicked()
+                        {
+                            self.start_export_background();
+                        }
+                        if ui.button("Open folder").clicked() {
+                            self.open_export_folder();
+                        }
+                    });
                     if self.export_busy {
                         ui.label(egui::RichText::new("Exporting…").small().weak());
                     }
@@ -806,11 +842,24 @@ impl eframe::App for Round3DSplatApp {
     }
 }
 
+/// Strip Windows `\\?\` / `\\?\UNC\` prefixes so Explorer `/select` works.
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest.strip_prefix("UNC\\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        return PathBuf::from(rest);
+    }
+    path
+}
+
 /// Open the file’s folder in Explorer (Windows) or the parent folder elsewhere.
 fn reveal_in_explorer(path: &Path) -> Result<(), String> {
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let path = strip_verbatim_prefix(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
     #[cfg(windows)]
     {
+        // Explorer mishandles `\\?\` verbatim paths in `/select`.
         Command::new("explorer")
             .arg(format!("/select,{}", path.display()))
             .spawn()
@@ -887,15 +936,8 @@ impl Round3DSplatApp {
             Ok(ExportMsg::Done(Ok(path))) => {
                 self.export_rx = None;
                 self.export_busy = false;
-                match reveal_in_explorer(&path) {
-                    Ok(()) => {
-                        self.status = format!("Exported {} — opened in Explorer", path.display());
-                    }
-                    Err(err) => {
-                        self.status =
-                            format!("Exported {} (Explorer open failed: {err})", path.display());
-                    }
-                }
+                self.last_export_path = Some(path.clone());
+                self.status = format!("Exported {} — use Open folder to reveal", path.display());
                 ctx.request_repaint();
             }
             Ok(ExportMsg::Done(Err(err))) => {
@@ -970,7 +1012,6 @@ impl Round3DSplatApp {
                             let ply = export_dir.join("point_cloud.ply");
                             if ply.is_file() {
                                 ply_to_load = Some(ply.clone());
-                                // Prefer revealing SPZ when present; else the PLY.
                                 let reveal = {
                                     let spz = export_dir.join("point_cloud.spz");
                                     if spz.is_file() {
@@ -979,7 +1020,7 @@ impl Round3DSplatApp {
                                         ply
                                     }
                                 };
-                                let _ = reveal_in_explorer(&reveal);
+                                self.last_export_path = Some(reveal);
                             }
                         }
                         Err(s) => {

@@ -51,19 +51,35 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if (-not $OutDir) {
     $OutDir = Join-Path $RepoRoot "dist\Round3DSplat-portable"
 }
+$OutDir = [System.IO.Path]::GetFullPath($OutDir)
+$RepoRootFull = [System.IO.Path]::GetFullPath($RepoRoot)
+$OutDirRoot = [System.IO.Path]::GetPathRoot($OutDir)
 
 Write-Host "Repo:    $RepoRoot"
 Write-Host "OutDir:  $OutDir"
 Write-Host "Profile: $Configuration"
 
+# Cargo has no `--debug`; debug/dev is the default profile.
+$CargoArgs = @(
+    "build",
+    "-p", "splat-app",
+    "--bin", "splat-app",
+    "--bin", "splat-cli"
+)
+if ($Configuration -eq "release") {
+    $CargoArgs += "--release"
+}
+# debug → target\debug (Cargo profile name is "dev", output dir is "debug")
+$TargetProfileDir = if ($Configuration -eq "release") { "release" } else { "debug" }
+
 if (-not $SkipBuild) {
     Push-Location $RepoRoot
     try {
-        cargo build -p splat-app --bin splat-app --bin splat-cli --$Configuration
+        & cargo @CargoArgs
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit $LASTEXITCODE"
         }
@@ -73,7 +89,7 @@ if (-not $SkipBuild) {
     }
 }
 
-$TargetDir = Join-Path $RepoRoot "target\$Configuration"
+$TargetDir = Join-Path $RepoRoot "target\$TargetProfileDir"
 $GuiExe = Join-Path $TargetDir "splat-app.exe"
 $CliExe = Join-Path $TargetDir "splat-cli.exe"
 foreach ($exe in @($GuiExe, $CliExe)) {
@@ -82,8 +98,17 @@ foreach ($exe in @($GuiExe, $CliExe)) {
     }
 }
 
-if (Test-Path $OutDir) {
-    Remove-Item -Recurse -Force $OutDir
+# Guard: never wipe the repo root, a drive root, or a path outside a sane tree.
+if (
+    $OutDir -eq $RepoRootFull -or
+    $OutDir -eq $OutDirRoot -or
+    $OutDir.Length -lt ($OutDirRoot.Length + 3)
+) {
+    throw "Refusing to remove unsafe OutDir: $OutDir"
+}
+if (Test-Path -LiteralPath $OutDir) {
+    Write-Host "Removing existing OutDir…"
+    Remove-Item -LiteralPath $OutDir -Recurse -Force
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $Runtime = Join-Path $OutDir "runtime"
@@ -141,11 +166,11 @@ Binaries:
   Round3DSplat.exe   GUI
   splat-cli.exe      console CLI
 
-Runtime discovery (exe-relative first):
-  runtime/ffmpeg.exe
-  runtime/bin/colmap.exe
-  runtime/python/python.exe   (or runtime/python/Scripts/python.exe)
-  runtime/workers/gsplat/
+Runtime discovery order:
+  1) CLI overrides (--python, …)
+  2) ROUND3DSPLAT_* env vars
+  3) runtime/ beside this exe (ffmpeg.exe, bin/colmap.exe, python/, workers/gsplat/)
+  4) PATH (ffmpeg / COLMAP only)
 
 Populate missing tools from your host install, then run Round3DSplat.exe.
 See docs/portable-build.md in the source repo for full instructions.

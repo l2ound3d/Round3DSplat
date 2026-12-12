@@ -1,13 +1,14 @@
 //! Discover / configure external tools (ffmpeg, COLMAP, Python).
 //!
-//! Resolution order (portable-first):
-//! 1. Paths under `<exe_dir>/runtime/` (and a few exe-adjacent fallbacks)
+//! Resolution order:
+//! 1. CLI / explicit overrides (`--python`, …)
 //! 2. Env overrides (`ROUND3DSPLAT_*`)
-//! 3. `PATH` lookup for ffmpeg/COLMAP only
+//! 3. Paths under `<exe_dir>/runtime/` (and a few exe-adjacent fallbacks)
+//! 4. `PATH` lookup for ffmpeg/COLMAP only
 //!
 //! Python is **not** taken from bare `PATH` (avoids WindowsApps stubs / Hermes
-//! agent venvs). Use a portable `runtime/python`, `ROUND3DSPLAT_PYTHON`,
-//! `--python`, a project `.venv`, or `uv`-managed interpreters.
+//! agent venvs). Use `--python`, `ROUND3DSPLAT_PYTHON`, a portable
+//! `runtime/python`, a project `.venv`, or `uv`-managed interpreters.
 //! Windows host notes: `docs/windows-mvp-train.md`, `docs/portable-build.md`.
 
 use serde::{Deserialize, Serialize};
@@ -48,7 +49,7 @@ pub enum RuntimeError {
 }
 
 impl RuntimePaths {
-    /// Resolve ffmpeg/COLMAP/Python with portable `runtime/` preferred.
+    /// Resolve ffmpeg/COLMAP/Python: CLI → env → exe `runtime/` → PATH.
     pub fn discover() -> Result<Self, RuntimeError> {
         Self::discover_with_python(None)
     }
@@ -97,6 +98,8 @@ impl RuntimePaths {
 }
 
 /// Resolve a usable Python interpreter (never bare PATH — avoids Hermes / Store stubs).
+///
+/// Order: CLI `--python` → `ROUND3DSPLAT_PYTHON` → exe `runtime/` → project venv → `uv`.
 pub fn resolve_python(explicit: Option<&Path>) -> Result<PathBuf, RuntimeError> {
     if let Some(path) = explicit {
         if path_is_usable(path) {
@@ -106,12 +109,6 @@ pub fn resolve_python(explicit: Option<&Path>) -> Result<PathBuf, RuntimeError> 
             hint: format!("--python {}", path.display()),
         });
     }
-    // Portable bundle first (beside the running exe).
-    for candidate in portable_python_candidates() {
-        if path_is_usable(&candidate) {
-            return Ok(candidate);
-        }
-    }
     if let Ok(value) = env::var(env_keys::PYTHON) {
         let path = PathBuf::from(&value);
         if path_is_usable(&path) {
@@ -120,6 +117,11 @@ pub fn resolve_python(explicit: Option<&Path>) -> Result<PathBuf, RuntimeError> 
         return Err(RuntimeError::PythonNotFound {
             hint: env_keys::PYTHON.into(),
         });
+    }
+    for candidate in portable_python_candidates() {
+        if path_is_usable(&candidate) {
+            return Ok(candidate);
+        }
     }
     for candidate in venv_python_candidates() {
         if path_is_usable(&candidate) {
@@ -182,8 +184,14 @@ fn portable_python_candidates() -> Vec<PathBuf> {
     out
 }
 
-/// Locate `workers/gsplat`: portable beside the exe, else `ROUND3DSPLAT_GSPLAT_WORKER`.
+/// Locate `workers/gsplat`: env override, else portable beside the exe.
 pub fn discover_gsplat_worker_dir() -> Option<PathBuf> {
+    if let Some(value) = env::var_os(env_keys::WORKER_DIR) {
+        let path = PathBuf::from(value);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
     if let Some(exe) = exe_dir() {
         for candidate in [
             exe.join("runtime").join("workers").join("gsplat"),
@@ -194,7 +202,7 @@ pub fn discover_gsplat_worker_dir() -> Option<PathBuf> {
             }
         }
     }
-    env::var_os(env_keys::WORKER_DIR).map(PathBuf::from)
+    None
 }
 
 fn resolve_worker_dir() -> Option<PathBuf> {
@@ -344,12 +352,7 @@ fn resolve_tool(
     portable: &[PathBuf],
     path_names: &[&str],
 ) -> Result<PathBuf, RuntimeError> {
-    // Portable layout wins so a zip shippable beside the exe just works.
-    for candidate in portable {
-        if path_is_usable(candidate) {
-            return Ok(candidate.clone());
-        }
-    }
+    // Env (developer / CI overrides) before portable exe layout, then PATH.
     if let Ok(value) = env::var(env_key) {
         let path = PathBuf::from(value);
         if path_is_usable(&path) {
@@ -359,6 +362,11 @@ fn resolve_tool(
             tool: tool.into(),
             hint: env_key.into(),
         });
+    }
+    for candidate in portable {
+        if path_is_usable(candidate) {
+            return Ok(candidate.clone());
+        }
     }
     for name in path_names {
         if let Some(found) = find_on_path(name) {
@@ -450,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn portable_candidate_wins_over_env() {
+    fn env_wins_over_portable_candidate() {
         let _guard = ENV_LOCK.lock().unwrap();
         let dir = env::temp_dir().join(format!("r3d-portable-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -462,8 +470,11 @@ mod tests {
         env::set_var(env_keys::FFMPEG, &env_tool);
         let resolved =
             resolve_tool("ffmpeg", env_keys::FFMPEG, &[portable.clone()], &["ffmpeg"]).unwrap();
-        assert_eq!(resolved, portable);
+        assert_eq!(resolved, env_tool);
         env::remove_var(env_keys::FFMPEG);
+        let resolved_portable =
+            resolve_tool("ffmpeg", env_keys::FFMPEG, &[portable.clone()], &["ffmpeg"]).unwrap();
+        assert_eq!(resolved_portable, portable);
         let _ = fs::remove_dir_all(&dir);
     }
 

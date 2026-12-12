@@ -46,9 +46,10 @@ Output defaults to `dist/Round3DSplat-portable/` plus `dist/Round3DSplat-portabl
 
 Implemented in `splat-core` (`RuntimePaths::discover`):
 
-1. **Beside the exe** — `<exe_dir>/runtime/…` (and a few exe-adjacent fallbacks)
+1. **CLI / explicit** — e.g. `--python`
 2. **Env overrides** — `ROUND3DSPLAT_FFMPEG`, `ROUND3DSPLAT_COLMAP`, `ROUND3DSPLAT_PYTHON`, `ROUND3DSPLAT_GSPLAT_WORKER`
-3. **`PATH`** — ffmpeg / COLMAP only (Python never uses bare `PATH`)
+3. **Beside the exe** — `<exe_dir>/runtime/…` (and a few exe-adjacent fallbacks)
+4. **`PATH`** — ffmpeg / COLMAP only (Python never uses bare `PATH`)
 
 Python portable candidates include:
 

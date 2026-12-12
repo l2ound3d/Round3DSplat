@@ -48,13 +48,13 @@ cargo run -p splat-app --bin splat-cli -- pipeline \
 
 Real GPU train is **opt-in**: **both** `--allow-gpu` and `ROUND3DSPLAT_ALLOW_GPU=1`, plus BYO ffmpeg/COLMAP/Python. Cargo feature `gpu-train` documents the same intent; cloud CI leaves it off.
 
-Python is **not** taken from bare `PATH` (avoids Windows Store stubs / unrelated agent venvs). Discovery prefers a portable `<exe>/runtime/` tree first, then `--python` / `ROUND3DSPLAT_PYTHON` / project `.venv` / `uv python find`.
+Python is **not** taken from bare `PATH` (avoids Windows Store stubs / unrelated agent venvs). Discovery order: CLI → `ROUND3DSPLAT_*` env → portable `<exe>/runtime/` → project `.venv` / `uv` (ffmpeg/COLMAP may also use `PATH`).
 
 ### Tool env vars
 
 | Variable | Purpose |
 | --- | --- |
-| `ROUND3DSPLAT_FFMPEG` | ffmpeg binary (after portable `runtime/`) |
+| `ROUND3DSPLAT_FFMPEG` | ffmpeg binary (before portable `runtime/` / PATH) |
 | `ROUND3DSPLAT_COLMAP` | COLMAP binary |
 | `ROUND3DSPLAT_PYTHON` | Python with torch/gsplat (or any Python for dry-run) |
 | `ROUND3DSPLAT_GSPLAT_WORKER` | Path to `workers/gsplat` |
