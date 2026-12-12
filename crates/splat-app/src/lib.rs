@@ -1,7 +1,7 @@
 //! Shared Round3DSplat app helpers (GUI + CLI).
 
 use anyhow::Context;
-use splat_core::{resolve_python, RuntimePaths};
+use splat_core::{discover_gsplat_worker_dir, resolve_python, RuntimePaths};
 use splat_jobs::{
     run_mvp_pipeline_with_cancel, CancelToken, JobSupervisor, PipelineRequest, PipelineResult,
     WorkerProgress,
@@ -33,19 +33,10 @@ pub fn resolve_runtime_paths(dry_run: bool, python: Option<&Path>) -> anyhow::Re
     )?;
     if dry_run {
         let mut p = RuntimePaths::from_paths("ffmpeg", "colmap", python);
-        if let Ok(v) = std::env::var(splat_core::env_keys::WORKER_DIR) {
-            p.gsplat_worker_dir = Some(PathBuf::from(v));
-        }
+        p.gsplat_worker_dir = discover_gsplat_worker_dir();
         Ok(p)
     } else {
-        let mut paths = RuntimePaths::discover_with_python(Some(python.as_path()))
-            .context("runtime path discovery")?;
-        if paths.gsplat_worker_dir.is_none() {
-            if let Ok(v) = std::env::var(splat_core::env_keys::WORKER_DIR) {
-                paths.gsplat_worker_dir = Some(PathBuf::from(v));
-            }
-        }
-        Ok(paths)
+        RuntimePaths::discover_with_python(Some(python.as_path())).context("runtime path discovery")
     }
 }
 

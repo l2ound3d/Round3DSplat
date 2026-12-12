@@ -8,7 +8,7 @@
 use eframe::egui;
 use splat_app::{spawn_pipeline_thread, PipelineCliArgs, UiPipelineMsg};
 use splat_core::{ProjectManifest, TrainPreset};
-use splat_export::ExportFormat;
+use splat_export::{export_ply_and_spz, export_splat, ExportFormat};
 use splat_jobs::{CancelToken, JobSupervisor};
 use splat_media::FramePolicy;
 use splat_sfm::MapperMode;
@@ -17,6 +17,7 @@ use splat_viewer::{
     OrbitCamera, SplatScene, TrainHud, ViewQuality, ViewportGpu,
 };
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -49,6 +50,10 @@ enum PlyLoadMsg {
     Done(Result<(PathBuf, SplatScene), String>),
 }
 
+enum ExportMsg {
+    Done(Result<PathBuf, String>),
+}
+
 struct Round3DSplatApp {
     project: ProjectManifest,
     jobs: JobSupervisor,
@@ -71,6 +76,8 @@ struct Round3DSplatApp {
     cancel: Option<CancelToken>,
     ply_rx: Option<mpsc::Receiver<PlyLoadMsg>>,
     ply_loading: bool,
+    export_rx: Option<mpsc::Receiver<ExportMsg>>,
+    export_busy: bool,
     fps: f32,
     last_frame: Instant,
     smoke_screenshot: Option<PathBuf>,
@@ -125,6 +132,8 @@ impl Round3DSplatApp {
             cancel: None,
             ply_rx: None,
             ply_loading: false,
+            export_rx: None,
+            export_busy: false,
             fps: 0.0,
             last_frame: Instant::now(),
             smoke_screenshot,
@@ -181,11 +190,26 @@ impl Round3DSplatApp {
             self.load_ply_path(&path);
             return;
         }
+        // Dropping a project folder (or any dir with export/point_cloud.ply) auto-loads.
+        if path.is_dir() {
+            let project_ply = path.join("export").join("point_cloud.ply");
+            if project_ply.is_file() {
+                self.project_root = path.display().to_string();
+                self.load_ply_path(&project_ply);
+                self.status = format!("Opened project {}", path.display());
+                return;
+            }
+        }
         if splat_media::is_video_path(&path) || splat_media::is_image_path(&path) || path.is_dir() {
             self.input_path = path.display().to_string();
             if self.project_root.trim().is_empty() {
                 if let Some(parent) = path.parent() {
-                    self.project_root = parent.join("r3d-project").display().to_string();
+                    let root = parent.join("r3d-project");
+                    self.project_root = root.display().to_string();
+                    let existing = root.join("export").join("point_cloud.ply");
+                    if existing.is_file() {
+                        self.load_ply_path(&existing);
+                    }
                 }
             }
             self.status = format!("Queued media {}", path.display());
@@ -198,6 +222,105 @@ impl Round3DSplatApp {
         if let (Some(scene), Some(gpu)) = (&self.scene, &self.viewport) {
             gpu.upload_scene(scene, self.view_quality);
         }
+    }
+
+    fn reset_camera(&mut self) {
+        if let Some(scene) = &self.scene {
+            self.camera.reset_view(scene.center, scene.radius);
+            self.status = "Camera reset.".into();
+        } else {
+            self.status = "Load a PLY before resetting the camera.".into();
+        }
+    }
+
+    fn try_autoload_project_ply(&mut self) {
+        let root = PathBuf::from(self.project_root.trim());
+        if root.as_os_str().is_empty() {
+            return;
+        }
+        let ply = root.join("export").join("point_cloud.ply");
+        if ply.is_file() && !self.ply_loading {
+            let already = self
+                .scene
+                .as_ref()
+                .map(|s| s.source == ply)
+                .unwrap_or(false);
+            if !already {
+                self.load_ply_path(&ply);
+            }
+        }
+    }
+
+    fn start_export_background(&mut self) {
+        if self.export_busy {
+            return;
+        }
+        let source = {
+            let from_field = PathBuf::from(self.ply_path.trim());
+            if from_field.is_file() {
+                from_field
+            } else if let Some(scene) = &self.scene {
+                scene.source.clone()
+            } else {
+                let project_ply = PathBuf::from(self.project_root.trim())
+                    .join("export")
+                    .join("point_cloud.ply");
+                if project_ply.is_file() {
+                    project_ply
+                } else {
+                    self.status = "No PLY to export — load one or finish a pipeline run.".into();
+                    return;
+                }
+            }
+        };
+
+        let dest_dir = {
+            let root = PathBuf::from(self.project_root.trim());
+            if !root.as_os_str().is_empty() {
+                root.join("export")
+            } else if let Some(parent) = source.parent() {
+                parent.to_path_buf()
+            } else {
+                PathBuf::from(".")
+            }
+        };
+        let format = self.export_format;
+        let (tx, rx) = mpsc::channel();
+        self.export_rx = Some(rx);
+        self.export_busy = true;
+        self.status = format!("Exporting {format:?} in background…");
+        std::thread::spawn(move || {
+            let result = (|| -> Result<PathBuf, String> {
+                std::fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+                match format {
+                    ExportFormat::Ply => {
+                        let dest = dest_dir.join(
+                            source
+                                .file_name()
+                                .unwrap_or_else(|| std::ffi::OsStr::new("point_cloud.ply")),
+                        );
+                        export_splat(&source, &dest, ExportFormat::Ply).map_err(|e| e.to_string())
+                    }
+                    ExportFormat::SpzV3 => {
+                        let (ply, spz) = export_ply_and_spz(
+                            &source,
+                            dest_dir
+                                .join(
+                                    source
+                                        .file_stem()
+                                        .unwrap_or_else(|| std::ffi::OsStr::new("point_cloud")),
+                                )
+                                .with_extension("ply"),
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let _ = ply;
+                        Ok(spz)
+                    }
+                    ExportFormat::Sog => Err("SOG export is not implemented yet".into()),
+                }
+            })();
+            let _ = tx.send(ExportMsg::Done(result));
+        });
     }
 }
 
@@ -254,6 +377,7 @@ impl eframe::App for Round3DSplatApp {
         }
 
         self.poll_ply_load(ctx);
+        self.poll_export(ctx);
         self.poll_pipeline(ctx);
 
         egui::TopBottomPanel::top("menu")
@@ -375,11 +499,20 @@ impl eframe::App for Round3DSplatApp {
                     });
                     ui.label(
                         egui::RichText::new(
-                            "Pipeline always writes PLY; SPZ v3 is also written beside it.",
+                            "Pipeline always writes PLY + SPZ v3. Export runs in the background and opens Explorer.",
                         )
                         .small()
                         .weak(),
                     );
+                    if ui
+                        .add_enabled(!self.export_busy, egui::Button::new("Export + open folder"))
+                        .clicked()
+                    {
+                        self.start_export_background();
+                    }
+                    if self.export_busy {
+                        ui.label(egui::RichText::new("Exporting…").small().weak());
+                    }
 
                     ui.add_space(10.0);
                     ui.heading("Viewport");
@@ -401,17 +534,25 @@ impl eframe::App for Round3DSplatApp {
                     });
                     ui.label("PLY path");
                     ui.text_edit_singleline(&mut self.ply_path);
-                    if ui
-                        .add_enabled(!self.ply_loading, egui::Button::new("Load PLY"))
-                        .clicked()
-                    {
-                        let p = PathBuf::from(self.ply_path.trim());
-                        if p.as_os_str().is_empty() {
-                            self.status = "Set a PLY path first.".into();
-                        } else {
-                            self.load_ply_path(&p);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!self.ply_loading, egui::Button::new("Load PLY"))
+                            .clicked()
+                        {
+                            let p = PathBuf::from(self.ply_path.trim());
+                            if p.as_os_str().is_empty() {
+                                self.status = "Set a PLY path first.".into();
+                            } else {
+                                self.load_ply_path(&p);
+                            }
                         }
-                    }
+                        if ui
+                            .add_enabled(self.scene.is_some(), egui::Button::new("Reset camera"))
+                            .clicked()
+                        {
+                            self.reset_camera();
+                        }
+                    });
                     ui.checkbox(&mut self.camera.flip_up, "Flip up axis (−Y)");
                     if self.ply_loading {
                         ui.label(egui::RichText::new("Loading PLY…").small().weak());
@@ -428,7 +569,13 @@ impl eframe::App for Round3DSplatApp {
                     ui.label("Input (video / image / dir)");
                     ui.text_edit_singleline(&mut self.input_path);
                     ui.label("Project root");
-                    ui.text_edit_singleline(&mut self.project_root);
+                    let root_edit = ui.text_edit_singleline(&mut self.project_root);
+                    if root_edit.lost_focus() {
+                        self.try_autoload_project_ply();
+                    }
+                    if ui.small_button("Auto-load project PLY").clicked() {
+                        self.try_autoload_project_ply();
+                    }
                     ui.label("Python (optional)");
                     ui.text_edit_singleline(&mut self.python_path);
                     ui.checkbox(&mut self.dry_run, "Dry-run (no GPU)");
@@ -659,6 +806,38 @@ impl eframe::App for Round3DSplatApp {
     }
 }
 
+/// Open the file’s folder in Explorer (Windows) or the parent folder elsewhere.
+fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .args(["-R", &path.display().to_string()])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let parent = path
+            .parent()
+            .ok_or_else(|| "no parent directory".to_string())?;
+        Command::new("xdg-open")
+            .arg(parent)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
 fn save_color_image_png(path: &Path, color: &egui::ColorImage) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -696,6 +875,42 @@ impl Round3DSplatApp {
                 self.ply_rx = None;
                 self.ply_loading = false;
                 self.status = "PLY load failed: worker disconnected".into();
+            }
+        }
+    }
+
+    fn poll_export(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.export_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(ExportMsg::Done(Ok(path))) => {
+                self.export_rx = None;
+                self.export_busy = false;
+                match reveal_in_explorer(&path) {
+                    Ok(()) => {
+                        self.status = format!("Exported {} — opened in Explorer", path.display());
+                    }
+                    Err(err) => {
+                        self.status =
+                            format!("Exported {} (Explorer open failed: {err})", path.display());
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Ok(ExportMsg::Done(Err(err))) => {
+                self.export_rx = None;
+                self.export_busy = false;
+                self.status = format!("Export failed: {err}");
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.export_rx = None;
+                self.export_busy = false;
+                self.status = "Export failed: worker disconnected".into();
             }
         }
     }
@@ -751,11 +966,20 @@ impl Round3DSplatApp {
                             if let Some(job) = self.jobs.jobs.last_mut() {
                                 job.state = splat_jobs::JobState::Succeeded;
                             }
-                            let ply = PathBuf::from(self.project_root.trim())
-                                .join("export")
-                                .join("point_cloud.ply");
+                            let export_dir = PathBuf::from(self.project_root.trim()).join("export");
+                            let ply = export_dir.join("point_cloud.ply");
                             if ply.is_file() {
-                                ply_to_load = Some(ply);
+                                ply_to_load = Some(ply.clone());
+                                // Prefer revealing SPZ when present; else the PLY.
+                                let reveal = {
+                                    let spz = export_dir.join("point_cloud.spz");
+                                    if spz.is_file() {
+                                        spz
+                                    } else {
+                                        ply
+                                    }
+                                };
+                                let _ = reveal_in_explorer(&reveal);
                             }
                         }
                         Err(s) => {

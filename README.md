@@ -18,7 +18,7 @@ License: **Apache-2.0**.
 | `splat-media` | Video/still ingest + ffmpeg frame extract |
 | `splat-export` | PLY / SOG / SPZ export helpers |
 
-Worker: [`workers/gsplat/`](workers/gsplat/) · Protocol: [`docs/worker-protocol.md`](docs/worker-protocol.md) · Windows train: [`docs/windows-mvp-train.md`](docs/windows-mvp-train.md)
+Worker: [`workers/gsplat/`](workers/gsplat/) · Protocol: [`docs/worker-protocol.md`](docs/worker-protocol.md) · Windows train: [`docs/windows-mvp-train.md`](docs/windows-mvp-train.md) · Portable zip: [`docs/portable-build.md`](docs/portable-build.md)
 
 ## Object-scale presets
 
@@ -48,17 +48,19 @@ cargo run -p splat-app --bin splat-cli -- pipeline \
 
 Real GPU train is **opt-in**: **both** `--allow-gpu` and `ROUND3DSPLAT_ALLOW_GPU=1`, plus BYO ffmpeg/COLMAP/Python. Cargo feature `gpu-train` documents the same intent; cloud CI leaves it off.
 
-Python is **not** taken from bare `PATH` (avoids Windows Store stubs / unrelated agent venvs). Use `--python`, `ROUND3DSPLAT_PYTHON`, a project `.venv`, or `uv python find`.
+Python is **not** taken from bare `PATH` (avoids Windows Store stubs / unrelated agent venvs). Discovery prefers a portable `<exe>/runtime/` tree first, then `--python` / `ROUND3DSPLAT_PYTHON` / project `.venv` / `uv python find`.
 
 ### Tool env vars
 
 | Variable | Purpose |
 | --- | --- |
-| `ROUND3DSPLAT_FFMPEG` | ffmpeg binary |
+| `ROUND3DSPLAT_FFMPEG` | ffmpeg binary (after portable `runtime/`) |
 | `ROUND3DSPLAT_COLMAP` | COLMAP binary |
 | `ROUND3DSPLAT_PYTHON` | Python with torch/gsplat (or any Python for dry-run) |
 | `ROUND3DSPLAT_GSPLAT_WORKER` | Path to `workers/gsplat` |
 | `ROUND3DSPLAT_ALLOW_GPU` | `1` to allow real training |
+
+Portable packaging: `.\scripts\package-portable.ps1 -Zip` — see [`docs/portable-build.md`](docs/portable-build.md).
 
 ## Prerequisites
 
@@ -89,6 +91,6 @@ cargo run -p splat-app --release
 
 ## Status
 
-MVP pipeline wired (CLI + egui). Default SfM is COLMAP **global_mapper** with incremental fallback; Fast trains via **gsplat absgrad**; export writes **PLY + SPZ v3**. In-app **wgpu** anisotropic 3DGS PLY viewer (cov3d→cov2d, Gaussian falloff, back-to-front sort) with orbit camera, FPS/splat HUD, dark pro-tool layout, drag-drop ingest, Quality/Fast view toggle, and live train progress/PSNR HUD. SOG / Brush spawn still stubby. Portable `runtime/` bundle is future work.
+MVP pipeline wired (CLI + egui). Default SfM is COLMAP **global_mapper** with incremental fallback; Fast trains via **gsplat absgrad**; export writes **PLY + SPZ v3**. In-app **wgpu** anisotropic 3DGS PLY viewer with orbit camera (Flip-Y default on, Reset camera), auto-load PLY after train / project drop, background SPZ/PLY export + Explorer reveal, drag-drop media/PLY, and live train progress/PSNR HUD. Fresh SfM clears `sfm/database.db` with sparse/undistorted. Portable Windows zip via `scripts/package-portable.ps1` with exe-relative `runtime/` discovery.
 
 > Note: `wgpu-3dgs-viewer` currently targets newer `wgpu` than egui/eframe 0.31; this repo ships a compatible first-party anisotropic viewport until the stack is bumped.

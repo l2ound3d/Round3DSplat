@@ -1,0 +1,168 @@
+﻿<#
+.SYNOPSIS
+  Build a portable Round3DSplat zip layout for Windows.
+
+.DESCRIPTION
+  Compiles release binaries, copies them into dist/Round3DSplat-portable/,
+  stages a runtime/ tree (ffmpeg, COLMAP, Python, gsplat worker), and optionally
+  zips the result. Tool binaries under runtime/ are not downloaded — populate
+  them from your host install (see docs/portable-build.md).
+
+.PARAMETER Configuration
+  Cargo profile to build (default: release).
+
+.PARAMETER OutDir
+  Output folder (default: <repo>/dist/Round3DSplat-portable).
+
+.PARAMETER SkipBuild
+  Skip cargo build; only stage existing target/<Configuration> binaries.
+
+.PARAMETER Zip
+  Also write <OutDir>.zip next to the folder.
+
+.PARAMETER Ffmpeg
+  Optional path to ffmpeg.exe to copy into runtime/.
+
+.PARAMETER Colmap
+  Optional path to colmap.exe to copy into runtime/bin/.
+
+.PARAMETER PythonDir
+  Optional Python install / venv root to copy (or junction) into runtime/python/.
+  Prefer a self-contained embeddable/venv already holding torch+gsplat.
+
+.EXAMPLE
+  .\scripts\package-portable.ps1 -Zip
+
+.EXAMPLE
+  .\scripts\package-portable.ps1 -Ffmpeg C:\Tools\ffmpeg\bin\ffmpeg.exe `
+    -Colmap C:\Users\sojii\Tools\colmap-4.2.1-cuda\bin\colmap.exe -Zip
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet("release", "debug")]
+    [string]$Configuration = "release",
+    [string]$OutDir = "",
+    [switch]$SkipBuild,
+    [switch]$Zip,
+    [string]$Ffmpeg = "",
+    [string]$Colmap = "",
+    [string]$PythonDir = ""
+)
+
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
+if (-not $OutDir) {
+    $OutDir = Join-Path $RepoRoot "dist\Round3DSplat-portable"
+}
+
+Write-Host "Repo:    $RepoRoot"
+Write-Host "OutDir:  $OutDir"
+Write-Host "Profile: $Configuration"
+
+if (-not $SkipBuild) {
+    Push-Location $RepoRoot
+    try {
+        cargo build -p splat-app --bin splat-app --bin splat-cli --$Configuration
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build failed with exit $LASTEXITCODE"
+        }
+    }
+    finally {
+        Pop-Location
+    }
+}
+
+$TargetDir = Join-Path $RepoRoot "target\$Configuration"
+$GuiExe = Join-Path $TargetDir "splat-app.exe"
+$CliExe = Join-Path $TargetDir "splat-cli.exe"
+foreach ($exe in @($GuiExe, $CliExe)) {
+    if (-not (Test-Path $exe)) {
+        throw "Missing binary: $exe (build first or drop -SkipBuild)"
+    }
+}
+
+if (Test-Path $OutDir) {
+    Remove-Item -Recurse -Force $OutDir
+}
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$Runtime = Join-Path $OutDir "runtime"
+New-Item -ItemType Directory -Force -Path @(
+    $Runtime,
+    (Join-Path $Runtime "bin"),
+    (Join-Path $Runtime "python"),
+    (Join-Path $Runtime "workers")
+) | Out-Null
+
+Copy-Item $GuiExe (Join-Path $OutDir "Round3DSplat.exe")
+Copy-Item $CliExe (Join-Path $OutDir "splat-cli.exe")
+
+# Stage gsplat worker sources (small; CUDA deps stay in runtime/python).
+$WorkerSrc = Join-Path $RepoRoot "workers\gsplat"
+$WorkerDst = Join-Path $Runtime "workers\gsplat"
+Copy-Item -Recurse $WorkerSrc $WorkerDst
+
+function Copy-OptionalTool {
+    param([string]$Source, [string]$Destination)
+    if (-not $Source) { return }
+    if (-not (Test-Path $Source)) {
+        Write-Warning "Skip missing tool: $Source"
+        return
+    }
+    $destDir = Split-Path -Parent $Destination
+    if (-not (Test-Path $destDir)) {
+        New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+    }
+    Copy-Item -Force $Source $Destination
+    Write-Host "Copied $(Split-Path -Leaf $Source) -> $Destination"
+}
+
+Copy-OptionalTool -Source $Ffmpeg -Destination (Join-Path $Runtime "ffmpeg.exe")
+Copy-OptionalTool -Source $Colmap -Destination (Join-Path $Runtime "bin\colmap.exe")
+
+if ($PythonDir) {
+    if (-not (Test-Path $PythonDir)) {
+        throw "PythonDir not found: $PythonDir"
+    }
+    $PyDst = Join-Path $Runtime "python"
+    if (Test-Path $PyDst) {
+        Remove-Item -Recurse -Force $PyDst
+    }
+    Write-Host "Copying Python tree from $PythonDir (may take a while)…"
+    Copy-Item -Recurse $PythonDir $PyDst
+}
+
+# Placeholder README inside the portable folder.
+@"
+Round3DSplat portable layout
+============================
+
+Binaries:
+  Round3DSplat.exe   GUI
+  splat-cli.exe      console CLI
+
+Runtime discovery (exe-relative first):
+  runtime/ffmpeg.exe
+  runtime/bin/colmap.exe
+  runtime/python/python.exe   (or runtime/python/Scripts/python.exe)
+  runtime/workers/gsplat/
+
+Populate missing tools from your host install, then run Round3DSplat.exe.
+See docs/portable-build.md in the source repo for full instructions.
+"@ | Set-Content -Encoding UTF8 (Join-Path $OutDir "README-portable.txt")
+
+# Empty marker so runtime/ always exists even without optional tools.
+New-Item -ItemType File -Force -Path (Join-Path $Runtime ".keep") | Out-Null
+
+Write-Host "Staged portable tree at $OutDir"
+
+if ($Zip) {
+    $ZipPath = "$OutDir.zip"
+    if (Test-Path $ZipPath) {
+        Remove-Item -Force $ZipPath
+    }
+    Compress-Archive -Path $OutDir -DestinationPath $ZipPath
+    Write-Host "Wrote $ZipPath"
+}
+
+Write-Host "Done."
