@@ -27,6 +27,8 @@ pub enum ExportFormat {
 pub enum ExportError {
     #[error("export not implemented yet: {0:?}")]
     NotImplemented(ExportFormat),
+    #[error("crop/filter kept zero Gaussians — refusing to overwrite export")]
+    EmptyCrop,
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -131,6 +133,10 @@ pub fn export_cropped(
     let ply_dest = ply_dest.as_ref().to_path_buf();
     let gaussians = read_raw_gaussians(source)?;
     let kept = filter_raw_gaussians(&gaussians, filter);
+    // Refuse empty crops before any dest write/replace (including same-path).
+    if kept.is_empty() {
+        return Err(ExportError::EmptyCrop);
+    }
 
     if let Some(parent) = ply_dest.parent() {
         std::fs::create_dir_all(parent)?;
@@ -322,6 +328,35 @@ end_header
         let kept = read_raw_gaussians(&ply).unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].position, [0.0, 0.0, 0.0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_cropped_empty_refuses_before_touching_dest() {
+        use splat_core::{Aabb, CropFilter};
+        let dir = std::env::temp_dir().join(format!("r3d-empty-crop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("in.ply");
+        write_minimal_gaussian_ply(&src);
+        let dest = dir.join("out.ply");
+        let marker = b"do-not-overwrite-me\n";
+        std::fs::write(&dest, marker).unwrap();
+
+        // AABB excludes the only Gaussian at origin.
+        let filter = CropFilter {
+            crop_enabled: true,
+            show_wireframe: false,
+            aabb: Aabb::new([10.0, 10.0, 10.0], [11.0, 11.0, 11.0]),
+            aabb_reset: Aabb::default(),
+            max_scale_enabled: false,
+            max_scale: 1.0,
+        };
+        let err = export_cropped(&src, &dest, &filter, true).unwrap_err();
+        assert!(matches!(err, ExportError::EmptyCrop));
+        assert_eq!(std::fs::read(&dest).unwrap(), marker);
+        assert!(!dir.join(".out.ply.partial").exists());
+        assert!(!dir.join("out.spz").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

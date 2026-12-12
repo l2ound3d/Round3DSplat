@@ -65,6 +65,8 @@ struct GpuResources {
     indices: Vec<u32>,
     last_eye: Vec3,
     splats_dirty: bool,
+    /// Last crop/scale filter applied to the index buffer (skip re-sort when unchanged).
+    last_filter: Option<CropFilter>,
     /// Wireframe AABB overlay.
     wire_pipeline: wgpu::RenderPipeline,
     wire_uniform_buf: wgpu::Buffer,
@@ -162,10 +164,13 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
         }
 
         let eye_moved = (res.last_eye - self.eye).length_squared() > 1e-8;
-        // Rebuild when culling is active (live AABB/slider) or when turning cull off.
+        // Rebuild when camera moves, scene uploads, crop/scale filter changes, or
+        // when turning cull off (need_uncull). Skip when camera + filter + scene
+        // are unchanged — even if cull is still active.
+        let filter_changed = res.last_filter.as_ref() != Some(&self.filter);
         let cull_live = self.filter.culling_active();
         let need_uncull = !cull_live && (res.instance_count as usize) != res.positions.len();
-        if res.splats_dirty || eye_moved || cull_live || need_uncull {
+        if res.splats_dirty || eye_moved || filter_changed || need_uncull {
             let indices = sort_indices_back_to_front_filtered(
                 self.view,
                 &res.positions,
@@ -176,6 +181,7 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
             res.instance_count = indices.len() as u32;
             res.indices = indices;
             res.last_eye = self.eye;
+            res.last_filter = Some(self.filter.clone());
             res.splats_dirty = false;
         }
 
@@ -427,6 +433,7 @@ pub fn warm_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, gpu: &V
         indices: Vec::new(),
         last_eye: Vec3::splat(f32::NAN),
         splats_dirty: false,
+        last_filter: None,
         wire_pipeline,
         wire_uniform_buf,
         wire_bind_group,
