@@ -112,6 +112,11 @@ class BuildArgvTests(unittest.TestCase):
             self.worker.resolve_data_factor({"data_factor": 3})
         self.assertIn("invalid data_factor", str(ctx.exception))
 
+    def test_data_factor_none_falls_back_to_one(self) -> None:
+        with mock.patch.dict(os.environ, {"ROUND3DSPLAT_DATA_FACTOR": ""}, clear=False):
+            self.assertEqual(self.worker.resolve_data_factor({"data_factor": None}), 1)
+            self.assertEqual(self.worker.resolve_data_factor({}), 1)
+
     def test_missing_trainer_message(self) -> None:
         with mock.patch.dict("os.environ", {"GSPLAT_SIMPLE_TRAINER": ""}, clear=False):
             with mock.patch.dict(sys.modules, {"gsplat": mock.MagicMock(__file__="/site/gsplat/__init__.py")}):

@@ -314,7 +314,10 @@ def resolve_data_factor(settings: dict[str, Any] | None) -> int:
     Allowed values: 1, 2, 4. ``ROUND3DSPLAT_DATA_FACTOR`` wins when set.
     """
     settings = settings or {}
-    default = int(settings.get("data_factor") or 1)
+    raw = settings.get("data_factor", 1)
+    if raw is None:
+        raw = 1
+    default = int(raw)
     factor = _env_int("ROUND3DSPLAT_DATA_FACTOR", default)
     if factor not in _ALLOWED_DATA_FACTORS:
         raise ValueError(

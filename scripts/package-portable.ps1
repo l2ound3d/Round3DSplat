@@ -113,8 +113,29 @@ if (
 ) {
     throw "Refusing to remove unsafe OutDir: $OutDir"
 }
+function Unlink-JunctionsUnder {
+    # PS 5.1 Remove-Item -Recurse follows junctions and can wipe the target tree
+    # (e.g. a host venv). Unlink reparse points non-recursively first.
+    param([Parameter(Mandatory = $true)][string]$Root)
+    if (-not (Test-Path -LiteralPath $Root)) { return }
+    Get-ChildItem -LiteralPath $Root -Force -Recurse -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.Attributes -band [IO.FileAttributes]::ReparsePoint
+        } |
+        Sort-Object { $_.FullName.Length } -Descending |
+        ForEach-Object {
+            Write-Host "Unlinking junction $($_.FullName)"
+            # Non-recursive: removes the link only, not the target.
+            cmd /c "rmdir `"$($_.FullName)`""
+            if ($LASTEXITCODE -ne 0) {
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
+            }
+        }
+}
+
 if (Test-Path -LiteralPath $OutDir) {
     Write-Host "Removing existing OutDir…"
+    Unlink-JunctionsUnder -Root $OutDir
     Remove-Item -LiteralPath $OutDir -Recurse -Force
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -208,8 +229,18 @@ if ($PythonDir) {
     }
     $PyDst = Join-Path $Runtime "python"
     if (Test-Path $PyDst) {
-        # Remove placeholder dir created above so Copy-Item / junction can recreate it.
-        Remove-Item -Recurse -Force $PyDst
+        # Placeholder dir from staging above — or a leftover junction. Never
+        # Remove-Item -Recurse a junction (PS 5.1 follows it into the target).
+        $pyItem = Get-Item -LiteralPath $PyDst -Force
+        if ($pyItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            Write-Host "Unlinking existing python junction $PyDst"
+            cmd /c "rmdir `"$PyDst`""
+            if ($LASTEXITCODE -ne 0) {
+                Remove-Item -LiteralPath $PyDst -Force
+            }
+        } else {
+            Remove-Item -LiteralPath $PyDst -Recurse -Force
+        }
     }
     $PySrc = (Resolve-Path $PythonDir).Path
     if ($PythonJunction) {
