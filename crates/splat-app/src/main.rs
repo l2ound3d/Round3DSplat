@@ -7,8 +7,8 @@
 
 use eframe::egui;
 use splat_app::{spawn_pipeline_thread, PipelineCliArgs, UiPipelineMsg};
-use splat_core::{ProjectManifest, TrainPreset};
-use splat_export::{export_ply_and_spz, export_splat, ExportFormat};
+use splat_core::{CropFilter, ProjectManifest, TrainPreset};
+use splat_export::{export_cropped, export_ply_and_spz, export_splat, ExportFormat};
 use splat_jobs::{CancelToken, JobSupervisor};
 use splat_media::FramePolicy;
 use splat_sfm::MapperMode;
@@ -88,6 +88,9 @@ struct Round3DSplatApp {
     smoke_frames: u32,
     smoke_shot_requested: bool,
     smoke_exit: bool,
+    crop: CropFilter,
+    /// Edit AABB as center+size instead of min/max.
+    crop_center_size: bool,
 }
 
 impl Round3DSplatApp {
@@ -146,6 +149,8 @@ impl Round3DSplatApp {
             smoke_frames: 0,
             smoke_shot_requested: false,
             smoke_exit,
+            crop: CropFilter::default(),
+            crop_center_size: false,
         };
         if let Some(path) = load_ply {
             app.load_ply_path(&path);
@@ -179,11 +184,35 @@ impl Round3DSplatApp {
             scene.len(),
             path.file_name().and_then(|s| s.to_str()).unwrap_or("ply")
         );
+        self.auto_fit_crop_from_scene(&scene);
         if let Some(gpu) = &self.viewport {
             gpu.upload_scene(&scene, self.view_quality);
         }
         self.scene = Some(scene);
         self.ply_loading = false;
+    }
+
+    fn auto_fit_crop_from_scene(&mut self, scene: &SplatScene) {
+        let positions: Vec<[f32; 3]> = scene
+            .gaussians
+            .iter()
+            .map(|g| g.position.to_array())
+            .collect();
+        let opacities: Vec<f32> = scene.gaussians.iter().map(|g| g.opacity).collect();
+        self.crop.auto_fit(&positions, &opacities, 0.10, 0.90);
+    }
+
+    fn crop_kept_total(&self) -> (usize, usize) {
+        let Some(scene) = &self.scene else {
+            return (0, 0);
+        };
+        let positions: Vec<[f32; 3]> = scene
+            .gaussians
+            .iter()
+            .map(|g| g.position.to_array())
+            .collect();
+        let scales: Vec<[f32; 3]> = scene.gaussians.iter().map(|g| g.scale.to_array()).collect();
+        self.crop.count_kept(&positions, &scales)
     }
 
     fn ingest_dropped_path(&mut self, path: PathBuf) {
@@ -319,13 +348,34 @@ impl Round3DSplatApp {
             }
         };
         let format = self.export_format;
+        let filter = self.crop.clone();
+        let use_crop = filter.culling_active();
         let (tx, rx) = mpsc::channel();
         self.export_rx = Some(rx);
         self.export_busy = true;
-        self.status = format!("Exporting {format:?} in background…");
+        self.status = if use_crop {
+            format!("Exporting cropped {format:?} in background…")
+        } else {
+            format!("Exporting {format:?} in background…")
+        };
         std::thread::spawn(move || {
             let result = (|| -> Result<PathBuf, String> {
                 std::fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+                if use_crop {
+                    let ply_dest = dest_dir.join(
+                        source
+                            .file_name()
+                            .unwrap_or_else(|| std::ffi::OsStr::new("point_cloud.ply")),
+                    );
+                    let write_spz = matches!(format, ExportFormat::SpzV3 | ExportFormat::Ply);
+                    let (ply, spz) = export_cropped(&source, &ply_dest, &filter, write_spz)
+                        .map_err(|e| e.to_string())?;
+                    return match format {
+                        ExportFormat::Ply => Ok(ply),
+                        ExportFormat::SpzV3 => Ok(spz.unwrap_or(ply)),
+                        ExportFormat::Sog => Err("SOG export is not implemented yet".into()),
+                    };
+                }
                 match format {
                     ExportFormat::Ply => {
                         let dest = dest_dir.join(
@@ -626,6 +676,126 @@ impl eframe::App for Round3DSplatApp {
                     }
 
                     ui.add_space(10.0);
+                    ui.heading("Crop box");
+                    ui.checkbox(&mut self.crop.crop_enabled, "Enable crop");
+                    ui.checkbox(&mut self.crop.show_wireframe, "Show wireframe");
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(self.scene.is_some(), egui::Button::new("Auto-fit"))
+                            .clicked()
+                        {
+                            if let Some(scene) = self.scene.clone() {
+                                self.auto_fit_crop_from_scene(&scene);
+                                self.status = "Crop AABB auto-fit (10–90% opaque).".into();
+                            }
+                        }
+                        if ui.button("Reset bounds").clicked() {
+                            self.crop.reset_bounds();
+                            self.status = "Crop AABB reset.".into();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(!self.crop_center_size, "Min / Max")
+                            .clicked()
+                        {
+                            self.crop_center_size = false;
+                        }
+                        if ui
+                            .selectable_label(self.crop_center_size, "Center + Size")
+                            .clicked()
+                        {
+                            self.crop_center_size = true;
+                        }
+                    });
+                    if self.crop_center_size {
+                        let mut center = self.crop.aabb.center();
+                        let mut size = self.crop.aabb.size();
+                        ui.horizontal(|ui| {
+                            ui.label("Cx");
+                            ui.add(egui::DragValue::new(&mut center[0]).speed(0.01));
+                            ui.label("Cy");
+                            ui.add(egui::DragValue::new(&mut center[1]).speed(0.01));
+                            ui.label("Cz");
+                            ui.add(egui::DragValue::new(&mut center[2]).speed(0.01));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Sx");
+                            ui.add(
+                                egui::DragValue::new(&mut size[0])
+                                    .speed(0.01)
+                                    .range(0.001..=1.0e6),
+                            );
+                            ui.label("Sy");
+                            ui.add(
+                                egui::DragValue::new(&mut size[1])
+                                    .speed(0.01)
+                                    .range(0.001..=1.0e6),
+                            );
+                            ui.label("Sz");
+                            ui.add(
+                                egui::DragValue::new(&mut size[2])
+                                    .speed(0.01)
+                                    .range(0.001..=1.0e6),
+                            );
+                        });
+                        self.crop.aabb =
+                            splat_core::Aabb::from_center_size(center, size);
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label("X");
+                            ui.add(egui::DragValue::new(&mut self.crop.aabb.min[0]).speed(0.01));
+                            ui.label("…");
+                            ui.add(egui::DragValue::new(&mut self.crop.aabb.max[0]).speed(0.01));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Y");
+                            ui.add(egui::DragValue::new(&mut self.crop.aabb.min[1]).speed(0.01));
+                            ui.label("…");
+                            ui.add(egui::DragValue::new(&mut self.crop.aabb.max[1]).speed(0.01));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Z");
+                            ui.add(egui::DragValue::new(&mut self.crop.aabb.min[2]).speed(0.01));
+                            ui.label("…");
+                            ui.add(egui::DragValue::new(&mut self.crop.aabb.max[2]).speed(0.01));
+                        });
+                        // Keep min <= max after edits.
+                        for i in 0..3 {
+                            if self.crop.aabb.min[i] > self.crop.aabb.max[i] {
+                                std::mem::swap(
+                                    &mut self.crop.aabb.min[i],
+                                    &mut self.crop.aabb.max[i],
+                                );
+                            }
+                        }
+                    }
+                    let (kept, total) = self.crop_kept_total();
+                    ui.label(
+                        egui::RichText::new(format!("Kept {kept} / {total}"))
+                            .small()
+                            .monospace(),
+                    );
+
+                    ui.add_space(8.0);
+                    ui.heading("Floater filter");
+                    ui.checkbox(&mut self.crop.max_scale_enabled, "Max-scale cull");
+                    ui.add_enabled_ui(self.crop.max_scale_enabled, |ui| {
+                        ui.add(
+                            egui::Slider::new(&mut self.crop.max_scale, 0.01..=10.0)
+                                .logarithmic(true)
+                                .text("max scale"),
+                        );
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            "Cull Gaussians whose linear max(sx,sy,sz) exceeds the slider. Applies live + on export.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+
+                    ui.add_space(10.0);
                     ui.heading("MVP pipeline");
                     ui.label("Input (video / image / dir)");
                     ui.text_edit_singleline(&mut self.input_path);
@@ -730,7 +900,7 @@ impl eframe::App for Round3DSplatApp {
 
                 if let Some(gpu) = &self.viewport {
                     if self.scene.is_some() {
-                        paint_viewport(ui, rect, gpu, &self.camera, self.view_quality);
+                        paint_viewport(ui, rect, gpu, &self.camera, self.view_quality, &self.crop);
                     }
                 }
 
@@ -764,13 +934,14 @@ impl eframe::App for Round3DSplatApp {
                         .max_rect(hud_rect.shrink(8.0))
                         .layout(egui::Layout::top_down(egui::Align::LEFT)),
                 );
+                let (kept, _) = self.crop_kept_total();
                 hud_ui.label(
                     egui::RichText::new(format!(
-                        "{:>5.1} FPS   {} / {} splats",
-                        self.fps, drawn, scene_count
+                        "{:>5.1} FPS   {} draw / {} kept / {} total",
+                        self.fps, drawn, kept, scene_count
                     ))
                     .monospace()
-                    .size(13.0),
+                    .size(12.0),
                 );
                 let frac = self.hud.fraction.unwrap_or(0.0);
                 hud_ui.label(

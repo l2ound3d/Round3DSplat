@@ -14,7 +14,7 @@ pub use camera::OrbitCamera;
 pub use frame::robust_frame_bounds;
 pub use gpu::{drawn_splat_count, paint_viewport, ViewportGpu};
 pub use ply::load_ply;
-pub use sort::sort_indices_back_to_front;
+pub use sort::{sort_indices_back_to_front, sort_indices_back_to_front_filtered};
 
 use glam::Vec3;
 use std::path::PathBuf;

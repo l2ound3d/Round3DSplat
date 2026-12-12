@@ -1,8 +1,10 @@
 //! Project model, quality/fast presets, runtime paths, and filesystem layout.
 
+mod crop;
 mod presets;
 mod runtime;
 
+pub use crop::*;
 pub use presets::*;
 pub use runtime::*;
 
