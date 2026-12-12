@@ -351,11 +351,14 @@ class PathBootstrapTests(unittest.TestCase):
 
     def test_ensure_venv_scripts_on_path_prepends_cuda_bin(self) -> None:
         scripts = str(Path(sys.executable).resolve().parent)
+        # Use a POSIX-style CUDA_HOME so PATH splitting stays portable on Linux CI
+        # (a Windows ``C:\...`` value would split on ``:`` under os.pathsep).
+        cuda_home = "/usr/local/cuda-12.8"
         with mock.patch.dict(
             os.environ,
             {
-                "PATH": "C:\\other",
-                "CUDA_HOME": r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8",
+                "PATH": "C:\\other" if os.name == "nt" else "/other",
+                "CUDA_HOME": cuda_home,
                 "CUDA_PATH": "",
             },
             clear=False,
@@ -363,10 +366,7 @@ class PathBootstrapTests(unittest.TestCase):
             self.worker.ensure_venv_scripts_on_path()
             parts = os.environ["PATH"].split(os.pathsep)
             self.assertEqual(parts[0], scripts)
-            self.assertEqual(
-                parts[1],
-                r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin",
-            )
+            self.assertEqual(parts[1], str(Path(cuda_home) / "bin"))
 
 
 if __name__ == "__main__":
