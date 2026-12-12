@@ -55,13 +55,14 @@ def ensure_venv_scripts_on_path() -> None:
     if os.name != "nt":
         # POSIX venvs: ninja often lands in the same bin/ as python.
         pass
-    _prepend_path_dir(str(scripts))
     # gsplat JIT needs ``nvcc``; CUDA_HOME alone is not enough if bin/ is off PATH.
+    # Prepend CUDA first, then Scripts, so Scripts stays at the front.
     for key in ("CUDA_HOME", "CUDA_PATH"):
         root = os.environ.get(key, "").strip().strip('"')
         if root:
             _prepend_path_dir(str(Path(root) / "bin"))
             break
+    _prepend_path_dir(str(scripts))
 
 
 def configure_utf8() -> None:
