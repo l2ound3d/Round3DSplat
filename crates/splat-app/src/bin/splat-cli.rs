@@ -47,7 +47,22 @@ enum Commands {
         /// Fixed extract fps when input is video (ignored for stills).
         #[arg(long, default_value_t = 3)]
         fps: u32,
+        /// Image downsample for gsplat (`1` / `2` / `4`). Defaults: Quality=1, Fast=2.
+        #[arg(long, value_parser = parse_data_factor_arg)]
+        data_factor: Option<u32>,
     },
+}
+
+fn parse_data_factor_arg(s: &str) -> Result<u32, String> {
+    let v: u32 = s
+        .parse()
+        .map_err(|_| format!("invalid data-factor '{s}'"))?;
+    splat_core::TrainSettings::parse_data_factor(v).ok_or_else(|| {
+        format!(
+            "invalid data-factor {v}; expected one of {:?}",
+            splat_core::DATA_FACTORS
+        )
+    })
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -102,6 +117,7 @@ fn main() -> anyhow::Result<()> {
             worker_dir,
             python,
             fps,
+            data_factor,
         } => {
             let args = PipelineCliArgs {
                 input,
@@ -114,6 +130,7 @@ fn main() -> anyhow::Result<()> {
                 fps,
                 hide_console: false,
                 mapper: mapper.into(),
+                data_factor,
             };
             let mut supervisor = JobSupervisor::new();
             let result = run_pipeline(&args, &mut supervisor, None)?;

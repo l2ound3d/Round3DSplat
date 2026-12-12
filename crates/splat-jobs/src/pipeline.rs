@@ -36,6 +36,8 @@ pub struct PipelineRequest {
     pub worker_dir: Option<PathBuf>,
     /// Hide child console windows on Windows (GUI launches).
     pub hide_console: bool,
+    /// Override preset `data_factor` (must be 1, 2, or 4 when set).
+    pub data_factor: Option<u32>,
 }
 
 impl PipelineRequest {
@@ -178,7 +180,15 @@ pub fn run_mvp_pipeline_with_hooks(
         );
         manifest.save(&root.join("project.json"))?;
 
-        let settings = req.preset.train_settings();
+        let mut settings = req.preset.train_settings();
+        if let Some(factor) = req.data_factor {
+            settings.data_factor = TrainSettings::parse_data_factor(factor).ok_or_else(|| {
+                PipelineError::Command(format!(
+                    "invalid data_factor {factor}; expected one of {:?}",
+                    splat_core::DATA_FACTORS
+                ))
+            })?;
+        }
         let _trainer = TrainerKind::GsplatMcmc;
 
         // Fail fast before expensive COLMAP when GPU train is requested.
@@ -841,6 +851,7 @@ mod tests {
             colmap_plan: ColmapPlan::default(),
             worker_dir: Some(worker_dir),
             hide_console: true,
+            data_factor: None,
         };
         let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("dry-run pipeline");
         assert!(result.dry_run);
@@ -877,6 +888,7 @@ mod tests {
             colmap_plan: ColmapPlan::default(),
             worker_dir: None,
             hide_console: false,
+            data_factor: None,
         };
         let err = run_mvp_pipeline(&mut supervisor, &paths, &req).unwrap_err();
         assert!(matches!(err, PipelineError::GpuDisabled));
@@ -914,6 +926,7 @@ mod tests {
             colmap_plan: ColmapPlan::default(),
             worker_dir: None,
             hide_console: false,
+            data_factor: None,
         };
         std::env::remove_var(splat_core::env_keys::ALLOW_GPU);
         assert!(!req.gpu_enabled());

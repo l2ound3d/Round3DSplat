@@ -38,6 +38,7 @@ class BuildArgvTests(unittest.TestCase):
         result_ply: str = r"D:\captures\demo\export\point_cloud.ply",
         cap_max: int = 2_000_000,
         max_steps: int = 30_000,
+        data_factor: int = 1,
     ) -> dict:
         return {
             "data_dir": data_dir,
@@ -48,12 +49,14 @@ class BuildArgvTests(unittest.TestCase):
                 "cap_max": cap_max,
                 "max_steps": max_steps,
                 "antialiased": True,
+                "data_factor": data_factor,
             },
         }
 
     def test_mcmc_cli_args(self) -> None:
         trainer = Path("/repo/examples/simple_trainer.py")
-        argv = self.worker.build_simple_trainer_argv(self._config("mcmc"), trainer=trainer)
+        with mock.patch.dict(os.environ, {"ROUND3DSPLAT_DATA_FACTOR": ""}, clear=False):
+            argv = self.worker.build_simple_trainer_argv(self._config("mcmc"), trainer=trainer)
         self.assertEqual(argv[0], str(trainer.expanduser().resolve()))
         self.assertEqual(argv[1], "mcmc")
         self.assertIn("--disable_viewer", argv)
@@ -71,19 +74,48 @@ class BuildArgvTests(unittest.TestCase):
 
     def test_absgrad_maps_to_default_subcommand(self) -> None:
         trainer = Path("/repo/examples/simple_trainer.py")
-        argv = self.worker.build_simple_trainer_argv(
-            self._config("absgrad", cap_max=500_000, max_steps=10_000),
-            trainer=trainer,
-        )
+        with mock.patch.dict(os.environ, {"ROUND3DSPLAT_DATA_FACTOR": ""}, clear=False):
+            argv = self.worker.build_simple_trainer_argv(
+                self._config("absgrad", cap_max=500_000, max_steps=10_000, data_factor=2),
+                trainer=trainer,
+            )
         self.assertEqual(argv[1], "default")
         self.assertIn("--strategy.absgrad", argv)
         self.assertNotIn("--strategy.cap-max", argv)
         self.assertEqual(argv[argv.index("--ply_steps") + 1], "10000")
-        self.assertEqual(argv[argv.index("--data_factor") + 1], "1")
+        self.assertEqual(argv[argv.index("--data_factor") + 1], "2")
         self.assertIn("--disable_viewer", argv)
         self.assertIn("--disable_video", argv)
         self.assertIn("--save_ply", argv)
         self.assertNotIn("--cap_max", argv)
+
+    def test_data_factor_from_settings(self) -> None:
+        trainer = Path("/repo/examples/simple_trainer.py")
+        with mock.patch.dict(os.environ, {"ROUND3DSPLAT_DATA_FACTOR": ""}, clear=False):
+            argv = self.worker.build_simple_trainer_argv(
+                self._config("mcmc", data_factor=4),
+                trainer=trainer,
+            )
+        self.assertEqual(argv[argv.index("--data_factor") + 1], "4")
+
+    def test_data_factor_env_overrides_settings(self) -> None:
+        trainer = Path("/repo/examples/simple_trainer.py")
+        with mock.patch.dict(os.environ, {"ROUND3DSPLAT_DATA_FACTOR": "2"}, clear=False):
+            argv = self.worker.build_simple_trainer_argv(
+                self._config("mcmc", data_factor=1),
+                trainer=trainer,
+            )
+        self.assertEqual(argv[argv.index("--data_factor") + 1], "2")
+
+    def test_data_factor_rejects_invalid(self) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            self.worker.resolve_data_factor({"data_factor": 3})
+        self.assertIn("invalid data_factor", str(ctx.exception))
+
+    def test_data_factor_none_falls_back_to_one(self) -> None:
+        with mock.patch.dict(os.environ, {"ROUND3DSPLAT_DATA_FACTOR": ""}, clear=False):
+            self.assertEqual(self.worker.resolve_data_factor({"data_factor": None}), 1)
+            self.assertEqual(self.worker.resolve_data_factor({}), 1)
 
     def test_missing_trainer_message(self) -> None:
         with mock.patch.dict("os.environ", {"GSPLAT_SIMPLE_TRAINER": ""}, clear=False):
@@ -306,10 +338,6 @@ class ProgressParseTests(unittest.TestCase):
         self.assertIn("50/100", chunks[1])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PathBootstrapTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -317,8 +345,35 @@ class PathBootstrapTests(unittest.TestCase):
 
     def test_ensure_venv_scripts_on_path_prepends_scripts(self) -> None:
         scripts = str(Path(sys.executable).resolve().parent)
-        with mock.patch.dict(os.environ, {"PATH": "C:\\other"}, clear=False):
+        with mock.patch.dict(
+            os.environ,
+            {"PATH": "C:\\other", "CUDA_HOME": "", "CUDA_PATH": ""},
+            clear=False,
+        ):
             self.worker.ensure_venv_scripts_on_path()
             parts = os.environ["PATH"].split(os.pathsep)
             self.assertEqual(parts[0], scripts)
+
+    def test_ensure_venv_scripts_on_path_prepends_cuda_bin(self) -> None:
+        scripts = str(Path(sys.executable).resolve().parent)
+        # Use a POSIX-style CUDA_HOME so PATH splitting stays portable on Linux CI
+        # (a Windows ``C:\...`` value would split on ``:`` under os.pathsep).
+        cuda_home = "/usr/local/cuda-12.8"
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PATH": "C:\\other" if os.name == "nt" else "/other",
+                "CUDA_HOME": cuda_home,
+                "CUDA_PATH": "",
+            },
+            clear=False,
+        ):
+            self.worker.ensure_venv_scripts_on_path()
+            parts = os.environ["PATH"].split(os.pathsep)
+            self.assertEqual(parts[0], scripts)
+            self.assertEqual(parts[1], str(Path(cuda_home) / "bin"))
+
+
+if __name__ == "__main__":
+    unittest.main()
 

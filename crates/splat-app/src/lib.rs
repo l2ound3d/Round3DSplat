@@ -24,6 +24,8 @@ pub struct PipelineCliArgs {
     pub hide_console: bool,
     /// SfM mapper selection (Auto = global with incremental fallback).
     pub mapper: MapperMode,
+    /// Override preset `data_factor` (1 / 2 / 4).
+    pub data_factor: Option<u32>,
 }
 
 /// Resolve runtime tools. Python never comes from bare PATH (avoids Hermes / Store stubs).
@@ -56,6 +58,7 @@ pub fn run_pipeline(
         colmap_plan: ColmapPlan::from_mode(args.mapper),
         worker_dir: args.worker_dir.clone(),
         hide_console: args.hide_console,
+        data_factor: args.data_factor,
     };
     run_mvp_pipeline_with_cancel(supervisor, &paths, &req, cancel).map_err(Into::into)
 }
@@ -142,6 +145,7 @@ fn run_mvp_pipeline_with_cancel_and_progress(
         colmap_plan: ColmapPlan::from_mode(args.mapper),
         worker_dir: args.worker_dir.clone(),
         hide_console: args.hide_console,
+        data_factor: args.data_factor,
     };
     splat_jobs::run_mvp_pipeline_with_hooks(supervisor, &paths, &req, cancel, on_progress)
         .map_err(Into::into)

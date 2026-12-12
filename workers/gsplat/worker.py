@@ -35,6 +35,15 @@ _SIMPLE_TRAINER_SETUP = (
 )
 
 
+def _prepend_path_dir(directory: str) -> None:
+    """Put ``directory`` at the front of ``PATH`` (move if already present)."""
+    if not directory:
+        return
+    path = os.environ.get("PATH", "")
+    parts = [p for p in (path.split(os.pathsep) if path else []) if p and p != directory]
+    os.environ["PATH"] = directory + (os.pathsep + os.pathsep.join(parts) if parts else "")
+
+
 def ensure_venv_scripts_on_path() -> None:
     """Prepend this interpreter's Scripts/bin so tools like ninja are found.
 
@@ -46,11 +55,14 @@ def ensure_venv_scripts_on_path() -> None:
     if os.name != "nt":
         # POSIX venvs: ninja often lands in the same bin/ as python.
         pass
-    path = os.environ.get("PATH", "")
-    scripts_s = str(scripts)
-    parts = path.split(os.pathsep) if path else []
-    if scripts_s not in parts:
-        os.environ["PATH"] = scripts_s + (os.pathsep + path if path else "")
+    # gsplat JIT needs ``nvcc``; CUDA_HOME alone is not enough if bin/ is off PATH.
+    # Prepend CUDA first, then Scripts, so Scripts stays at the front.
+    for key in ("CUDA_HOME", "CUDA_PATH"):
+        root = os.environ.get(key, "").strip().strip('"')
+        if root:
+            _prepend_path_dir(str(Path(root) / "bin"))
+            break
+    _prepend_path_dir(str(scripts))
 
 
 def configure_utf8() -> None:
@@ -293,6 +305,27 @@ def _env_int(name: str, default: int) -> int:
     return int(raw)
 
 
+_ALLOWED_DATA_FACTORS = frozenset({1, 2, 4})
+
+
+def resolve_data_factor(settings: dict[str, Any] | None) -> int:
+    """Pick gsplat ``--data_factor`` from env override, then job settings.
+
+    Allowed values: 1, 2, 4. ``ROUND3DSPLAT_DATA_FACTOR`` wins when set.
+    """
+    settings = settings or {}
+    raw = settings.get("data_factor", 1)
+    if raw is None:
+        raw = 1
+    default = int(raw)
+    factor = _env_int("ROUND3DSPLAT_DATA_FACTOR", default)
+    if factor not in _ALLOWED_DATA_FACTORS:
+        raise ValueError(
+            f"invalid data_factor {factor}; expected one of {sorted(_ALLOWED_DATA_FACTORS)}"
+        )
+    return factor
+
+
 def ensure_colmap_txt_sparse(data_dir: Path) -> Path:
     """Make COLMAP sparse model readable by legacy gsplat `pycolmap.SceneManager`.
 
@@ -437,7 +470,7 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
     output_dir = Path(config["output_dir"]).expanduser().resolve()
     cap_max = int(settings.get("cap_max") or 2_000_000)
     max_steps = _env_int("ROUND3DSPLAT_MAX_STEPS", int(settings.get("max_steps") or 30_000))
-    data_factor = _env_int("ROUND3DSPLAT_DATA_FACTOR", 1)
+    data_factor = resolve_data_factor(settings)
     antialiased = bool(settings.get("antialiased", True))
     sub = strategy_subcommand(settings)
     script = (trainer if trainer is not None else find_simple_trainer()).expanduser().resolve()
