@@ -30,8 +30,8 @@ Use a **VS 2022 Developer** shell (`vcvars64.bat`) the first time gsplat JIT-bui
 
 | Preset | Capture | Train knobs |
 | --- | --- | --- |
-| **Quality** | ~40–160 frames (still set or video @ ~3 fps) | gsplat **MCMC**, `cap_max≈2e6`, **30k** steps, **antialiased** |
-| **Fast** | same capture band | **gsplat absgrad** (verified), **10k** steps, antialiased on — UI still labels BrushFast; see [`fast-preset.md`](fast-preset.md) |
+| **Quality** | ~40–160 frames (still set or video @ ~3 fps) | gsplat **MCMC**, `cap_max≈2e6`, **30k** steps, `data_factor=1`, **antialiased** |
+| **Fast** | same capture band | **gsplat absgrad** (verified), **10k** steps, `data_factor=2`, antialiased on — UI still labels BrushFast; see [`fast-preset.md`](fast-preset.md) |
 
 SfM defaults to COLMAP **`global_mapper`** (GLOMAP-in-COLMAP) with Auto-mode fallback to incremental `mapper` (`--mapper auto|global|incremental`). After train, the pipeline writes **PLY** plus **SPZ v3** beside it under `export/`.
 
