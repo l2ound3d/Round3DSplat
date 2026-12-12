@@ -24,6 +24,8 @@ pub enum TrainerKind {
 #[serde(rename_all = "snake_case")]
 pub enum TrainPreset {
     Quality,
+    /// Labelled BrushFast in the project model; the MVP pipeline still runs
+    /// gsplat absgrad (see `docs/fast-preset.md`).
     Fast,
 }
 

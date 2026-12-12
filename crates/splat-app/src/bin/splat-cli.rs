@@ -4,6 +4,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use splat_app::{run_pipeline, PipelineCliArgs};
 use splat_core::TrainPreset;
 use splat_jobs::JobSupervisor;
+use splat_sfm::MapperMode;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -18,7 +19,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the MVP pipeline: ingest → COLMAP → gsplat → PLY.
+    /// Run the MVP pipeline: ingest → COLMAP → gsplat → PLY (+ SPZ v3).
     Pipeline {
         /// Video file, image, or directory of stills.
         #[arg(long)]
@@ -28,6 +29,9 @@ enum Commands {
         project_root: PathBuf,
         #[arg(long, value_enum, default_value_t = PresetArg::Quality)]
         preset: PresetArg,
+        /// SfM mapper: auto (global + incremental fallback), global, or incremental.
+        #[arg(long, value_enum, default_value_t = MapperArg::Auto)]
+        mapper: MapperArg,
         /// Skip ffmpeg/COLMAP/GPU; drive the Python worker in dry-run mode.
         #[arg(long)]
         dry_run: bool,
@@ -61,6 +65,23 @@ impl From<PresetArg> for TrainPreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum MapperArg {
+    Auto,
+    Global,
+    Incremental,
+}
+
+impl From<MapperArg> for MapperMode {
+    fn from(value: MapperArg) -> Self {
+        match value {
+            MapperArg::Auto => MapperMode::Auto,
+            MapperArg::Global => MapperMode::Global,
+            MapperArg::Incremental => MapperMode::Incremental,
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -75,6 +96,7 @@ fn main() -> anyhow::Result<()> {
             input,
             project_root,
             preset,
+            mapper,
             dry_run,
             allow_gpu,
             worker_dir,
@@ -91,6 +113,7 @@ fn main() -> anyhow::Result<()> {
                 python,
                 fps,
                 hide_console: false,
+                mapper: mapper.into(),
             };
             let mut supervisor = JobSupervisor::new();
             let result = run_pipeline(&args, &mut supervisor, None)?;
@@ -98,6 +121,12 @@ fn main() -> anyhow::Result<()> {
             println!("frames {}", result.frames.len());
             if let Some(ply) = result.ply {
                 println!("ply {}", ply.display());
+            }
+            if let Some(spz) = result.spz {
+                println!("spz {}", spz.display());
+            }
+            if let Some(mapper) = result.mapper_used {
+                println!("mapper {mapper:?}");
             }
             if result.dry_run {
                 println!("mode dry-run");

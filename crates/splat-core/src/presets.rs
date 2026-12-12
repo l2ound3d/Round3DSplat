@@ -99,8 +99,9 @@ impl TrainSettings {
                  Oriented to gsplat eval docs / project brief — not a 5090 bench."
             }
             GsplatStrategy::Absgrad => {
-                "Fast gsplat: absgrad, cap_max≈0.5M, 10k steps, antialiased on. \
-                 Starting point only; Brush Fast is the native UI Fast trainer."
+                "Fast: verified gsplat absgrad (10k steps, antialiased). \
+                 See docs/fast-preset.md — UI label remains BrushFast but the pipeline \
+                 runs absgrad until Brush spawn is reliable."
             }
         }
     }

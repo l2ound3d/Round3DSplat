@@ -27,12 +27,13 @@ Documented defaults (not 5090 benches):
 | Preset | Capture | Train |
 | --- | --- | --- |
 | Quality | ~40–160 frames / ~3 fps extract | gsplat **MCMC**, `cap_max≈2M`, 30k steps, **antialiased** |
-| Fast | same | gsplat absgrad 0.5M / 10k (UI Fast trainer remains Brush) |
+| Fast | same | verified **gsplat absgrad** / 10k (label BrushFast; see [`docs/fast-preset.md`](docs/fast-preset.md)) |
 
 ## MVP pipeline
 
 ```text
-import media → ffmpeg extract (if video) → COLMAP → gsplat MCMC → PLY
+import media → ffmpeg extract (if video) → COLMAP global_mapper (GLOMAP; Auto→incremental fallback)
+  → gsplat (MCMC / absgrad) → PLY + SPZ v3
 ```
 
 Dry-run (no GPU — CI-safe):
@@ -88,6 +89,6 @@ cargo run -p splat-app --release
 
 ## Status
 
-MVP pipeline wired (CLI + egui). In-app **wgpu** anisotropic 3DGS PLY viewer (cov3d→cov2d, Gaussian falloff, back-to-front sort) with orbit camera, FPS/splat HUD, dark pro-tool layout, drag-drop ingest, Quality/Fast view toggle, and live train progress/PSNR HUD. SOG/SPZ export / Brush spawn still stubby. Portable `runtime/` bundle is future work.
+MVP pipeline wired (CLI + egui). Default SfM is COLMAP **global_mapper** with incremental fallback; Fast trains via **gsplat absgrad**; export writes **PLY + SPZ v3**. In-app **wgpu** anisotropic 3DGS PLY viewer (cov3d→cov2d, Gaussian falloff, back-to-front sort) with orbit camera, FPS/splat HUD, dark pro-tool layout, drag-drop ingest, Quality/Fast view toggle, and live train progress/PSNR HUD. SOG / Brush spawn still stubby. Portable `runtime/` bundle is future work.
 
 > Note: `wgpu-3dgs-viewer` currently targets newer `wgpu` than egui/eframe 0.31; this repo ships a compatible first-party anisotropic viewport until the stack is bumped.
