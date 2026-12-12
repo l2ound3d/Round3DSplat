@@ -35,10 +35,29 @@ _SIMPLE_TRAINER_SETUP = (
 )
 
 
+def ensure_venv_scripts_on_path() -> None:
+    """Prepend this interpreter's Scripts/bin so tools like ninja are found.
+
+    Calling ``python.exe`` without activating the venv leaves ``Scripts`` off
+    PATH; torch JIT then fails with ``Ninja is required`` even when the
+    ``ninja`` wheel is installed beside the interpreter.
+    """
+    scripts = Path(sys.executable).resolve().parent
+    if os.name != "nt":
+        # POSIX venvs: ninja often lands in the same bin/ as python.
+        pass
+    path = os.environ.get("PATH", "")
+    scripts_s = str(scripts)
+    parts = path.split(os.pathsep) if path else []
+    if scripts_s not in parts:
+        os.environ["PATH"] = scripts_s + (os.pathsep + path if path else "")
+
+
 def configure_utf8() -> None:
     """Best-effort UTF-8 stdout/stderr on Windows consoles."""
     os.environ.setdefault("PYTHONUTF8", "1")
     os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    ensure_venv_scripts_on_path()
     for stream in (sys.stdout, sys.stderr):
         reconf = getattr(stream, "reconfigure", None)
         if callable(reconf):

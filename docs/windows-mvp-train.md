@@ -24,9 +24,9 @@ $env:CUDA_PATH = $env:CUDA_HOME
 $env:TORCH_CUDA_ARCH_LIST = "12.0"
 ```
 
-Use a **VS 2022 Developer** shell (`vcvars64.bat`) the first time gsplat JIT-builds CUDA extensions. See project store `docs/5090-deps-install.md` for the `small` macro / MSVC flag patches if JIT fails on Windows.
+Use a **VS 2022 Developer** shell (`vcvars64.bat`) the first time gsplat JIT-builds CUDA extensions (and keep `cl` / `ninja` on `PATH` for later imports — torch’s JIT loader still probes the toolchain). The worker prepends the interpreter’s `Scripts` dir so the `ninja` wheel is found without activating the venv. See project store `docs/5090-deps-install.md` for the `small` macro / MSVC flag patches if JIT fails on Windows.
 
-## Object-scale presets (documentation only — not 5090 benches)
+## Object-scale presets
 
 | Preset | Capture | Train knobs |
 | --- | --- | --- |
@@ -35,7 +35,7 @@ Use a **VS 2022 Developer** shell (`vcvars64.bat`) the first time gsplat JIT-bui
 
 SfM defaults to COLMAP **`global_mapper`** (GLOMAP-in-COLMAP) with Auto-mode fallback to incremental `mapper` (`--mapper auto|global|incremental`). After train, the pipeline writes **PLY** plus **SPZ v3** beside it under `export/`.
 
-These are starting points from the pipeline brief / gsplat docs, **not** measured PSNR or wall-time on this GPU.
+Measured wall times / PSNR / SPZ sizes on the RTX 5090 host: [`docs/benchmarks-5090.md`](benchmarks-5090.md).
 
 ## Full pipeline (Rust CLI)
 

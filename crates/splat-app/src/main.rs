@@ -809,25 +809,45 @@ impl eframe::App for Round3DSplatApp {
 
                 // Smoke: after PLY is on GPU for a few frames, orbit slightly then screenshot.
                 self.smoke_frames = self.smoke_frames.saturating_add(1);
+                let smoke_min_frames = std::env::var("ROUND3DSPLAT_SMOKE_FRAMES")
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(4);
                 if self.scene.is_some() && !self.ply_loading {
                     if self.smoke_frames == 8 {
                         self.camera.orbit(12.0, -4.0);
                         self.camera.pan(6.0, 0.0);
                         self.camera.zoom(0.15);
                     }
+                    // Keep orbiting so FPS reflects a moving viewport during longer benches.
+                    if self.smoke_exit && self.smoke_frames > 8 && self.smoke_frames % 4 == 0 {
+                        self.camera.orbit(2.5, 0.0);
+                    }
                     if self.smoke_screenshot.is_some()
                         && !self.smoke_shot_requested
-                        && self.smoke_frames >= 16
+                        && self.smoke_frames >= 16.max(smoke_min_frames)
                     {
                         self.smoke_shot_requested = true;
+                        println!(
+                            "viewer_fps {:.1} splats {}",
+                            self.fps,
+                            self.scene.as_ref().map(|s| s.len()).unwrap_or(0)
+                        );
                         ctx.send_viewport_cmd(
                             egui::ViewportCommand::Screenshot(Default::default()),
                         );
                     } else if self.smoke_exit
                         && self.smoke_screenshot.is_none()
-                        && self.smoke_frames >= 4
+                        && !self.smoke_shot_requested
+                        && self.smoke_frames >= smoke_min_frames
                     {
-                        tracing::info!("smoke exit after load frames");
+                        self.smoke_shot_requested = true;
+                        println!(
+                            "viewer_fps {:.1} splats {}",
+                            self.fps,
+                            self.scene.as_ref().map(|s| s.len()).unwrap_or(0)
+                        );
+                        tracing::info!(fps = self.fps, "smoke exit after load frames");
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 } else if self.smoke_exit

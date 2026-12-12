@@ -18,7 +18,7 @@ License: **Apache-2.0**.
 | `splat-media` | Video/still ingest + ffmpeg frame extract |
 | `splat-export` | PLY / SOG / SPZ export helpers |
 
-Worker: [`workers/gsplat/`](workers/gsplat/) · Protocol: [`docs/worker-protocol.md`](docs/worker-protocol.md) · Windows train: [`docs/windows-mvp-train.md`](docs/windows-mvp-train.md) · Portable zip: [`docs/portable-build.md`](docs/portable-build.md)
+Worker: [`workers/gsplat/`](workers/gsplat/) · Protocol: [`docs/worker-protocol.md`](docs/worker-protocol.md) · Windows train: [`docs/windows-mvp-train.md`](docs/windows-mvp-train.md) · Portable zip: [`docs/portable-build.md`](docs/portable-build.md) · 5090 benches: [`docs/benchmarks-5090.md`](docs/benchmarks-5090.md)
 
 ## Object-scale presets
 
