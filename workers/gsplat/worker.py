@@ -36,14 +36,12 @@ _SIMPLE_TRAINER_SETUP = (
 
 
 def _prepend_path_dir(directory: str) -> None:
-    """Put ``directory`` at the front of ``PATH`` when missing."""
+    """Put ``directory`` at the front of ``PATH`` (move if already present)."""
     if not directory:
         return
     path = os.environ.get("PATH", "")
-    parts = path.split(os.pathsep) if path else []
-    if directory in parts:
-        return
-    os.environ["PATH"] = directory + (os.pathsep + path if path else "")
+    parts = [p for p in (path.split(os.pathsep) if path else []) if p and p != directory]
+    os.environ["PATH"] = directory + (os.pathsep + os.pathsep.join(parts) if parts else "")
 
 
 def ensure_venv_scripts_on_path() -> None:
