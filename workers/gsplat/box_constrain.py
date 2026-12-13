@@ -1271,12 +1271,13 @@ def _real_sh_rotation_matrix(l: int, r: np.ndarray) -> np.ndarray:
 
 def rotate_sh_rest_bands(
     rest_per_channel: np.ndarray,
-    r_t: np.ndarray,
+    rotation: np.ndarray,
 ) -> np.ndarray:
-    """Rotate Inria 3DGS f_rest bands 1-3 by R^T.
+    """Rotate Inria 3DGS f_rest bands 1-3 by ``rotation``.
 
     rest_per_channel is (N, 15) (or (15,)) — one RGB channel's rest
-    coeffs (deg1:3 + deg2:5 + deg3:7). r_t rotates directions.
+    coeffs (deg1:3 + deg2:5 + deg3:7). For unnormalize, pass ``r_inv`` so
+    eval(rotated, r_inv @ d) matches eval(original, d).
     """
     rest = np.asarray(rest_per_channel, dtype=np.float64)
     single = rest.ndim == 1
@@ -1284,24 +1285,26 @@ def rotate_sh_rest_bands(
         rest = rest.reshape(1, -1)
     n, k = rest.shape
     out = rest.copy()
-    r_t = _orthonormalize_rotation(r_t)
+    rotation = _orthonormalize_rotation(rotation)
 
     if k >= 3:
         # Band 1: Inria uses (-y, z, -x)·(c0,c1,c2); XYZ vector v=[-c2,-c0,c1].
         c0, c1, c2 = rest[:, 0], rest[:, 1], rest[:, 2]
         v = np.stack([-c2, -c0, c1], axis=1)
-        v2 = (r_t @ v.T).T
+        v2 = (rotation @ v.T).T
         out[:, 0] = -v2[:, 1]
         out[:, 1] = v2[:, 2]
         out[:, 2] = -v2[:, 0]
 
     if k >= 8:
-        r2 = _real_sh_rotation_matrix(2, r_t)
-        out[:, 3:8] = (r2 @ rest[:, 3:8].T).T
+        # Wigner real-SH matrix is defined so Y(R@d)=R_mat.T@Y(d); coeffs use R_mat.T
+        # to match band-1 / Inria eval (rotated at R@d equals original at d).
+        r2 = _real_sh_rotation_matrix(2, rotation)
+        out[:, 3:8] = (r2.T @ rest[:, 3:8].T).T
 
     if k >= 15:
-        r3 = _real_sh_rotation_matrix(3, r_t)
-        out[:, 8:15] = (r3 @ rest[:, 8:15].T).T
+        r3 = _real_sh_rotation_matrix(3, rotation)
+        out[:, 8:15] = (r3.T @ rest[:, 8:15].T).T
 
     return out[0] if single else out
 
@@ -1350,7 +1353,7 @@ def unnormalize_gaussians(
     """Apply inv(T) to means / log-scales / quats / optional SH rest.
 
     sh_rest_channel_major is (N, 45) = [R×15|G×15|B×15] when present.
-    Returns updated arrays (SH rest rotated by R^T of the inv rotation).
+    Returns updated arrays (SH rest rotated by the inv rotation ``r_inv``).
     """
     t = np.asarray(matrix, dtype=np.float64)
     t_inv = np.linalg.inv(t)
@@ -1359,7 +1362,6 @@ def unnormalize_gaussians(
     scale = similarity_scale(t)
     inv_scale = 1.0 / max(scale, 1e-12)
     r_inv = _orthonormalize_rotation(linear)
-    r_t = r_inv.T  # rotate SH bands by R^T
     q_r = _rotation_to_quat(r_inv)
     log_delta = float(np.log(inv_scale))
 
@@ -1396,7 +1398,8 @@ def unnormalize_gaussians(
                 tmp = np.zeros((n, 15), dtype=np.float64)
                 take = min(sh_dim, 15)
                 tmp[:, :take] = band[:, :take]
-                rotated = rotate_sh_rest_bands(tmp, r_t)
+                # Pass r_inv (not r_inv.T): rotated lobes at r_inv@d match original at d.
+                rotated = rotate_sh_rest_bands(tmp, r_inv)
                 rest_out[:, sl] = rotated[:, :sh_dim]
 
     return means_out, scales_out, quats_out, rest_out

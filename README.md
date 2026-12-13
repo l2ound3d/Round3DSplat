@@ -62,7 +62,7 @@ Python is **not** taken from bare `PATH` (avoids Windows Store stubs / unrelated
 
 Portable packaging: `.\scripts\package-portable.ps1 -Zip` → `dist/Round3DSplat-win64/` — see [`docs/portable-build.md`](docs/portable-build.md).
 
-Train image downsample: presets set `data_factor` (Quality **2**, Fast **2**); override with `splat-cli --data-factor`, the app selector, or `ROUND3DSPLAT_DATA_FACTOR` (`1`/`2`/`4`). Crop-box trains keep `--normalize-world-space` on and map the OBB into the gsplat frame.
+Train image downsample: presets set `data_factor` (Quality **2**, Fast **2**); override with `splat-cli --data-factor`, the app selector, or `ROUND3DSPLAT_DATA_FACTOR` (`1`/`2`/`4`). Training stays full-scene with `--normalize-world-space` on; when a crop box is set, isolation is extent-OBB prune at export / live preview (after unnormalize to SfM/world).
 
 ### SfM preview + train in crop box (Milestone 7)
 

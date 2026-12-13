@@ -815,6 +815,13 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
     elif crop_box_world is not None and no_normalize:
         normalize_t = None
         os.environ.pop("ROUND3DSPLAT_NORMALIZE_TRANSFORM", None)
+        # Drop stale T from a prior normalized run in this output_dir.
+        stale = output_dir / "normalize_transform.npy"
+        if stale.is_file():
+            try:
+                stale.unlink()
+            except OSError:
+                pass
         emit(
             {
                 "type": "log",
@@ -828,6 +835,13 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
     else:
         os.environ.pop("ROUND3DSPLAT_NORMALIZE_TRANSFORM", None)
         os.environ.pop("ROUND3DSPLAT_CROP_OBB_WORLD", None)
+        if no_normalize:
+            stale = output_dir / "normalize_transform.npy"
+            if stale.is_file():
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
 
     # box_trainer wrapper: live preview hooks + optional legacy isolation envs.
     # Mid-train OBB prune/composite stay OFF by default (export-only isolation).
@@ -843,6 +857,8 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
     # Stash for real_train export (world crop + optional T).
     config["_r3d_crop_world"] = crop_box_world
     config["_r3d_normalize_t"] = normalize_t
+    # True only when this run saved/used a normalize similarity (never load stale .npy).
+    config["_r3d_normalize_active"] = normalize_t is not None
 
     argv: list[str] = [
         str(script),
@@ -1035,12 +1051,17 @@ def real_train(config: dict[str, Any], job_dir: Path | None = None) -> Path:
 
         crop = config.get("_r3d_crop_world") or parse_crop_box(config)
         normalize_t = config.get("_r3d_normalize_t")
-        if normalize_t is None:
+        normalize_active = bool(config.get("_r3d_normalize_active", False))
+        # Only reload normalize_transform.npy when normalize was active this run —
+        # never pick up a stale matrix left by a prior job in output_dir.
+        if normalize_t is None and normalize_active:
             np_path = output_dir / "normalize_transform.npy"
             if np_path.is_file():
                 import numpy as np
 
                 normalize_t = np.load(str(np_path))
+        if not normalize_active:
+            normalize_t = None
 
         export_src = src
         tmp_unnorm = None

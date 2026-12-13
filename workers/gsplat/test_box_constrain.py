@@ -439,18 +439,70 @@ class BoxConstrainTests(unittest.TestCase):
         np.testing.assert_allclose(scales_o, scales, atol=1e-6)
 
     def test_rotate_sh_rest_bands_identity_and_rt(self) -> None:
-        """Identity leaves SH rest unchanged; R^T round-trips band-1 XYZ."""
+        """Identity leaves SH rest unchanged; rotated at r_inv@d matches original at d."""
         rng = np.random.default_rng(1)
         rest = rng.normal(size=(5, 15))
         out = self.box.rotate_sh_rest_bands(rest, np.eye(3))
         np.testing.assert_allclose(out, rest, atol=1e-10)
-        # 90 deg Y then apply R and R^T on band 1
-        ang = np.deg2rad(90.0)
+
+        # Similarity T = uniform scale * R; unnormalize uses r_inv = R^T.
+        ang = np.deg2rad(37.0)
         c, s = np.cos(ang), np.sin(ang)
         r = np.asarray([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
-        once = self.box.rotate_sh_rest_bands(rest, r.T)
-        back = self.box.rotate_sh_rest_bands(once, r)
-        np.testing.assert_allclose(back[:, :3], rest[:, :3], atol=1e-6)
+        r_inv = r.T
+        rotated = self.box.rotate_sh_rest_bands(rest, r_inv)
+
+        # Inria 3DGS real-SH eval for f_rest bands 1–3 (no DC).
+        sh_c1 = 0.4886025119029199
+        sh_c2 = (
+            1.0925484305920792,
+            -1.0925484305920792,
+            0.31539156525252005,
+            -1.0925484305920792,
+            0.5462742152960396,
+        )
+        sh_c3 = (
+            -0.5900435899266435,
+            2.890611442640554,
+            -0.4570457994644658,
+            0.3731763325901154,
+            -0.4570457994644658,
+            1.445305721320277,
+            -0.5900435899266435,
+        )
+
+        def eval_rest(coeffs: np.ndarray, d: np.ndarray) -> float:
+            x, y, z = map(float, d)
+            xx, yy, zz = x * x, y * y, z * z
+            xy, yz, xz = x * y, y * z, x * z
+            v = 0.0
+            c0, c1, c2 = coeffs[0], coeffs[1], coeffs[2]
+            v += sh_c1 * (-c0 * y + c1 * z - c2 * x)
+            v += sh_c2[0] * xy * coeffs[3]
+            v += sh_c2[1] * yz * coeffs[4]
+            v += sh_c2[2] * (2.0 * zz - xx - yy) * coeffs[5]
+            v += sh_c2[3] * xz * coeffs[6]
+            v += sh_c2[4] * (xx - yy) * coeffs[7]
+            v += sh_c3[0] * y * (3.0 * xx - yy) * coeffs[8]
+            v += sh_c3[1] * xy * z * coeffs[9]
+            v += sh_c3[2] * y * (4.0 * zz - xx - yy) * coeffs[10]
+            v += sh_c3[3] * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * coeffs[11]
+            v += sh_c3[4] * x * (4.0 * zz - xx - yy) * coeffs[12]
+            v += sh_c3[5] * z * (xx - yy) * coeffs[13]
+            v += sh_c3[6] * x * (xx - 3.0 * yy) * coeffs[14]
+            return float(v)
+
+        for i in range(rest.shape[0]):
+            for _ in range(12):
+                d = rng.normal(size=3)
+                d /= np.linalg.norm(d)
+                d_rot = r_inv @ d
+                np.testing.assert_allclose(
+                    eval_rest(rotated[i], d_rot),
+                    eval_rest(rest[i], d),
+                    atol=1e-5,
+                    rtol=1e-5,
+                )
 
     def test_unnormalize_ply_binary_vectorized(self) -> None:
         """Binary PLY unnormalize maps means by inv(T)."""

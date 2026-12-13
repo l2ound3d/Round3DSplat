@@ -32,13 +32,14 @@ abs(R^T * (p - center)) <= size / 2
 Rust (`splat_core::crop`) and Python (`workers/gsplat/box_constrain.py`) share
 this closed form; see `test_obb_parity.py` and the Rust crop unit tests.
 
-## Normalize-world-space (crop trains)
+## Normalize-world-space (Option 1)
 
-gsplat `--normalize-world-space` stays **on** for crop-box training. The worker
-computes the same similarity `T` as gsplat's `Parser`, maps the user world-space
-OBB through `transform_obb(box, T)` for mid-train prune, then unnormalizes the
-final PLY back to the SfM/undistorted frame before the tight export filter so
-the UI crop / hide-crop matches the isolated object.
+gsplat `--normalize-world-space` stays **on**. Training always uses the **full**
+(uncropped) scene — mid-train OBB prune / photometric isolation stay off by
+default. When a crop box is set, the worker saves the Parser similarity `T`,
+unnormalizes snapshots/PLY back to the SfM/undistorted frame, then applies
+**extent OBB isolation at export** (and the same world-frame OBB filter on live
+preview) so hide-crop / PLY/SPZ contain only the in-box object.
 
 ## CLI
 
