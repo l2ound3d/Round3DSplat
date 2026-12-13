@@ -2,6 +2,17 @@
 
 use glam::{Mat4, Vec3};
 
+/// Named orthographic-ish orbit snaps used by the orientation widget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewSnap {
+    Front,
+    Back,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
 /// Orbit camera state for the UI / GPU viewer.
 #[derive(Debug, Clone, Copy)]
 pub struct OrbitCamera {
@@ -96,6 +107,43 @@ impl OrbitCamera {
         self.yaw = 0.6;
     }
 
+    /// Snap yaw/pitch to a cardinal view; keeps target + distance + `flip_up`.
+    ///
+    /// Top/Bottom place the eye on the **world-up / world-down** side.
+    /// With `flip_up`, world up is −Y, so Top sits at lower world Y.
+    /// Pitch sign is always the same: `eye.y = target.y + y_sign * dist * sin(pitch)`
+    /// with `y_sign = flip_up ? -1 : +1`, so +pitch moves the eye along world-up.
+    pub fn snap_view(&mut self, snap: ViewSnap) {
+        const TOP: f32 = 1.35;
+        match snap {
+            ViewSnap::Front => {
+                self.yaw = std::f32::consts::FRAC_PI_2;
+                self.pitch = 0.0;
+            }
+            ViewSnap::Back => {
+                self.yaw = -std::f32::consts::FRAC_PI_2;
+                self.pitch = 0.0;
+            }
+            ViewSnap::Right => {
+                self.yaw = 0.0;
+                self.pitch = 0.0;
+            }
+            ViewSnap::Left => {
+                self.yaw = std::f32::consts::PI;
+                self.pitch = 0.0;
+            }
+            ViewSnap::Top => {
+                self.yaw = std::f32::consts::FRAC_PI_2;
+                // +pitch → eye along world-up for both flip conventions.
+                self.pitch = TOP;
+            }
+            ViewSnap::Bottom => {
+                self.yaw = std::f32::consts::FRAC_PI_2;
+                self.pitch = -TOP;
+            }
+        }
+    }
+
     /// World → NDC (`x,y` in `[-1,1]`, `z` depth). `None` if behind / non-finite.
     pub fn world_to_ndc(&self, world: [f32; 3], aspect: f32) -> Option<[f32; 3]> {
         let clip = self.view_proj(aspect) * glam::Vec4::new(world[0], world[1], world[2], 1.0);
@@ -136,7 +184,8 @@ impl OrbitCamera {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{OrbitCamera, ViewSnap};
+    use glam::Vec3;
 
     #[test]
     fn flip_up_defaults_on() {
@@ -153,5 +202,54 @@ mod tests {
         cam.reset_view(Vec3::new(1.0, 2.0, 3.0), 4.0);
         assert!(!cam.flip_up);
         assert_eq!(cam.target, Vec3::new(1.0, 2.0, 3.0));
+    }
+
+    #[test]
+    fn snap_view_sets_cardinals() {
+        let mut cam = OrbitCamera::default();
+        cam.snap_view(ViewSnap::Front);
+        assert!((cam.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!(cam.pitch.abs() < 1e-5);
+        cam.snap_view(ViewSnap::Right);
+        assert!(cam.yaw.abs() < 1e-5);
+        cam.snap_view(ViewSnap::Top);
+        assert!(cam.pitch.abs() > 1.0);
+    }
+
+    #[test]
+    fn snap_top_bottom_respect_world_y() {
+        let mut cam = OrbitCamera {
+            target: Vec3::ZERO,
+            distance: 10.0,
+            flip_up: true,
+            ..Default::default()
+        };
+        // flip_up: world up = −Y → Top sits at lower world Y.
+        cam.snap_view(ViewSnap::Top);
+        assert!(
+            cam.eye().y < cam.target.y,
+            "flip_up Top should be on −Y side, eye.y={}",
+            cam.eye().y
+        );
+        cam.snap_view(ViewSnap::Bottom);
+        assert!(
+            cam.eye().y > cam.target.y,
+            "flip_up Bottom should be on +Y side, eye.y={}",
+            cam.eye().y
+        );
+
+        cam.flip_up = false;
+        cam.snap_view(ViewSnap::Top);
+        assert!(
+            cam.eye().y > cam.target.y,
+            "+Y-up Top should be on +Y side, eye.y={}",
+            cam.eye().y
+        );
+        cam.snap_view(ViewSnap::Bottom);
+        assert!(
+            cam.eye().y < cam.target.y,
+            "+Y-up Bottom should be on −Y side, eye.y={}",
+            cam.eye().y
+        );
     }
 }

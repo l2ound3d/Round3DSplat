@@ -10,9 +10,9 @@ mod gpu;
 mod ply;
 mod sort;
 
-pub use camera::OrbitCamera;
+pub use camera::{OrbitCamera, ViewSnap};
 pub use frame::robust_frame_bounds;
-pub use gpu::{drawn_splat_count, paint_viewport, ViewportGpu};
+pub use gpu::{drawn_splat_count, paint_viewport, StudioGround, ViewportGpu};
 pub use ply::load_ply;
 pub use sort::{sort_indices_back_to_front, sort_indices_back_to_front_filtered};
 
