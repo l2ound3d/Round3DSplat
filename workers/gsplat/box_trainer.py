@@ -7,7 +7,8 @@ module's entrypoint — **no** ``runpy`` re-exec (which would load a fresh
 unpatched ``Runner``).
 
 Invocation mirrors simple_trainer argv; crop comes from
-``ROUND3DSPLAT_CROP_AABB=minx,miny,minz,maxx,maxy,maxz``.
+``ROUND3DSPLAT_CROP_OBB=cx,cy,cz,sx,sy,sz,yaw,pitch,roll`` (preferred) or
+legacy ``ROUND3DSPLAT_CROP_AABB=minx,miny,minz,maxx,maxy,maxz``.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ import sys
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable
+
+from box_constrain import CropBox
 
 
 def _parse_aabb_env() -> tuple[list[float], list[float]] | None:
@@ -33,6 +36,31 @@ def _parse_aabb_env() -> tuple[list[float], list[float]] | None:
     return amin, amax
 
 
+def _parse_obb_env() -> CropBox | None:
+    raw = os.environ.get("ROUND3DSPLAT_CROP_OBB", "").strip()
+    if raw:
+        parts = [p.strip() for p in raw.split(",")]
+        if len(parts) != 9:
+            raise SystemExit(f"ROUND3DSPLAT_CROP_OBB needs 9 floats, got {raw!r}")
+        vals = [float(p) for p in parts]
+        import numpy as np
+
+        return CropBox(
+            center=np.asarray(vals[:3], dtype=np.float32),
+            size=np.abs(np.asarray(vals[3:6], dtype=np.float32)),
+            rotation_deg=np.asarray(vals[6:9], dtype=np.float32),
+        )
+    aabb = _parse_aabb_env()
+    if aabb is None:
+        return None
+    import numpy as np
+
+    return CropBox.from_aabb(
+        np.asarray(aabb[0], dtype=np.float32),
+        np.asarray(aabb[1], dtype=np.float32),
+    )
+
+
 def prune_outside_aabb(
     splats: Any,
     amin: Any,
@@ -40,22 +68,38 @@ def prune_outside_aabb(
     *,
     opacity_logit: float = -10.0,
 ) -> int:
+    """AABB prune wrapper (tests); prefer ``prune_outside_obb``."""
+    import numpy as np
+
+    return prune_outside_obb(
+        splats,
+        CropBox.from_aabb(
+            np.asarray(amin, dtype=np.float32),
+            np.asarray(amax, dtype=np.float32),
+        ),
+        opacity_logit=opacity_logit,
+    )
+
+
+def prune_outside_obb(
+    splats: Any,
+    crop: CropBox,
+    *,
+    opacity_logit: float = -10.0,
+) -> int:
     """Set opacity logits of out-of-box Gaussians; return how many were pruned.
 
     Safe to call with live optimizer state — only mutates opacity Parameter data.
     """
-    import numpy as np
     import torch
 
-    from box_constrain import point_in_aabb
+    from box_constrain import point_in_obb
 
     means = splats["means"]
     if means is None or means.numel() == 0:
         return 0
     pts = means.detach().cpu().numpy()
-    amin_np = np.asarray(amin, dtype=np.float32)
-    amax_np = np.asarray(amax, dtype=np.float32)
-    outside = ~point_in_aabb(pts, amin_np, amax_np)
+    outside = ~point_in_obb(pts, crop)
     n = int(outside.sum())
     if n == 0:
         return 0
@@ -67,9 +111,11 @@ def prune_outside_aabb(
 
 def install_patches(
     st: ModuleType,
-    amin: list[float],
-    amax: list[float],
-    prune_every: int,
+    amin: list[float] | None = None,
+    amax: list[float] | None = None,
+    prune_every: int = 500,
+    *,
+    crop: CropBox | None = None,
 ) -> Callable[[], None]:
     """Patch ``Dataset.__getitem__`` + ``Runner.train`` on the loaded modules.
 
@@ -78,14 +124,18 @@ def install_patches(
     import numpy as np
 
     from box_constrain import (  # noqa: WPS433 — same workers/gsplat dir
-        aabb_corners,
         aabb_mask_from_corners,
         project_points_cam,
     )
 
-    amin_np = np.asarray(amin, dtype=np.float32)
-    amax_np = np.asarray(amax, dtype=np.float32)
-    corners = aabb_corners(amin_np, amax_np)
+    if crop is None:
+        if amin is None or amax is None:
+            raise TypeError("install_patches requires amin/amax or crop=")
+        crop = CropBox.from_aabb(
+            np.asarray(amin, dtype=np.float32),
+            np.asarray(amax, dtype=np.float32),
+        )
+    corners = crop.corners()
 
     from datasets.colmap import Dataset  # type: ignore
 
@@ -124,7 +174,7 @@ def install_patches(
         strategy = cfg.strategy
 
         def _prune_outside() -> None:
-            prune_outside_aabb(self.splats, amin_np, amax_np)
+            prune_outside_obb(self.splats, crop)
 
         if hasattr(strategy, "step_post_backward"):
             orig_post = strategy.step_post_backward
@@ -267,11 +317,11 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"simple_trainer not found: {trainer_path}")
 
     st = load_simple_trainer(trainer_path)
-    aabb = _parse_aabb_env()
+    crop = _parse_obb_env()
     prune_every = int(os.environ.get("ROUND3DSPLAT_BOX_PRUNE_EVERY", "500") or "500")
     uninstall = None
-    if aabb is not None:
-        uninstall = install_patches(st, aabb[0], aabb[1], prune_every)
+    if crop is not None:
+        uninstall = install_patches(st, prune_every=prune_every, crop=crop)
     try:
         invoke_simple_trainer_cli(st, argv)
     finally:

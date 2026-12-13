@@ -1,8 +1,24 @@
-//! AABB crop box + max-scale floater filter shared by viewer and export.
+//! AABB + oriented crop box (OBB) shared by viewer, export, and workers.
+//!
+//! # Euler convention (yaw / pitch / roll)
+//!
+//! `Obb::rotation_deg` is `[yaw, pitch, roll]` in **degrees**.
+//! World transform uses column vectors:
+//!
+//! ```text
+//! p_world = R * p_local + center
+//! R = Ry(yaw) * Rx(pitch) * Rz(roll)
+//! ```
+//!
+//! Right-handed axes; positive angles are counter-clockwise looking along the
+//! axis toward the origin. When `rotation_deg == [0, 0, 0]`, `R = I` and the
+//! box is identical to the AABB `center ± size/2`.
+//!
+//! Containment: `abs(R^T * (p - center)) <= size/2` (inclusive).
 
 use serde::{Deserialize, Serialize};
 
-/// Axis-aligned bounding box in world space.
+/// Axis-aligned bounding box in world space (legacy CLI `--crop-aabb`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Aabb {
     pub min: [f32; 3],
@@ -105,25 +121,175 @@ impl Aabb {
 
     /// Twelve line segments (24 endpoints) for a wireframe draw.
     pub fn edge_endpoints(&self) -> [[f32; 3]; 24] {
-        let (x0, y0, z0) = (self.min[0], self.min[1], self.min[2]);
-        let (x1, y1, z1) = (self.max[0], self.max[1], self.max[2]);
-        let c = [
-            [x0, y0, z0],
-            [x1, y0, z0],
-            [x1, y1, z0],
-            [x0, y1, z0],
-            [x0, y0, z1],
-            [x1, y0, z1],
-            [x1, y1, z1],
-            [x0, y1, z1],
+        Obb::from_aabb(*self).edge_endpoints()
+    }
+
+    /// Convert to a zero-rotation OBB (identical geometry).
+    pub fn to_obb(self) -> Obb {
+        Obb::from_aabb(self)
+    }
+}
+
+/// Oriented bounding box: center, full-size extents, Euler yaw/pitch/roll degrees.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Obb {
+    pub center: [f32; 3],
+    pub size: [f32; 3],
+    /// `[yaw, pitch, roll]` degrees — see module docs for `R = Ry * Rx * Rz`.
+    pub rotation_deg: [f32; 3],
+}
+
+impl Default for Obb {
+    fn default() -> Self {
+        Self {
+            center: [0.0, 0.0, 0.0],
+            size: [2.0, 2.0, 2.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+        }
+    }
+}
+
+impl Obb {
+    pub fn new(center: [f32; 3], size: [f32; 3], rotation_deg: [f32; 3]) -> Self {
+        Self {
+            center,
+            size: [size[0].abs(), size[1].abs(), size[2].abs()],
+            rotation_deg,
+        }
+    }
+
+    pub fn from_aabb(aabb: Aabb) -> Self {
+        Self::new(aabb.center(), aabb.size(), [0.0, 0.0, 0.0])
+    }
+
+    /// Flat `[cx,cy,cz, sx,sy,sz, yaw,pitch,roll]` for CLI `--crop-obb`.
+    pub fn to_flat9(self) -> [f32; 9] {
+        [
+            self.center[0],
+            self.center[1],
+            self.center[2],
+            self.size[0],
+            self.size[1],
+            self.size[2],
+            self.rotation_deg[0],
+            self.rotation_deg[1],
+            self.rotation_deg[2],
+        ]
+    }
+
+    pub fn from_flat9(v: [f32; 9]) -> Self {
+        Self::new([v[0], v[1], v[2]], [v[3], v[4], v[5]], [v[6], v[7], v[8]])
+    }
+
+    /// When rotation is zero, the equivalent AABB; otherwise `None`.
+    pub fn as_aabb_aligned(&self) -> Option<Aabb> {
+        if self.rotation_deg.iter().all(|a| a.abs() < 1e-6) {
+            Some(Aabb::from_center_size(self.center, self.size))
+        } else {
+            None
+        }
+    }
+
+    /// Degrees → radians helper.
+    fn deg_to_rad(d: f32) -> f32 {
+        d * (std::f32::consts::PI / 180.0)
+    }
+
+    /// `R = Ry(yaw) * Rx(pitch) * Rz(roll)` as row-major 3×3 (`R[row][col]`).
+    pub fn rotation_matrix(&self) -> [[f32; 3]; 3] {
+        rotation_matrix_ypr(
+            self.rotation_deg[0],
+            self.rotation_deg[1],
+            self.rotation_deg[2],
+        )
+    }
+
+    /// Local half-extents.
+    pub fn half_size(&self) -> [f32; 3] {
+        [self.size[0] * 0.5, self.size[1] * 0.5, self.size[2] * 0.5]
+    }
+
+    /// `abs(R^T * (p - center)) <= size/2` (inclusive).
+    pub fn contains(&self, p: [f32; 3]) -> bool {
+        let r = self.rotation_matrix();
+        let d = [
+            p[0] - self.center[0],
+            p[1] - self.center[1],
+            p[2] - self.center[2],
         ];
-        // 12 edges × 2 endpoints
+        // local = R^T * d
+        let local = [
+            r[0][0] * d[0] + r[1][0] * d[1] + r[2][0] * d[2],
+            r[0][1] * d[0] + r[1][1] * d[1] + r[2][1] * d[2],
+            r[0][2] * d[0] + r[1][2] * d[1] + r[2][2] * d[2],
+        ];
+        let h = self.half_size();
+        local[0].abs() <= h[0] && local[1].abs() <= h[1] && local[2].abs() <= h[2]
+    }
+
+    /// Eight corners in world space (local ±half mapped by R).
+    pub fn corners(&self) -> [[f32; 3]; 8] {
+        let r = self.rotation_matrix();
+        let h = self.half_size();
+        let locals = [
+            [-h[0], -h[1], -h[2]],
+            [h[0], -h[1], -h[2]],
+            [h[0], h[1], -h[2]],
+            [-h[0], h[1], -h[2]],
+            [-h[0], -h[1], h[2]],
+            [h[0], -h[1], h[2]],
+            [h[0], h[1], h[2]],
+            [-h[0], h[1], h[2]],
+        ];
+        let mut out = [[0.0f32; 3]; 8];
+        for (i, loc) in locals.iter().enumerate() {
+            out[i] = [
+                r[0][0] * loc[0] + r[0][1] * loc[1] + r[0][2] * loc[2] + self.center[0],
+                r[1][0] * loc[0] + r[1][1] * loc[1] + r[1][2] * loc[2] + self.center[1],
+                r[2][0] * loc[0] + r[2][1] * loc[1] + r[2][2] * loc[2] + self.center[2],
+            ];
+        }
+        out
+    }
+
+    /// Twelve edges × 2 endpoints (24 positions) for wireframe.
+    pub fn edge_endpoints(&self) -> [[f32; 3]; 24] {
+        let c = self.corners();
         [
             c[0], c[1], c[1], c[2], c[2], c[3], c[3], c[0], // bottom
             c[4], c[5], c[5], c[6], c[6], c[7], c[7], c[4], // top
             c[0], c[4], c[1], c[5], c[2], c[6], c[3], c[7], // verticals
         ]
     }
+}
+
+/// Shared Rust/Python matrix: `R = Ry(yaw) * Rx(pitch) * Rz(roll)` (degrees).
+pub fn rotation_matrix_ypr(yaw_deg: f32, pitch_deg: f32, roll_deg: f32) -> [[f32; 3]; 3] {
+    let y = Obb::deg_to_rad(yaw_deg);
+    let p = Obb::deg_to_rad(pitch_deg);
+    let r = Obb::deg_to_rad(roll_deg);
+    let (cy, sy) = (y.cos(), y.sin());
+    let (cp, sp) = (p.cos(), p.sin());
+    let (cr, sr) = (r.cos(), r.sin());
+
+    // Ry
+    let ry = [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]];
+    // Rx
+    let rx = [[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]];
+    // Rz
+    let rz = [[cr, -sr, 0.0], [sr, cr, 0.0], [0.0, 0.0, 1.0]];
+
+    mat3_mul(ry, mat3_mul(rx, rz))
+}
+
+fn mat3_mul(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let mut out = [[0.0f32; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+        }
+    }
+    out
 }
 
 /// Minimum opacity used by robust percentile auto-fit (matches viewer frame).
@@ -134,9 +300,9 @@ pub const ROBUST_MIN_OPACITY: f32 = 0.05;
 pub struct CropFilter {
     pub crop_enabled: bool,
     pub show_wireframe: bool,
-    pub aabb: Aabb,
+    pub obb: Obb,
     /// Snapshot used by Reset (filled on auto-fit / load).
-    pub aabb_reset: Aabb,
+    pub obb_reset: Obb,
     pub max_scale_enabled: bool,
     /// Cull when `max(scale_x, scale_y, scale_z)` (linear) exceeds this.
     pub max_scale: f32,
@@ -144,12 +310,12 @@ pub struct CropFilter {
 
 impl Default for CropFilter {
     fn default() -> Self {
-        let aabb = Aabb::default();
+        let obb = Obb::default();
         Self {
             crop_enabled: false,
             show_wireframe: false,
-            aabb,
-            aabb_reset: aabb,
+            obb,
+            obb_reset: obb,
             max_scale_enabled: false,
             max_scale: 1.0,
         }
@@ -163,7 +329,7 @@ impl CropFilter {
     }
 
     pub fn keeps(&self, position: [f32; 3], scale_linear: [f32; 3]) -> bool {
-        if self.crop_enabled && !self.aabb.contains(position) {
+        if self.crop_enabled && !self.obb.contains(position) {
             return false;
         }
         if self.max_scale_enabled {
@@ -188,14 +354,15 @@ impl CropFilter {
     }
 
     pub fn reset_bounds(&mut self) {
-        self.aabb = self.aabb_reset;
+        self.obb = self.obb_reset;
     }
 
-    /// Auto-fit AABB from robust percentiles and remember it for Reset.
+    /// Auto-fit AABB (zero rotation) from robust percentiles and remember for Reset.
     pub fn auto_fit(&mut self, positions: &[[f32; 3]], opacities: &[f32], lo: f32, hi: f32) {
         let aabb = robust_aabb(positions, Some(opacities), lo, hi);
-        self.aabb = aabb;
-        self.aabb_reset = aabb;
+        let obb = Obb::from_aabb(aabb);
+        self.obb = obb;
+        self.obb_reset = obb;
     }
 }
 
@@ -262,6 +429,32 @@ pub fn scale_linear_from_log(scales_log: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// True when a directory name is a Round3DSplat project output folder.
+pub fn is_project_output_dir_name(name: &str) -> bool {
+    name == "Round3DSplat" || name.ends_with("_Round3DSplat")
+}
+
+/// Default project root next to an input file/dir: `<dir>/Round3DSplat` or `<stem>_Round3DSplat`.
+///
+/// Directories (existing, or paths without a file extension) get a child
+/// `Round3DSplat`. Files / extension-bearing paths get `<stem>_Round3DSplat`.
+pub fn default_project_root_for_input(input: &std::path::Path) -> std::path::PathBuf {
+    let name = input.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if is_project_output_dir_name(name) {
+        return input.parent().unwrap_or(input).join("Round3DSplat");
+    }
+    let treat_as_dir = input.is_dir() || input.extension().is_none();
+    if treat_as_dir {
+        return input.join("Round3DSplat");
+    }
+    let parent = input.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("media");
+    parent.join(format!("{stem}_Round3DSplat"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,8 +493,8 @@ mod tests {
     fn crop_and_max_scale_filter() {
         let mut f = CropFilter {
             crop_enabled: true,
-            aabb: Aabb::new([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]),
-            aabb_reset: Aabb::default(),
+            obb: Obb::from_aabb(Aabb::new([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0])),
+            obb_reset: Obb::default(),
             show_wireframe: true,
             max_scale_enabled: true,
             max_scale: 0.5,
@@ -317,7 +510,7 @@ mod tests {
         assert_eq!(kept, 1);
 
         f.reset_bounds();
-        assert_eq!(f.aabb, f.aabb_reset);
+        assert_eq!(f.obb, f.obb_reset);
     }
 
     #[test]
@@ -332,6 +525,8 @@ mod tests {
     fn edge_endpoints_has_twelve_segments() {
         let a = Aabb::new([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
         assert_eq!(a.edge_endpoints().len(), 24);
+        let o = Obb::new([0.0, 0.0, 0.0], [2.0, 2.0, 2.0], [15.0, -10.0, 5.0]);
+        assert_eq!(o.edge_endpoints().len(), 24);
     }
 
     #[test]
@@ -341,5 +536,103 @@ mod tests {
         assert_eq!(a.corners().len(), 8);
         assert!(a.contains([0.0, 0.0, 0.0]));
         assert!(!a.contains([-2.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn zero_rotation_obb_matches_aabb() {
+        let aabb = Aabb::from_center_size([1.0, -2.0, 0.5], [4.0, 6.0, 2.0]);
+        let obb = Obb::from_aabb(aabb);
+        assert!(obb.as_aabb_aligned().is_some());
+        for p in [
+            [1.0, -2.0, 0.5],
+            [2.9, -2.0, 0.5],
+            [-0.9, 0.9, 1.4],
+            [10.0, 0.0, 0.0],
+            [1.0, -5.1, 0.5],
+        ] {
+            assert_eq!(aabb.contains(p), obb.contains(p), "mismatch at {p:?}");
+        }
+    }
+
+    #[test]
+    fn rotated_obb_excludes_axis_aligned_outlier() {
+        // Unit cube centered at origin, yaw 45° about Y — point on +X axis outside.
+        let obb = Obb::new([0.0, 0.0, 0.0], [2.0, 2.0, 2.0], [45.0, 0.0, 0.0]);
+        assert!(obb.contains([0.0, 0.0, 0.0]));
+        // World +X at 1.5 exceeds the rotated half-extents.
+        assert!(!obb.contains([1.5, 0.0, 0.0]));
+        // Local +X (half=1) maps to Ry(45)*[0.9,0,0] = [0.9*cos45, 0, -0.9*sin45].
+        let inside_along_local_x = [
+            45f32.to_radians().cos() * 0.9,
+            0.0,
+            -45f32.to_radians().sin() * 0.9,
+        ];
+        assert!(obb.contains(inside_along_local_x));
+    }
+
+    #[test]
+    fn rotation_matrix_identity_at_zero() {
+        let r = rotation_matrix_ypr(0.0, 0.0, 0.0);
+        for (i, row) in r.iter().enumerate() {
+            for (j, val) in row.iter().enumerate() {
+                let expected = if i == j { 1.0 } else { 0.0 };
+                assert!((val - expected).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn rotation_matrix_yaw_90_parity_fixture() {
+        // Golden values shared with workers/gsplat/test_obb_parity.py
+        let r = rotation_matrix_ypr(90.0, 0.0, 0.0);
+        assert!((r[0][0] - 0.0).abs() < 1e-5);
+        assert!((r[0][2] - 1.0).abs() < 1e-5);
+        assert!((r[2][0] - (-1.0)).abs() < 1e-5);
+        assert!((r[2][2] - 0.0).abs() < 1e-5);
+        assert!((r[1][1] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rotation_matrix_compound_parity_fixture() {
+        let r = rotation_matrix_ypr(30.0, -15.0, 45.0);
+        // Golden values from the shared closed-form (see test_obb_parity.py).
+        // f32 literals truncated to representable precision (clippy excessive_precision).
+        let expected = [
+            [0.520_866_1, -0.703_878_8, 0.482_962_9],
+            [0.683_012_7, 0.683_012_7, 0.258_819_05],
+            [-0.512_047_05, 0.195_059_75, 0.836_516_3],
+        ];
+        for (i, row) in r.iter().enumerate() {
+            for (j, val) in row.iter().enumerate() {
+                assert!(
+                    (val - expected[i][j]).abs() < 1e-5,
+                    "R[{i}][{j}]={val} vs {}",
+                    expected[i][j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn flat9_roundtrip() {
+        let o = Obb::new([1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [10.0, -20.0, 30.0]);
+        assert_eq!(Obb::from_flat9(o.to_flat9()), o);
+    }
+
+    #[test]
+    fn default_project_root_naming() {
+        let dir = std::path::Path::new("/data/capture");
+        assert_eq!(
+            default_project_root_for_input(dir),
+            std::path::PathBuf::from("/data/capture/Round3DSplat")
+        );
+        let vid = std::path::Path::new("/data/clip.mp4");
+        assert_eq!(
+            default_project_root_for_input(vid),
+            std::path::PathBuf::from("/data/clip_Round3DSplat")
+        );
+        assert!(is_project_output_dir_name("Round3DSplat"));
+        assert!(is_project_output_dir_name("clip_Round3DSplat"));
+        assert!(!is_project_output_dir_name("frames"));
     }
 }

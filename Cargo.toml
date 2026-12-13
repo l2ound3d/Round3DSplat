@@ -31,6 +31,7 @@ eframe = { version = "0.31", default-features = false, features = [
     "wayland",
     "x11",
 ] }
+rfd = "0.15"
 splat-core = { path = "crates/splat-core" }
 splat-jobs = { path = "crates/splat-jobs" }
 splat-viewer = { path = "crates/splat-viewer" }

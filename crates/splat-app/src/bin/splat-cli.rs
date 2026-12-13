@@ -1,8 +1,8 @@
 //! Round3DSplat console CLI (`pipeline`, …).
 
 use clap::{Parser, Subcommand, ValueEnum};
-use splat_app::{parse_crop_aabb_arg, run_pipeline, PipelineCliArgs};
-use splat_core::{Aabb, TrainPreset};
+use splat_app::{parse_crop_aabb_arg, parse_crop_obb_arg, run_pipeline, PipelineCliArgs};
+use splat_core::{Aabb, Obb, TrainPreset};
 use splat_jobs::JobSupervisor;
 use splat_sfm::MapperMode;
 use std::path::PathBuf;
@@ -57,8 +57,11 @@ enum Commands {
         #[arg(long, conflicts_with = "sfm_only")]
         skip_sfm: bool,
         /// Crop AABB as `min_x,min_y,min_z,max_x,max_y,max_z` (passed to gsplat worker).
-        #[arg(long, value_parser = parse_crop_aabb_cli)]
+        #[arg(long, value_parser = parse_crop_aabb_cli, conflicts_with = "crop_obb")]
         crop_aabb: Option<Aabb>,
+        /// Crop OBB as `cx,cy,cz,sx,sy,sz,yaw,pitch,roll` (degrees; see splat-core crop docs).
+        #[arg(long, value_parser = parse_crop_obb_cli, conflicts_with = "crop_aabb")]
+        crop_obb: Option<Obb>,
     },
 }
 
@@ -76,6 +79,10 @@ fn parse_data_factor_arg(s: &str) -> Result<u32, String> {
 
 fn parse_crop_aabb_cli(s: &str) -> Result<Aabb, String> {
     parse_crop_aabb_arg(s)
+}
+
+fn parse_crop_obb_cli(s: &str) -> Result<Obb, String> {
+    parse_crop_obb_arg(s)
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -134,6 +141,7 @@ fn main() -> anyhow::Result<()> {
             sfm_only,
             skip_sfm,
             crop_aabb,
+            crop_obb,
         } => {
             let input = input.unwrap_or_else(|| project_root.join("frames"));
             let args = PipelineCliArgs {
@@ -142,6 +150,7 @@ fn main() -> anyhow::Result<()> {
                 preset: preset.into(),
                 dry_run,
                 allow_gpu,
+                trust_gpu_without_env: false,
                 worker_dir,
                 python,
                 fps,
@@ -151,6 +160,7 @@ fn main() -> anyhow::Result<()> {
                 sfm_only,
                 skip_sfm,
                 crop_aabb,
+                crop_obb,
             };
             let mut supervisor = JobSupervisor::new();
             let result = run_pipeline(&args, &mut supervisor, None)?;
@@ -177,7 +187,13 @@ fn main() -> anyhow::Result<()> {
             if result.dry_run {
                 println!("mode dry-run");
             }
-            if let Some(aabb) = args.crop_aabb {
+            if let Some(obb) = args.crop_obb {
+                let f = obb.to_flat9();
+                println!(
+                    "crop_obb {},{},{},{},{},{},{},{},{}",
+                    f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8]
+                );
+            } else if let Some(aabb) = args.crop_aabb {
                 let f = aabb.to_flat6();
                 println!(
                     "crop_aabb {},{},{},{},{},{}",

@@ -156,6 +156,13 @@ pub fn import_stills(
     Ok(out)
 }
 
+/// True when a directory should never be treated as media input (project outputs).
+pub fn is_skipped_output_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name == "Round3DSplat" || name.ends_with("_Round3DSplat"))
+}
+
 /// Import a single media path: video → extract; image → copy; directory → copy images.
 pub fn ingest_media(
     ffmpeg: &Path,
@@ -164,6 +171,9 @@ pub fn ingest_media(
     policy: FramePolicy,
 ) -> Result<Vec<PathBuf>, MediaError> {
     if input.is_dir() {
+        if is_skipped_output_dir(input) {
+            return Err(MediaError::Unsupported(input.to_path_buf()));
+        }
         // Same folder as frames_dir: reuse existing images; clearing would wipe sources.
         if same_dir(input, frames_dir) {
             return list_frames(frames_dir);
@@ -171,6 +181,10 @@ pub fn ingest_media(
         let mut sources = Vec::new();
         for entry in std::fs::read_dir(input)? {
             let path = entry?.path();
+            // Never descend into / copy from Round3DSplat output trees.
+            if path.is_dir() && is_skipped_output_dir(&path) {
+                continue;
+            }
             if is_image_path(&path) {
                 sources.push(path);
             }
@@ -243,6 +257,15 @@ mod tests {
         assert!(is_video_path(Path::new("x.MP4")));
         assert!(!is_video_path(Path::new("x.jpg")));
         assert!(is_image_path(Path::new("x.PNG")));
+    }
+
+    #[test]
+    fn skips_round3dsplat_output_dirs() {
+        assert!(is_skipped_output_dir(Path::new("/data/Round3DSplat")));
+        assert!(is_skipped_output_dir(Path::new(
+            r"D:\cap\clip_Round3DSplat"
+        )));
+        assert!(!is_skipped_output_dir(Path::new("/data/frames")));
     }
 
     #[test]

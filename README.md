@@ -46,7 +46,7 @@ cargo run -p splat-app --bin splat-cli -- pipeline \
   --python /path/to/.venv/bin/python
 ```
 
-Real GPU train is **opt-in**: **both** `--allow-gpu` and `ROUND3DSPLAT_ALLOW_GPU=1`, plus BYO ffmpeg/COLMAP/Python. Cargo feature `gpu-train` documents the same intent; cloud CI leaves it off.
+Real GPU train from the **CLI** is **opt-in**: **both** `--allow-gpu` and `ROUND3DSPLAT_ALLOW_GPU=1`, plus BYO ffmpeg/COLMAP/Python. The **desktop app** enables GPU by default (no env gate). Cargo feature `gpu-train` documents the same intent; cloud CI leaves it off. Oriented crop boxes: [`docs/obb-crop.md`](docs/obb-crop.md).
 
 Python is **not** taken from bare `PATH` (avoids Windows Store stubs / unrelated agent venvs). Discovery order: CLI → `ROUND3DSPLAT_*` env → portable `<exe>/runtime/` → project `.venv` / `uv` (ffmpeg/COLMAP may also use `PATH`).
 
