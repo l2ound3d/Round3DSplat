@@ -75,6 +75,62 @@ class BoxConstrainTests(unittest.TestCase):
         mask = self.box.aabb_mask_from_corners(uv, depths, 64, 48)
         self.assertFalse(bool(mask.any()))
 
+    def test_aabb_mask_near_plane_straddle_is_full_true(self) -> None:
+        # Mix of in-front and behind → full-image True (not a front-only ROI).
+        uv = np.asarray(
+            [
+                [10.0, 10.0],
+                [50.0, 10.0],
+                [50.0, 40.0],
+                [10.0, 40.0],
+                [12.0, 12.0],
+                [48.0, 12.0],
+                [48.0, 38.0],
+                [12.0, 38.0],
+            ],
+            dtype=np.float64,
+        )
+        depths = np.asarray([1.0, 1.0, 1.0, 1.0, -0.5, -0.5, -0.5, -0.5], dtype=np.float64)
+        mask = self.box.aabb_mask_from_corners(uv, depths, 64, 48)
+        self.assertEqual(mask.shape, (48, 64))
+        self.assertTrue(bool(mask.all()))
+
+    def test_stage_cropped_leaves_source_points3d_byte_identical(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "sfm" / "undistorted"
+            sparse0 = src / "sparse" / "0"
+            sparse0.mkdir(parents=True)
+            (src / "images").mkdir()
+            lines = ["# pts\n"]
+            for i in range(20):
+                # 12 inside unit box, 8 outside
+                x = 0.05 * i if i < 12 else 10.0 + i
+                lines.append(f"{i} {x} 0.0 0.0 255 255 255 0.1\n")
+            pts_path = sparse0 / "points3D.txt"
+            original = "".join(lines)
+            pts_path.write_text(original, encoding="utf-8")
+            (sparse0 / "cameras.txt").write_text("#\n", encoding="utf-8")
+            (sparse0 / "images.txt").write_text("#\n", encoding="utf-8")
+            before = pts_path.read_bytes()
+
+            staged = Path(tmp) / "train" / "data_cropped"
+            amin = np.asarray([-1.0, -1.0, -1.0], dtype=np.float32)
+            amax = np.asarray([1.0, 1.0, 1.0], dtype=np.float32)
+            out_dir, kept, total = self.box.stage_cropped_training_data(
+                src, staged, amin, amax
+            )
+            self.assertEqual(out_dir, staged)
+            self.assertEqual(total, 20)
+            self.assertEqual(kept, 12)
+            # Source sfm/undistorted must remain byte-identical.
+            self.assertEqual(pts_path.read_bytes(), before)
+            self.assertEqual(pts_path.read_text(encoding="utf-8"), original)
+            staged_pts = staged / "sparse" / "0" / "points3D.txt"
+            self.assertTrue(staged_pts.is_file())
+            staged_text = staged_pts.read_text(encoding="utf-8")
+            self.assertNotIn("10.0", staged_text)
+            self.assertTrue((staged / "images").exists())
+
     def test_aabb_mask_projects_roi(self) -> None:
         # Identity K, corners already in pixel space roughly centered
         uv = np.asarray(

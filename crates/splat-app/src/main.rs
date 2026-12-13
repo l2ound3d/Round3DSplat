@@ -190,7 +190,8 @@ impl Round3DSplatApp {
         let scale = (scene.radius * 0.008).clamp(0.002, 0.05);
         let scene = SplatScene::from_preview_points(points_path.clone(), &pairs, scale);
         self.crop.show_wireframe = true;
-        self.apply_loaded_scene(points_path, scene);
+        // SfM preview is where the user authors the crop — auto-fit once here.
+        self.apply_loaded_scene(points_path, scene, /*fit_crop=*/ true);
         self.status = format!(
             "SfM preview: {} points (crop auto-fit + wireframe on)",
             pairs.len()
@@ -216,7 +217,9 @@ impl Round3DSplatApp {
         });
     }
 
-    fn apply_loaded_scene(&mut self, path: PathBuf, scene: SplatScene) {
+    /// Apply a loaded scene. ``fit_crop`` is true only for SfM preview (Step 1).
+    /// Step 2 PLY reload must preserve the user crop box (no auto-fit overwrite).
+    fn apply_loaded_scene(&mut self, path: PathBuf, scene: SplatScene, fit_crop: bool) {
         self.camera.frame_bounds(scene.center, scene.radius);
         self.ply_path = path.display().to_string();
         self.status = format!(
@@ -224,7 +227,9 @@ impl Round3DSplatApp {
             scene.len(),
             path.file_name().and_then(|s| s.to_str()).unwrap_or("ply")
         );
-        self.auto_fit_crop_from_scene(&scene);
+        if fit_crop {
+            self.auto_fit_crop_from_scene(&scene);
+        }
         if let Some(gpu) = &self.viewport {
             gpu.upload_scene(&scene, self.view_quality);
         }
@@ -1187,7 +1192,8 @@ impl Round3DSplatApp {
         match rx.try_recv() {
             Ok(PlyLoadMsg::Done(Ok((path, scene)))) => {
                 self.ply_rx = None;
-                self.apply_loaded_scene(path, scene);
+                // PLY loads (including Step 2 train result) keep the authored crop.
+                self.apply_loaded_scene(path, scene, /*fit_crop=*/ false);
                 ctx.request_repaint();
             }
             Ok(PlyLoadMsg::Done(Err(err))) => {

@@ -135,15 +135,23 @@ def aabb_mask_from_corners(
 ) -> np.ndarray:
     """Fill a boolean HxW mask from projected AABB corners.
 
-    If fewer than 3 corners are in front of the camera, the camera is looking
-    away / the box is behind — return an all-false mask (no loss outside empty ROI).
+    - All corners behind the camera (look-away): all-False mask.
+    - Near-plane straddle (some in front, some behind): all-True mask so the
+      loss still covers the image when the box crosses the camera plane.
+    - Otherwise: axis-aligned ROI from in-front projected corners.
     """
     h, w = int(height), int(width)
-    mask = np.zeros((h, w), dtype=bool)
-    front = depths > 1e-4
-    pts = corners_uv[front]
+    front = np.asarray(depths) > 1e-4
+    n_front = int(np.count_nonzero(front))
+    n_behind = int(front.size - n_front)
+    if n_front == 0:
+        return np.zeros((h, w), dtype=bool)
+    if n_behind > 0:
+        # Box straddles the near plane — ROI from front corners alone is wrong.
+        return np.ones((h, w), dtype=bool)
+    pts = np.asarray(corners_uv)[front]
     if pts.shape[0] < 3:
-        return mask
+        return np.zeros((h, w), dtype=bool)
     # Clip to a generous margin so partial visibility still yields a usable ROI.
     xs = np.clip(pts[:, 0], -w, 2 * w)
     ys = np.clip(pts[:, 1], -h, 2 * h)
@@ -155,6 +163,7 @@ def aabb_mask_from_corners(
     x1 = max(0, min(w, x1 + 1))
     y0 = max(0, min(h - 1, y0))
     y1 = max(0, min(h, y1 + 1))
+    mask = np.zeros((h, w), dtype=bool)
     if x1 <= x0 or y1 <= y0:
         return mask
     mask[y0:y1, x0:x1] = True
@@ -314,3 +323,81 @@ def apply_seed_filter(data_dir: Path, amin: np.ndarray, amax: np.ndarray) -> tup
     if path is None:
         raise BoxConstrainError(f"points3D.txt not found under {data_dir}/sparse")
     return filter_points3d_txt(path, amin, amax)
+
+
+def _link_or_copy_dir(src: Path, dst: Path) -> None:
+    """Prefer a directory junction/symlink; fall back to copytree."""
+    import os
+    import shutil
+    import subprocess
+
+    src = Path(src).resolve()
+    dst = Path(dst)
+    if dst.exists():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if os.name == "nt":
+            # Junction works without admin; symlink often does not.
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(dst), str(src)],
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        else:
+            os.symlink(src, dst, target_is_directory=True)
+    except Exception:  # noqa: BLE001 — fall back to a real copy
+        if dst.exists():
+            if dst.is_symlink() or dst.is_dir():
+                try:
+                    dst.unlink()
+                except OSError:
+                    shutil.rmtree(dst, ignore_errors=True)
+        shutil.copytree(src, dst)
+
+
+def stage_cropped_training_data(
+    source_data_dir: Path,
+    staged_dir: Path,
+    amin: np.ndarray,
+    amax: np.ndarray,
+    *,
+    ensure_txt_sparse=None,
+) -> tuple[Path, int, int]:
+    """Stage ``train/data_cropped`` without mutating ``sfm/undistorted``.
+
+    Copies ``sparse/`` (then optional TXT convert on the copy), filters
+    ``points3D.txt`` only under ``staged_dir``, and junctions/copies ``images/``.
+
+    Returns ``(staged_dir, kept, total)``.
+    """
+    import shutil
+
+    source_data_dir = Path(source_data_dir).resolve()
+    staged_dir = Path(staged_dir)
+    if staged_dir.exists():
+        shutil.rmtree(staged_dir)
+    staged_dir.mkdir(parents=True, exist_ok=True)
+
+    src_sparse = source_data_dir / "sparse"
+    if not src_sparse.is_dir():
+        raise BoxConstrainError(f"missing sparse under {source_data_dir}")
+    shutil.copytree(src_sparse, staged_dir / "sparse")
+
+    src_images = source_data_dir / "images"
+    if src_images.is_dir():
+        _link_or_copy_dir(src_images, staged_dir / "images")
+
+    # Also stage any existing images_{factor} folders as junctions/copies.
+    for child in source_data_dir.iterdir():
+        if child.is_dir() and child.name.startswith("images_"):
+            _link_or_copy_dir(child, staged_dir / child.name)
+
+    if ensure_txt_sparse is not None:
+        ensure_txt_sparse(staged_dir)
+
+    kept, total = apply_seed_filter(staged_dir, amin, amax)
+    return staged_dir, kept, total

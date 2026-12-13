@@ -565,25 +565,48 @@ def _popen_trainer(argv: list[str], *, cwd: str, env: dict[str, str]) -> Any:
     )
 
 
-def prepare_crop_aabb(config: dict[str, Any]) -> tuple[list[float], list[float]] | None:
-    """Apply seed-point AABB filter when ``crop_aabb`` is set; return flat min/max."""
-    from box_constrain import apply_seed_filter, parse_crop_aabb
+def prepare_crop_training_dir(
+    config: dict[str, Any],
+    *,
+    data_factor: int,
+) -> tuple[Path, list[float], list[float]] | None:
+    """Stage ``train/data_cropped`` for box train; never mutate ``sfm/undistorted``.
+
+    Returns ``(train_data_dir, amin, amax)`` when ``crop_aabb`` is set, else None.
+    """
+    from box_constrain import parse_crop_aabb, stage_cropped_training_data
 
     crop = parse_crop_aabb(config)
     if crop is None:
         return None
     amin, amax = crop
-    data_dir = Path(config["data_dir"]).expanduser().resolve()
-    if (data_dir / "sparse").exists():
-        kept, total = apply_seed_filter(data_dir, amin, amax)
+    source = Path(config["data_dir"]).expanduser().resolve()
+    output_dir = Path(config["output_dir"]).expanduser().resolve()
+    staged = output_dir / "data_cropped"
+
+    if (source / "sparse").exists() or (source / "images").exists():
+        _, kept, total = stage_cropped_training_data(
+            source,
+            staged,
+            amin,
+            amax,
+            ensure_txt_sparse=ensure_colmap_txt_sparse,
+        )
+        ensure_downsampled_images(staged, data_factor)
         emit(
             {
                 "type": "log",
                 "level": "info",
-                "message": f"crop AABB seed filter kept {kept}/{total} points3D",
+                "message": (
+                    f"staged crop data at {staged} "
+                    f"(seed filter kept {kept}/{total} points3D; source untouched)"
+                ),
             }
         )
-    return amin.tolist(), amax.tolist()
+        return staged, amin.tolist(), amax.tolist()
+
+    # Stub paths (unit tests / dry-run without materialized SfM): keep source dir.
+    return source, amin.tolist(), amax.tolist()
 
 
 def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = None) -> list[str]:
@@ -598,12 +621,16 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
     sub = strategy_subcommand(settings)
     upstream = (trainer if trainer is not None else find_simple_trainer()).expanduser().resolve()
 
-    # Skip prep when data_dir is a stub (unit tests) or not yet materialized.
     crop_mm: tuple[list[float], list[float]] | None = None
-    if (data_dir / "sparse").exists() or (data_dir / "images").exists():
+    train_data_dir = data_dir
+    staged = prepare_crop_training_dir(config, data_factor=data_factor)
+    if staged is not None:
+        train_data_dir, amin, amax = staged
+        crop_mm = (amin, amax)
+    elif (data_dir / "sparse").exists() or (data_dir / "images").exists():
+        # Non-crop train may convert sparse TXT / downsample in place.
         ensure_colmap_txt_sparse(data_dir)
         ensure_downsampled_images(data_dir, data_factor)
-        crop_mm = prepare_crop_aabb(config)
 
     # Box-constrained path: run our wrapper (masks + periodic prune) instead of
     # mutating the upstream simple_trainer checkout.
@@ -628,7 +655,7 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
         "--data_factor",
         str(data_factor),
         "--data_dir",
-        str(data_dir),
+        str(train_data_dir),
         "--result_dir",
         str(output_dir),
         "--max_steps",
@@ -651,6 +678,28 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
     if crop_mm is not None:
         argv.append("--no-normalize-world-space")
     return argv
+
+
+def configure_train_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Ensure Windows JIT/temp dirs live under ``D:\\_CursorProjects``."""
+    out = dict(os.environ if env is None else env)
+    out.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
+    out.setdefault("PYTHONUTF8", "1")
+    out.setdefault("PYTHONIOENCODING", "utf-8")
+    if os.name == "nt":
+        d_root = Path(r"D:\_CursorProjects")
+        d_root.mkdir(parents=True, exist_ok=True)
+        torch_ext = d_root / "torch_extensions"
+        torch_ext.mkdir(parents=True, exist_ok=True)
+        out["TORCH_EXTENSIONS_DIR"] = str(torch_ext)
+        d_tmp = d_root / "tmp"
+        d_tmp.mkdir(parents=True, exist_ok=True)
+        # Force TEMP/TMP onto D: when unset or still pointing at a C: profile temp.
+        for key in ("TEMP", "TMP"):
+            cur = (out.get(key) or "").strip()
+            if not cur or cur.upper().startswith("C:"):
+                out[key] = str(d_tmp)
+    return out
 
 
 def real_train(config: dict[str, Any]) -> Path:
@@ -696,17 +745,7 @@ def real_train(config: dict[str, Any]) -> Path:
         }
     )
 
-    env = os.environ.copy()
-    env.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
-    env.setdefault("PYTHONUTF8", "1")
-    env.setdefault("PYTHONIOENCODING", "utf-8")
-    # Prefer an existing TEMP; fall back to D:\_CursorProjects\tmp on this host.
-    if not env.get("TEMP"):
-        d_tmp = Path(r"D:\_CursorProjects\tmp")
-        if d_tmp.is_dir() or True:
-            d_tmp.mkdir(parents=True, exist_ok=True)
-            env["TEMP"] = str(d_tmp)
-            env["TMP"] = str(d_tmp)
+    env = configure_train_env(os.environ.copy())
     # simple_trainer imports `datasets.*` relative to the examples/ directory.
     # When argv[0] is box_trainer, cwd stays examples/; box_trainer is resolved by path.
     examples_dir = trainer.parent.resolve()
