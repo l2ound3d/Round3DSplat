@@ -761,7 +761,9 @@ impl eframe::App for Round3DSplatApp {
 
                 if self.progress.is_running() || self.pipeline_rx.is_some() || self.export_busy {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                } else if response.hovered()
+                } else if self.smoke_exit
+                    || self.smoke_screenshot.is_some()
+                    || response.hovered()
                     || self.ply_loading
                     || self.scene.is_some()
                     || matches!(
@@ -769,6 +771,7 @@ impl eframe::App for Round3DSplatApp {
                         GizmoDrag::Face { .. } | GizmoDrag::Ring { .. } | GizmoDrag::Move { .. }
                     )
                 {
+                    // Smoke must keep ticking even with an empty unhovered viewport.
                     ctx.request_repaint();
                 }
 
