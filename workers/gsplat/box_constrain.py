@@ -45,8 +45,8 @@ SEED_DILATE_FACTOR = 3.0
 # Photometric / composite OBB shrink about center (seeds/export keep full crop).
 # Mid of 0.85–0.9 — pulls wall-edge pixels out of the loss ROI.
 PHOTO_OBB_INSET = 0.88
-# Opacity floor — mild translucent floater cut (not a subject strip).
-DEFAULT_EXPORT_MIN_OPACITY = 0.03
+# Opacity floor for isolated export (Option 1: train uncropped, prune at export).
+DEFAULT_EXPORT_MIN_OPACITY = 0.005
 
 
 class BoxConstrainError(RuntimeError):

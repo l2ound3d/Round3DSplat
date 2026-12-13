@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Minimal box-constrained wrapper around gsplat ``simple_trainer.py``.
+"""gsplat ``simple_trainer`` wrapper: live preview + optional legacy box patches.
 
 Does **not** mutate the upstream gsplat checkout/venv. Patches at runtime on the
 imported ``simple_trainer`` module (same object the CLI runs), then invokes that
 module's entrypoint — **no** ``runpy`` re-exec (which would load a fresh
 unpatched ``Runner``).
 
-Invocation mirrors simple_trainer argv; crop comes from
-``ROUND3DSPLAT_CROP_OBB=cx,cy,cz,sx,sy,sz,yaw,pitch,roll`` (preferred) or
-legacy ``ROUND3DSPLAT_CROP_AABB=minx,miny,minz,maxx,maxy,maxz``.
+Option 1 (default): train uncropped; ``ROUND3DSPLAT_CROP_OBB`` is unset by the
+worker. Mid-train prune / photometric composite stay OFF unless explicitly
+re-armed via env. Live preview filters via ``ROUND3DSPLAT_CROP_OBB_WORLD`` after
+unnormalize. Isolation is export-only (unnormalize + OBB/extent/opacity prune).
 """
 
 from __future__ import annotations
@@ -206,11 +207,11 @@ def install_patches(
     st: ModuleType,
     amin: list[float] | None = None,
     amax: list[float] | None = None,
-    prune_every: int = 500,
+    prune_every: int = 0,
     *,
     crop: CropBox | None = None,
     apply_image_masks: bool = False,
-    composite_outside_bg: bool = True,
+    composite_outside_bg: bool = False,
     bg_rgb: tuple[float, float, float] = (0.0, 0.0, 0.0),
     feather_px: float = 8.0,
     photo_inset: float = 0.88,
@@ -219,13 +220,10 @@ def install_patches(
     clamp_scales: bool = False,
     prune_sheets: bool = False,
 ) -> Callable[[], None]:
-    """Patch ``Runner.train`` (dilated opacity prune + in-box photometric GT).
+    """Patch ``Runner.train`` (optional dilated prune + photometric GT).
 
-    Default composites train GT **outside** a **shrunk** projected OBB silhouette
-    (convex hull of corners, not AABB) to a fixed background — wall-edge pixels
-    fall out of the loss ROI so in-box Gaussians stop earning reward for curtain
-    sheets. Seeds still use ~3× dilated full crop; export stays e1 on full crop.
-    Val split is left untouched.
+    Defaults are OFF (Option 1: export-only isolation). Legacy mid-train levers
+    remain available via env / explicit kwargs for experiments only.
 
     Returns an uninstall callable for tests.
     """
@@ -621,7 +619,8 @@ def main(argv: list[str] | None = None) -> int:
 
     st = load_simple_trainer(trainer_path)
     crop = _parse_obb_env()
-    prune_every = int(os.environ.get("ROUND3DSPLAT_BOX_PRUNE_EVERY", "500") or "500")
+    # Option 1 defaults: no mid-train prune / composite (export-only isolation).
+    prune_every = int(os.environ.get("ROUND3DSPLAT_BOX_PRUNE_EVERY", "0") or "0")
 
     def _env_flag(name: str, default: bool) -> bool:
         raw = (os.environ.get(name) or "").strip().lower()
@@ -631,7 +630,7 @@ def main(argv: list[str] | None = None) -> int:
 
     clamp_scales = _env_flag("ROUND3DSPLAT_BOX_CLAMP_SCALES", False)
     prune_sheets = _env_flag("ROUND3DSPLAT_BOX_PRUNE_SHEETS", False)
-    composite_bg = _env_flag("ROUND3DSPLAT_BOX_COMPOSITE_BG", True)
+    composite_bg = _env_flag("ROUND3DSPLAT_BOX_COMPOSITE_BG", False)
     feather_raw = (os.environ.get("ROUND3DSPLAT_BOX_COMPOSITE_FEATHER") or "8").strip()
     try:
         feather_px = float(feather_raw)

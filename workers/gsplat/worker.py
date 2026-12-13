@@ -642,56 +642,53 @@ def prepare_crop_training_dir(
     *,
     data_factor: int,
 ):
-    """Stage ``train/data_cropped`` for box train; never mutate ``sfm/undistorted``.
+    """Resolve crop for **export-only** isolation; train always uses full scene.
 
-    Returns ``(train_data_dir, CropBox)`` when ``crop_obb`` / ``crop_aabb`` is set,
-    else None.
+    When ``crop_obb`` / ``crop_aabb`` is set, returns ``(source_data_dir, CropBox)``
+    after ensuring COLMAP TXT + downsampled images on the **uncropped** source.
+    Does **not** seed-filter or stage ``data_cropped`` — mid-train Gaussians stay
+    free outside the OBB; isolation happens at export (unnormalize + extent prune).
+
+    Returns None when no crop is configured.
     """
-    from box_constrain import parse_crop_box, stage_cropped_training_data
+    from box_constrain import parse_crop_box
 
     crop = parse_crop_box(config)
     if crop is None:
         return None
     source = Path(config["data_dir"]).expanduser().resolve()
-    output_dir = Path(config["output_dir"]).expanduser().resolve()
-    staged = output_dir / "data_cropped"
-    emit_progress(message="Preparing cropped dataset…")
+    emit_progress(message="Crop enabled — train uncropped; isolate at export…")
 
     if (source / "sparse").exists() or (source / "images").exists():
-        _, kept, total = stage_cropped_training_data(
-            source,
-            staged,
-            crop=crop,
-            ensure_txt_sparse=ensure_colmap_txt_sparse,
-        )
-        ensure_downsampled_images(staged, data_factor)
+        ensure_colmap_txt_sparse(source)
+        ensure_downsampled_images(source, data_factor)
         emit(
             {
                 "type": "log",
                 "level": "info",
                 "message": (
-                    f"staged crop data at {staged} "
-                    f"(seed filter kept {kept}/{total} points3D; source untouched)"
+                    f"train on full scene {source} (export-only OBB isolation; "
+                    "no mid-train seed/photometric crop)"
                 ),
             }
         )
-        return staged, crop
+        return source, crop
 
     # Stub paths (unit tests / dry-run without materialized SfM): keep source dir.
     return source, crop
 
 
-def _set_crop_env(crop_box) -> None:
-    """Publish crop OBB (+ AABB when axis-aligned) for ``box_trainer``."""
-    os.environ["ROUND3DSPLAT_CROP_OBB"] = ",".join(str(x) for x in crop_box.to_flat9())
-    aligned = crop_box.rotation_deg
-    if float(max(abs(float(x)) for x in aligned)) < 1e-6:
-        half = crop_box.size * 0.5
-        amin = (crop_box.center - half).tolist()
-        amax = (crop_box.center + half).tolist()
-        os.environ["ROUND3DSPLAT_CROP_AABB"] = ",".join(str(x) for x in [*amin, *amax])
-    else:
-        os.environ.pop("ROUND3DSPLAT_CROP_AABB", None)
+def _set_crop_env_world(crop_box) -> None:
+    """Publish **world-frame** crop OBB for live-preview filter + export stash.
+
+    Does **not** set ``ROUND3DSPLAT_CROP_OBB`` (that env armed mid-train prune /
+    photometric composite). Preview reads ``ROUND3DSPLAT_CROP_OBB_WORLD`` after
+    unnormalizing snapshots into SfM/world.
+    """
+    flat = ",".join(str(x) for x in crop_box.to_flat9())
+    os.environ["ROUND3DSPLAT_CROP_OBB_WORLD"] = flat
+    os.environ.pop("ROUND3DSPLAT_CROP_OBB", None)
+    os.environ.pop("ROUND3DSPLAT_CROP_AABB", None)
 
 
 
@@ -746,10 +743,7 @@ def _runtime_cache_root() -> Path:
 
 def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = None) -> list[str]:
     """Build argv after the Python interpreter for gsplat simple_trainer.py."""
-    from box_constrain import (
-        compute_normalize_transform_for_data_dir,
-        transform_obb,
-    )
+    from box_constrain import compute_normalize_transform_for_data_dir
 
     settings = config.get("settings") or {}
     data_dir = Path(config["data_dir"]).expanduser().resolve()
@@ -763,12 +757,12 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
     test_every_env = (os.environ.get("ROUND3DSPLAT_TEST_EVERY") or "").strip()
 
     crop_box_world = None
-    crop_box_train = None
     normalize_t = None
     no_normalize = _want_no_normalize(settings)
     train_data_dir = data_dir
     staged = prepare_crop_training_dir(config, data_factor=data_factor)
     if staged is not None:
+        # Crop set → still train on full scene; crop is export/preview only.
         train_data_dir, crop_box_world = staged
     elif (data_dir / "sparse").exists() or (data_dir / "images").exists():
         # Non-crop train may convert sparse TXT / downsample in place.
@@ -786,30 +780,28 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
 
     refine_stop = int(0.8 * max_steps)
 
-    # Keep --normalize-world-space ON even for crop-box trains (Fountain: disabling
-    # it cost ~5.6 dB / +48% wall). Transform the user world-space OBB into the
-    # gsplat normalized frame so prune / export stay consistent.
+    # Keep --normalize-world-space ON (Fountain: disabling it cost ~5.6 dB).
+    # Save T so export / live preview can unnormalize into SfM/world (crop OBB frame).
     if crop_box_world is not None and not no_normalize:
         try:
             examples_dir = upstream.parent.resolve()
             if str(examples_dir) not in sys.path:
                 sys.path.insert(0, str(examples_dir))
             normalize_t = compute_normalize_transform_for_data_dir(train_data_dir)
-            crop_box_train = transform_obb(crop_box_world, normalize_t)
             np_path = output_dir / "normalize_transform.npy"
             output_dir.mkdir(parents=True, exist_ok=True)
             import numpy as np
 
             np.save(str(np_path), normalize_t)
-            # Live preview reads this to inverse-map SH-0 snapshots to world.
             os.environ["ROUND3DSPLAT_NORMALIZE_TRANSFORM"] = str(np_path)
             emit(
                 {
                     "type": "log",
                     "level": "info",
                     "message": (
-                        "normalize-world-space ON; mapped crop OBB into gsplat frame "
-                        f"(saved {np_path.name}); refine_stop_iter={refine_stop}"
+                        "normalize-world-space ON; train uncropped; "
+                        f"saved {np_path.name} for export/preview unnormalize; "
+                        f"refine_stop_iter={refine_stop}"
                     ),
                 }
             )
@@ -821,7 +813,6 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
                 "--no-normalize-world-space (world-frame crop)."
             ) from exc
     elif crop_box_world is not None and no_normalize:
-        crop_box_train = crop_box_world
         normalize_t = None
         os.environ.pop("ROUND3DSPLAT_NORMALIZE_TRANSFORM", None)
         emit(
@@ -830,22 +821,22 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
                 "level": "warning",
                 "message": (
                     "normalize-world-space OFF (--no-normalize-world-space); "
-                    "using world-frame crop OBB"
+                    "export/preview use world-frame crop OBB"
                 ),
             }
         )
     else:
         os.environ.pop("ROUND3DSPLAT_NORMALIZE_TRANSFORM", None)
+        os.environ.pop("ROUND3DSPLAT_CROP_OBB_WORLD", None)
 
-    # Box-constrained path: run our wrapper (masks + periodic prune) instead of
-    # mutating the upstream simple_trainer checkout. Live preview also needs the
-    # wrapper so SH-0 snapshots can hook Runner.train without patching upstream.
+    # box_trainer wrapper: live preview hooks + optional legacy isolation envs.
+    # Mid-train OBB prune/composite stay OFF by default (export-only isolation).
     live_preview = bool(config.get("live_preview", True))
-    if crop_box_train is not None or live_preview:
+    if crop_box_world is not None or live_preview:
         script = _box_trainer_script()
         os.environ["GSPLAT_SIMPLE_TRAINER"] = str(upstream)
-        if crop_box_train is not None:
-            _set_crop_env(crop_box_train)
+        if crop_box_world is not None:
+            _set_crop_env_world(crop_box_world)
     else:
         script = upstream
 

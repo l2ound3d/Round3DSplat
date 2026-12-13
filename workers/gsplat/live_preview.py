@@ -203,6 +203,60 @@ def _unnormalize_tensors_if_needed(means, scales, quats, result_dir=None):
     return means_t, scales_t, quats_t
 
 
+def _parse_crop_obb_world():
+    """Parse ``ROUND3DSPLAT_CROP_OBB_WORLD`` (SfM/world frame) if set."""
+    raw = (os.environ.get("ROUND3DSPLAT_CROP_OBB_WORLD") or "").strip()
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if len(parts) != 9:
+        return None
+    try:
+        import numpy as np
+        from box_constrain import CropBox
+
+        vals = [float(x) for x in parts]
+        return CropBox(
+            center=np.asarray(vals[:3], dtype=np.float32),
+            size=np.abs(np.asarray(vals[3:6], dtype=np.float32)),
+            rotation_deg=np.asarray(vals[6:9], dtype=np.float32),
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _filter_tensors_to_world_obb(means, scales, quats, opacities, sh0, shN):
+    """Keep only Gaussians whose means lie inside the world-frame crop OBB.
+
+    Preview aligns with the crop box after unnormalize. Returns the filtered
+    tensors unchanged when no world crop env is set or the keep mask is empty
+    (avoid writing an empty PLY mid-train).
+    """
+    import torch
+
+    crop = _parse_crop_obb_world()
+    if crop is None:
+        return means, scales, quats, opacities, sh0, shN
+    try:
+        from box_constrain import point_in_obb
+    except Exception:  # noqa: BLE001
+        return means, scales, quats, opacities, sh0, shN
+
+    means_np = means.detach().float().cpu().numpy()
+    keep = point_in_obb(means_np, crop)
+    if keep is None or not bool(keep.any()):
+        return means, scales, quats, opacities, sh0, shN
+    idx = torch.as_tensor(keep, device=means.device, dtype=torch.bool)
+    return (
+        means[idx],
+        scales[idx],
+        quats[idx],
+        opacities[idx],
+        sh0[idx],
+        shN[idx],
+    )
+
+
 class LivePreviewTracker:
     """Stateful cadence + optional SH-0 export during training."""
 
@@ -253,6 +307,8 @@ class LivePreviewTracker:
 
         When world-space normalize is active, apply ``inv(T)`` to pos / log-scale /
         quat so the live PLY sits in SfM/world (same frame as the crop OBB).
+        When ``ROUND3DSPLAT_CROP_OBB_WORLD`` is set, filter to that OBB so the
+        preview matches export-isolated crop framing.
         """
         import torch
         from gsplat import export_splats
@@ -282,8 +338,11 @@ class LivePreviewTracker:
         means_e, scales_e, quats_e = _unnormalize_tensors_if_needed(
             means, scales, quats, getattr(cfg, "result_dir", None)
         )
-
         shN = torch.empty([sh0.shape[0], 0, 3], device=sh0.device)
+        means_e, scales_e, quats_e, opacities, sh0, shN = _filter_tensors_to_world_obb(
+            means_e, scales_e, quats_e, opacities, sh0, shN
+        )
+
         tmp = self.path.with_name(self.path.name + f".{os.getpid()}.{step}.tmp")
         try:
             export_splats(

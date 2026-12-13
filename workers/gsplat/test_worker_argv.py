@@ -198,23 +198,23 @@ class BuildArgvTests(unittest.TestCase):
                     os.environ.get("GSPLAT_SIMPLE_TRAINER"),
                     str(trainer.resolve()),
                 )
-                self.assertIn("ROUND3DSPLAT_CROP_OBB", os.environ)
-                self.assertIn("ROUND3DSPLAT_CROP_AABB", os.environ)
+                # Option 1: world crop for preview/export only — no mid-train OBB env.
+                self.assertIn("ROUND3DSPLAT_CROP_OBB_WORLD", os.environ)
+                self.assertNotIn("ROUND3DSPLAT_CROP_OBB", os.environ)
+                self.assertNotIn("ROUND3DSPLAT_CROP_AABB", os.environ)
             self.assertTrue(argv[0].endswith("box_trainer.py"))
-            # M15: keep normalize-world-space ON; OBB is mapped into gsplat frame.
+            # M15: keep normalize-world-space ON; train uncropped; isolate at export.
             self.assertNotIn("--no-normalize-world-space", argv)
             self.assertEqual(argv[argv.index("--test_every") + 1], "10000")
             # Default _config max_steps=30_000 → refine_stop = int(0.8 * 30000) = 24000.
             self.assertEqual(argv[argv.index("--strategy.refine-stop-iter") + 1], "24000")
             self.assertTrue((out / "normalize_transform.npy").is_file())
-            staged = out / "data_cropped"
             train_data = Path(argv[argv.index("--data_dir") + 1])
-            self.assertEqual(train_data, staged.resolve())
+            # Train on full scene — no seed-filtered data_cropped staging.
+            self.assertEqual(train_data, data.resolve())
+            self.assertFalse((out / "data_cropped").exists())
             # Original sfm/undistorted points3D must stay byte-identical.
             self.assertEqual(pts.read_bytes(), original_bytes)
-            staged_pts = staged / "sparse" / "0" / "points3D.txt"
-            self.assertTrue(staged_pts.is_file())
-            self.assertNotIn("10.0", staged_pts.read_text(encoding="utf-8"))
 
     def test_finds_bundled_examples_without_env(self) -> None:
         """Portable / in-tree workers/gsplat/examples/ must win without GSPLAT_SIMPLE_TRAINER."""
