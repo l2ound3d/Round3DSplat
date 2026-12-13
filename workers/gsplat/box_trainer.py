@@ -211,18 +211,18 @@ def install_patches(
     crop: CropBox | None = None,
     apply_image_masks: bool = False,
     seed_dilate: float = 3.0,
-    clamp_scales: bool = True,
+    clamp_scales: bool = False,
     prune_sheets: bool = True,
 ) -> Callable[[], None]:
-    """Patch ``Runner.train`` (dilated opacity prune + in-box sheet control).
+    """Patch ``Runner.train`` (dilated opacity prune + settle sheet control).
 
     Default **does not** inject 2D AABB masks — the old near-plane all-True mask
     forced sky into the box loss and grew giant streaks. Background absorption
     relies on dilated seeds + full-image photometric loss instead.
 
-    Scale clamps + extent sheet opacity-kills stay **on** by default so in-box
-    white-wall curtains cannot grow during densify; ``refine_stop_iter`` settle
-    then locks a sharper fountain body. Export stays extent-aware (no color cull).
+    Scale clamps stay **off** by default (clamping through densify cost ~4 dB and
+    left pink fog on Fountain-P11). Extent sheet opacity-kills run only after
+    ``refine_stop_iter`` settle. Export stays extent-aware (no color cull).
 
     Returns an uninstall callable for tests.
     """
@@ -566,7 +566,7 @@ def main(argv: list[str] | None = None) -> int:
             return default
         return raw not in ("0", "false", "no", "off")
 
-    clamp_scales = _env_flag("ROUND3DSPLAT_BOX_CLAMP_SCALES", True)
+    clamp_scales = _env_flag("ROUND3DSPLAT_BOX_CLAMP_SCALES", False)
     prune_sheets = _env_flag("ROUND3DSPLAT_BOX_PRUNE_SHEETS", True)
     uninstallers: list[Callable[[], None]] = []
     uninstallers.append(install_train_speed_patches(st))
