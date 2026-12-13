@@ -74,7 +74,9 @@ mod tests {
     fn g(pos: Vec3, opacity: f32) -> Gaussian {
         Gaussian {
             position: pos,
-            color: [1.0, 1.0, 1.0],
+            f_dc: crate::rgb_to_sh_dc([1.0, 1.0, 1.0]),
+            sh_rest: [0.0; 45],
+            sh_degree: 0,
             opacity,
             scale: Vec3::splat(0.01),
             rotation: [1.0, 0.0, 0.0, 0.0],

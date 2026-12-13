@@ -515,37 +515,28 @@ impl Round3DSplatApp {
     }
 
     fn ingest_dropped_path(&mut self, path: PathBuf) {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if ext == "ply" {
-            self.load_ply_path(&path);
-            return;
-        }
-        // Dropping a project folder (or any dir with export/point_cloud.ply) auto-loads.
-        if path.is_dir() {
-            let project_ply = path.join("export").join("point_cloud.ply");
-            if project_ply.is_file() {
-                self.project_root = path.display().to_string();
-                self.load_ply_path(&project_ply);
-                self.status = format!("Opened project {}", path.display());
-                return;
+        match classify_dropped_path(&path) {
+            DropIngest::LoadSplat {
+                splat,
+                project_root,
+            } => {
+                if let Some(root) = project_root {
+                    self.project_root = root.display().to_string();
+                    self.status = format!("Opened export {}", root.display());
+                }
+                self.load_ply_path(&splat);
+            }
+            DropIngest::SkipOutput(p) => {
+                self.status = format!(
+                    "Skipped output folder {} — pick the source media instead.",
+                    p.display()
+                );
+            }
+            DropIngest::SetInput(p) => self.set_input_path(p),
+            DropIngest::Ignored(p) => {
+                self.status = format!("Ignored drop: {}", p.display());
             }
         }
-        if splat_media::is_skipped_output_dir(&path) {
-            self.status = format!(
-                "Skipped output folder {} — pick the source media instead.",
-                path.display()
-            );
-            return;
-        }
-        if splat_media::is_video_path(&path) || splat_media::is_image_path(&path) || path.is_dir() {
-            self.set_input_path(path);
-            return;
-        }
-        self.status = format!("Ignored drop: {}", path.display());
     }
 
     fn set_input_path(&mut self, path: PathBuf) {
@@ -3057,4 +3048,152 @@ fn point_segment_dist(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
     let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
     let proj = a + ab * t;
     p.distance(proj)
+}
+
+/// How a drag-and-drop path should be ingested (pure; unit-tested).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DropIngest {
+    LoadSplat {
+        splat: PathBuf,
+        project_root: Option<PathBuf>,
+    },
+    SetInput(PathBuf),
+    SkipOutput(PathBuf),
+    Ignored(PathBuf),
+}
+
+/// Resolve a dropped file/folder without touching COLMAP on image-free export dirs.
+fn classify_dropped_path(path: &Path) -> DropIngest {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "ply" || ext == "spz" {
+        return DropIngest::LoadSplat {
+            splat: path.to_path_buf(),
+            project_root: None,
+        };
+    }
+    if path.is_dir() {
+        // Export folder dropped directly: load the splat, do NOT set_input_path / COLMAP.
+        for name in ["point_cloud.ply", "point_cloud.spz"] {
+            let direct = path.join(name);
+            if direct.is_file() {
+                return DropIngest::LoadSplat {
+                    splat: direct,
+                    project_root: Some(path.to_path_buf()),
+                };
+            }
+        }
+        let project_ply = path.join("export").join("point_cloud.ply");
+        if project_ply.is_file() {
+            return DropIngest::LoadSplat {
+                splat: project_ply,
+                project_root: Some(path.to_path_buf()),
+            };
+        }
+        let project_spz = path.join("export").join("point_cloud.spz");
+        if project_spz.is_file() {
+            return DropIngest::LoadSplat {
+                splat: project_spz,
+                project_root: Some(path.to_path_buf()),
+            };
+        }
+    }
+    if splat_media::is_skipped_output_dir(path) {
+        return DropIngest::SkipOutput(path.to_path_buf());
+    }
+    if splat_media::is_video_path(path) || splat_media::is_image_path(path) || path.is_dir() {
+        return DropIngest::SetInput(path.to_path_buf());
+    }
+    DropIngest::Ignored(path.to_path_buf())
+}
+
+#[cfg(test)]
+mod drop_ingest_tests {
+    use super::*;
+    use std::fs;
+
+    fn test_tmp_root() -> PathBuf {
+        if let Ok(raw) = std::env::var("ROUND3DSPLAT_TEST_TMP") {
+            let p = PathBuf::from(raw);
+            let _ = fs::create_dir_all(&p);
+            return p;
+        }
+        if let Ok(cargo) = std::env::var("CARGO_TARGET_DIR") {
+            let p = PathBuf::from(cargo).join("test-tmp");
+            let _ = fs::create_dir_all(&p);
+            return p;
+        }
+        let p = PathBuf::from(r"D:\_CursorProjects\tmp").join("test-tmp");
+        let _ = fs::create_dir_all(&p);
+        p
+    }
+
+    fn test_temp_dir(label: &str) -> PathBuf {
+        let dir = test_tmp_root().join(format!(
+            "r3d-drop-{}-{}-{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn dropping_export_dir_with_point_cloud_loads_splat_not_colmap() {
+        let dir = test_temp_dir("export-ply");
+        let ply = dir.join("point_cloud.ply");
+        fs::write(&ply, b"ply\n").unwrap();
+        // Image-free export folder — must NOT become SetInput (COLMAP).
+        match classify_dropped_path(&dir) {
+            DropIngest::LoadSplat {
+                splat,
+                project_root,
+            } => {
+                assert_eq!(splat, ply);
+                assert_eq!(project_root.as_deref(), Some(dir.as_path()));
+            }
+            other => panic!("expected LoadSplat, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropping_export_dir_with_point_cloud_spz_loads_splat() {
+        let dir = test_temp_dir("export-spz");
+        let spz = dir.join("point_cloud.spz");
+        fs::write(&spz, b"NGSP").unwrap();
+        match classify_dropped_path(&dir) {
+            DropIngest::LoadSplat { splat, .. } => assert_eq!(splat, spz),
+            other => panic!("expected LoadSplat, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropping_project_root_with_export_subfolder_still_loads() {
+        let root = test_temp_dir("project");
+        let export = root.join("export");
+        fs::create_dir_all(&export).unwrap();
+        let ply = export.join("point_cloud.ply");
+        fs::write(&ply, b"ply\n").unwrap();
+        match classify_dropped_path(&root) {
+            DropIngest::LoadSplat {
+                splat,
+                project_root,
+            } => {
+                assert_eq!(splat, ply);
+                assert_eq!(project_root.as_deref(), Some(root.as_path()));
+            }
+            other => panic!("expected LoadSplat, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 }

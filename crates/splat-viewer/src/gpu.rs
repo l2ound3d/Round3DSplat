@@ -2,9 +2,11 @@
 //!
 //! Splats live in a storage buffer uploaded once; orbit only rewrites a `u32`
 //! index buffer used as `splats[indices[instance_index]]` in the vertex shader.
-//! Live AABB / max-scale cull happens when rebuilding that index buffer.
+//! Crop cull rebuilds a cached kept-index list; depth sort runs on a background
+//! thread (draw previous order until the new sort swaps in).
 
-use crate::sort::sort_indices_back_to_front_filtered;
+use crate::sh::pack_sh_rest_f16;
+use crate::sort::{AsyncDepthSorter, MIN_DRAW_OPACITY};
 use crate::{OrbitCamera, SplatScene, ViewQuality};
 use eframe::egui_wgpu::{self, wgpu};
 use egui::{PaintCallbackInfo, Rect};
@@ -19,10 +21,13 @@ struct GpuGaussian {
     position: [f32; 3],
     opacity: f32,
     scale: [f32; 3],
-    _pad0: f32,
+    /// `0` = SH-0 only; `3` = evaluate degree-3 in the vertex shader.
+    sh_degree: u32,
     rotation: [f32; 4],
-    color: [f32; 3],
+    f_dc: [f32; 3],
     _pad1: f32,
+    /// 45× f16 SH rest packed as 24× `u32` (48 halfs; trailing unused).
+    sh_rest_f16: [u32; 24],
 }
 
 #[repr(C)]
@@ -32,6 +37,8 @@ struct Uniforms {
     view: [[f32; 4]; 4],
     /// focal_x, focal_y, width, height
     viewport: [f32; 4],
+    /// Camera eye xyz; w unused.
+    camera_pos: [f32; 4],
 }
 
 #[repr(C)]
@@ -74,12 +81,17 @@ struct GpuResources {
     positions: Vec<[f32; 3]>,
     /// Linear scales matching `positions` (for max-scale cull).
     scales: Vec<[f32; 3]>,
-    /// Last uploaded draw order.
+    /// Last uploaded draw order (double-buffered vs. in-flight sort).
     indices: Vec<u32>,
+    /// Crop-filtered index list; recomputed only when [`CropFilter`] changes.
+    kept_indices: Arc<Vec<u32>>,
+    positions_arc: Arc<Vec<[f32; 3]>>,
     last_eye: Vec3,
     splats_dirty: bool,
-    /// Last crop/scale filter applied to the index buffer (skip re-sort when unchanged).
+    /// Last crop/scale filter applied to the kept-index cache.
     last_filter: Option<CropFilter>,
+    /// Generation of the most recently submitted background sort.
+    pending_sort_gen: u64,
     /// Studio backdrop (drawn before splats).
     studio_pipeline: wgpu::RenderPipeline,
     studio_uniform_buf: wgpu::Buffer,
@@ -97,6 +109,7 @@ pub struct ViewportGpu {
     inner: Mutex<Option<GpuResources>>,
     /// Pending CPU gaussians from `upload_scene` / `clear` (applied in prepare).
     pending: Mutex<Option<Vec<GpuGaussian>>>,
+    sorter: AsyncDepthSorter,
 }
 
 impl ViewportGpu {
@@ -104,6 +117,7 @@ impl ViewportGpu {
         Arc::new(Self {
             inner: Mutex::new(None),
             pending: Mutex::new(None),
+            sorter: AsyncDepthSorter::spawn(),
         })
     }
 
@@ -115,14 +129,18 @@ impl ViewportGpu {
             if i % step != 0 {
                 continue;
             }
+            if g.opacity < MIN_DRAW_OPACITY {
+                continue;
+            }
             data.push(GpuGaussian {
                 position: g.position.to_array(),
                 opacity: g.opacity,
                 scale: (g.scale * boost).to_array(),
-                _pad0: 0.0,
+                sh_degree: u32::from(g.sh_degree),
                 rotation: g.rotation,
-                color: g.color,
+                f_dc: g.f_dc,
                 _pad1: 0.0,
+                sh_rest_f16: pack_sh_rest_f16(&g.sh_rest),
             });
         }
         *self.pending.lock().expect("viewport pending") = Some(data);
@@ -180,28 +198,52 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
             upload_splats(device, queue, res, &data);
             res.splats_dirty = true;
             res.last_eye = Vec3::splat(f32::NAN);
+            res.last_filter = None;
         }
 
         let eye_moved = (res.last_eye - self.eye).length_squared() > 1e-8;
-        // Rebuild when camera moves, scene uploads, crop/scale filter changes, or
-        // when turning cull off (need_uncull). Skip when camera + filter + scene
-        // are unchanged — even if cull is still active.
         let filter_changed = res.last_filter.as_ref() != Some(&self.filter);
-        let cull_live = self.filter.culling_active();
-        let need_uncull = !cull_live && (res.instance_count as usize) != res.positions.len();
-        if res.splats_dirty || eye_moved || filter_changed || need_uncull {
-            let indices = sort_indices_back_to_front_filtered(
-                self.view,
-                &res.positions,
-                Some(&res.scales),
-                Some(&self.filter),
-            );
-            upload_indices(device, queue, res, &indices);
-            res.instance_count = indices.len() as u32;
-            res.indices = indices;
-            res.last_eye = self.eye;
+        // Recompute crop kept-index cache only when the filter (or scene) changes —
+        // never on every camera orbit.
+        if res.splats_dirty || filter_changed {
+            let kept = if self.filter.culling_active() {
+                self.filter.kept_indices(&res.positions, &res.scales)
+            } else {
+                (0..res.positions.len() as u32).collect()
+            };
+            res.kept_indices = Arc::new(kept);
             res.last_filter = Some(self.filter.clone());
+            // Bootstrap draw order with unsorted kept list until the sort lands.
+            if res.indices.as_slice() != res.kept_indices.as_slice() {
+                let kept = res.kept_indices.as_ref().clone();
+                upload_indices(device, queue, res, &kept);
+                res.instance_count = kept.len() as u32;
+                res.indices = kept;
+            }
             res.splats_dirty = false;
+            res.pending_sort_gen = self.gpu.sorter.submit(
+                self.view,
+                Arc::clone(&res.positions_arc),
+                Arc::clone(&res.kept_indices),
+            );
+            res.last_eye = self.eye;
+        } else if eye_moved {
+            // Non-blocking: keep drawing the previous order until the worker swaps.
+            res.pending_sort_gen = self.gpu.sorter.submit(
+                self.view,
+                Arc::clone(&res.positions_arc),
+                Arc::clone(&res.kept_indices),
+            );
+            res.last_eye = self.eye;
+        }
+
+        if let Some(done) = self.gpu.sorter.take_ready(1) {
+            // Accept any completed sort; prefer matching/newer generations.
+            if done.generation >= res.pending_sort_gen.saturating_sub(1) {
+                upload_indices(device, queue, res, &done.indices);
+                res.instance_count = done.indices.len() as u32;
+                res.indices = done.indices;
+            }
         }
 
         let uniforms = Uniforms {
@@ -213,6 +255,7 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
                 self.rect.width().max(1.0),
                 self.rect.height().max(1.0),
             ],
+            camera_pos: [self.eye.x, self.eye.y, self.eye.z, 0.0],
         };
         queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         queue.write_buffer(&res.studio_uniform_buf, 0, bytemuck::bytes_of(&self.studio));
@@ -522,9 +565,12 @@ pub fn warm_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, gpu: &V
         positions: Vec::new(),
         scales: Vec::new(),
         indices: Vec::new(),
+        kept_indices: Arc::new(Vec::new()),
+        positions_arc: Arc::new(Vec::new()),
         last_eye: Vec3::splat(f32::NAN),
         splats_dirty: false,
         last_filter: None,
+        pending_sort_gen: 0,
         studio_pipeline,
         studio_uniform_buf,
         studio_bind_group,
@@ -578,6 +624,7 @@ fn upload_splats(
 ) {
     res.positions = data.iter().map(|g| g.position).collect();
     res.scales = data.iter().map(|g| g.scale).collect();
+    res.positions_arc = Arc::new(res.positions.clone());
     res.instance_count = data.len() as u32;
     let bytes = bytemuck::cast_slice(data);
     let need = bytes.len().max(64) as u64;
@@ -881,16 +928,18 @@ struct Uniforms {
     view_proj: mat4x4<f32>,
     view: mat4x4<f32>,
     viewport: vec4<f32>, // fx, fy, width, height
+    camera_pos: vec4<f32>,
 };
 
 struct Gaussian {
     position: vec3<f32>,
     opacity: f32,
     scale: vec3<f32>,
-    _pad0: f32,
+    sh_degree: u32,
     rotation: vec4<f32>,
-    color: vec3<f32>,
+    f_dc: vec3<f32>,
     _pad1: f32,
+    sh_rest_f16: array<u32, 24>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -903,6 +952,25 @@ struct VsOut {
     @location(1) conic: vec3<f32>,
     @location(2) color: vec4<f32>,
 };
+
+const SH_C0: f32 = 0.28209479177387814;
+const SH_C1: f32 = 0.4886025119029199;
+const SH_C2: array<f32, 5> = array<f32, 5>(
+    1.0925484305920792,
+    -1.0925484305920792,
+    0.31539156525252005,
+    -1.0925484305920792,
+    0.5462742152960396,
+);
+const SH_C3: array<f32, 7> = array<f32, 7>(
+    -0.5900435899266435,
+    2.890611442640554,
+    -0.4570457994644658,
+    0.3731763325901154,
+    -0.4570457994644658,
+    1.445305721320277,
+    -0.5900435899266435,
+);
 
 fn quat_to_mat(q: vec4<f32>) -> mat3x3<f32> {
     let w = q.x;
@@ -935,6 +1003,63 @@ fn cov3d_from_trs(scale: vec3<f32>, rot: vec4<f32>) -> mat3x3<f32> {
     return m * transpose(m);
 }
 
+fn sh_rest_at(g: Gaussian, i: u32) -> f32 {
+    let word = g.sh_rest_f16[i / 2u];
+    let pair = unpack2x16float(word);
+    if ((i % 2u) == 0u) {
+        return pair.x;
+    }
+    return pair.y;
+}
+
+fn eval_sh_rgb(g: Gaussian, dir: vec3<f32>) -> vec3<f32> {
+    let x = dir.x;
+    let y = dir.y;
+    let z = dir.z;
+    var rgb = SH_C0 * g.f_dc;
+    if (g.sh_degree == 0u) {
+        return max(rgb + vec3<f32>(0.5), vec3<f32>(0.0));
+    }
+    // Channel-major rest: R[0..14], G[0..14], B[0..14].
+    let r1 = sh_rest_at(g, 0u);
+    let g1 = sh_rest_at(g, 15u);
+    let b1 = sh_rest_at(g, 30u);
+    let r2 = sh_rest_at(g, 1u);
+    let g2 = sh_rest_at(g, 16u);
+    let b2 = sh_rest_at(g, 31u);
+    let r3 = sh_rest_at(g, 2u);
+    let g3 = sh_rest_at(g, 17u);
+    let b3 = sh_rest_at(g, 32u);
+    rgb = rgb - SH_C1 * y * vec3<f32>(r1, g1, b1)
+              + SH_C1 * z * vec3<f32>(r2, g2, b2)
+              - SH_C1 * x * vec3<f32>(r3, g3, b3);
+    if (g.sh_degree >= 2u) {
+        let xx = x * x;
+        let yy = y * y;
+        let zz = z * z;
+        let xy = x * y;
+        let yz = y * z;
+        let xz = x * z;
+        rgb = rgb
+            + SH_C2[0] * xy * vec3<f32>(sh_rest_at(g, 3u), sh_rest_at(g, 18u), sh_rest_at(g, 33u))
+            + SH_C2[1] * yz * vec3<f32>(sh_rest_at(g, 4u), sh_rest_at(g, 19u), sh_rest_at(g, 34u))
+            + SH_C2[2] * (2.0 * zz - xx - yy) * vec3<f32>(sh_rest_at(g, 5u), sh_rest_at(g, 20u), sh_rest_at(g, 35u))
+            + SH_C2[3] * xz * vec3<f32>(sh_rest_at(g, 6u), sh_rest_at(g, 21u), sh_rest_at(g, 36u))
+            + SH_C2[4] * (xx - yy) * vec3<f32>(sh_rest_at(g, 7u), sh_rest_at(g, 22u), sh_rest_at(g, 37u));
+        if (g.sh_degree >= 3u) {
+            rgb = rgb
+                + SH_C3[0] * y * (3.0 * xx - yy) * vec3<f32>(sh_rest_at(g, 8u), sh_rest_at(g, 23u), sh_rest_at(g, 38u))
+                + SH_C3[1] * xy * z * vec3<f32>(sh_rest_at(g, 9u), sh_rest_at(g, 24u), sh_rest_at(g, 39u))
+                + SH_C3[2] * y * (4.0 * zz - xx - yy) * vec3<f32>(sh_rest_at(g, 10u), sh_rest_at(g, 25u), sh_rest_at(g, 40u))
+                + SH_C3[3] * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * vec3<f32>(sh_rest_at(g, 11u), sh_rest_at(g, 26u), sh_rest_at(g, 41u))
+                + SH_C3[4] * x * (4.0 * zz - xx - yy) * vec3<f32>(sh_rest_at(g, 12u), sh_rest_at(g, 27u), sh_rest_at(g, 42u))
+                + SH_C3[5] * z * (xx - yy) * vec3<f32>(sh_rest_at(g, 13u), sh_rest_at(g, 28u), sh_rest_at(g, 43u))
+                + SH_C3[6] * x * (xx - 3.0 * yy) * vec3<f32>(sh_rest_at(g, 14u), sh_rest_at(g, 29u), sh_rest_at(g, 44u));
+        }
+    }
+    return max(rgb + vec3<f32>(0.5), vec3<f32>(0.0));
+}
+
 @vertex
 fn vs_main(
     @builtin(vertex_index) vid: u32,
@@ -949,8 +1074,11 @@ fn vs_main(
     let corner = corners[vid];
     let g = splats[indices[iid]];
 
+    let view_dir = normalize(g.position - u.camera_pos.xyz);
+    let rgb = eval_sh_rgb(g, view_dir);
+
     var out: VsOut;
-    out.color = vec4<f32>(g.color, g.opacity);
+    out.color = vec4<f32>(rgb, g.opacity);
 
     let mean_cam = u.view * vec4<f32>(g.position, 1.0);
     if (mean_cam.z > -0.05) {
@@ -998,7 +1126,7 @@ fn vs_main(
         return out;
     }
     let compensation = sqrt(max(0.0, det_orig / det_blur));
-    out.color = vec4<f32>(g.color, g.opacity * compensation);
+    out.color = vec4<f32>(rgb, g.opacity * compensation);
     let det_inv = 1.0 / det_blur;
     out.conic = vec3<f32>(c * det_inv, -b * det_inv, a * det_inv);
 
@@ -1010,8 +1138,10 @@ fn vs_main(
     let height = max(u.viewport.w, 1.0);
     // Clamp screen-space radius so giant cov never covers the whole frame.
     let max_radius = 0.35 * max(max(width, height), 1.0);
-    let radius1 = min(3.0 * sqrt(lambda1), max_radius);
-    let radius2 = min(3.0 * sqrt(max(lambda2, 0.1)), max_radius);
+    // Opacity-aware quad extent (replaces fixed 3σ): sqrt(2 ln(255 α)), max 3.
+    let extent_sigma = min(3.0, sqrt(2.0 * log(max(255.0 * g.opacity, 1.0001))));
+    let radius1 = min(extent_sigma * sqrt(lambda1), max_radius);
+    let radius2 = min(extent_sigma * sqrt(max(lambda2, 0.1)), max_radius);
 
     var axis1 = vec2<f32>(1.0, 0.0);
     if (abs(b) > 1e-6 || abs(a - lambda1) > 1e-6) {
