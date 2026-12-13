@@ -22,9 +22,14 @@ pub const AXIS_Z: Color32 = Color32::from_rgb(0x0A, 0x84, 0xFF);
 pub const GLASS_FILL: Color32 = Color32::from_rgba_premultiplied(24, 24, 26, 204);
 pub const GLASS_FILL_SOLID: Color32 = Color32::from_rgba_premultiplied(26, 26, 28, 224);
 pub const HAIRLINE: Color32 = Color32::from_rgba_premultiplied(28, 28, 28, 28);
+/// White-opacity neutrals (5 / 8 / 12%) as premultiplied constants.
+pub const WHITE_05: Color32 = Color32::from_rgba_premultiplied(13, 13, 13, 13);
+pub const WHITE_08: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
+pub const WHITE_12: Color32 = Color32::from_rgba_premultiplied(31, 31, 31, 31);
+/// Specular top-edge highlight for lit glass.
+pub const SPECULAR_EDGE: Color32 = Color32::from_rgba_premultiplied(55, 55, 55, 55);
 pub const RADIUS: f32 = 16.0;
 
-pub const STUDIO_TOP: Color32 = Color32::from_rgb(0x2A, 0x2D, 0x33);
 pub const STUDIO_BOTTOM: Color32 = Color32::from_rgb(0x0E, 0x10, 0x13);
 
 pub const FONT_HEADING: f32 = 15.0;
@@ -74,11 +79,12 @@ fn apple_visuals() -> Visuals {
     v.panel_fill = Color32::TRANSPARENT;
     v.extreme_bg_color = Color32::from_rgb(14, 16, 19);
     v.override_text_color = Some(TEXT_PRIMARY);
-    v.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
+    // Neutrals: white @ 5/8/12%. Accent (#0A84FF) reserved for Build / active / focus.
+    v.widgets.noninteractive.bg_fill = WHITE_05;
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SECONDARY);
-    v.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
+    v.widgets.inactive.bg_fill = WHITE_08;
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    v.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
+    v.widgets.hovered.bg_fill = WHITE_12;
     v.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
     v.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(10, 132, 255, 60);
     v.widgets.active.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
@@ -87,18 +93,18 @@ fn apple_visuals() -> Visuals {
     v.selection.stroke = Stroke::new(1.0, ACCENT);
     v.hyperlink_color = ACCENT;
     v.window_corner_radius = CornerRadius::same(RADIUS as u8);
+    // Lighter, wider glass shadows.
     v.window_shadow = Shadow {
-        offset: [0, 8],
-        blur: 24,
+        offset: [0, 14],
+        blur: 40,
         spread: 0,
-        color: Color32::from_black_alpha(120),
+        color: Color32::from_black_alpha(72),
     };
     v.popup_shadow = v.window_shadow;
     v.window_stroke = Stroke::new(1.0, HAIRLINE);
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, HAIRLINE);
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, HAIRLINE);
-    v.widgets.hovered.bg_stroke =
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40));
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, WHITE_12);
     v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
     v
 }
@@ -154,10 +160,10 @@ pub fn glass_frame() -> Frame {
         .stroke(Stroke::new(1.0, HAIRLINE))
         .corner_radius(CornerRadius::same(RADIUS as u8))
         .shadow(Shadow {
-            offset: [0, 10],
-            blur: 28,
+            offset: [0, 16],
+            blur: 44,
             spread: 0,
-            color: Color32::from_black_alpha(110),
+            color: Color32::from_black_alpha(70),
         })
         .inner_margin(Margin::same(12))
 }
@@ -173,12 +179,44 @@ pub fn pill_frame() -> Frame {
         .stroke(Stroke::new(1.0, HAIRLINE))
         .corner_radius(CornerRadius::same(22))
         .shadow(Shadow {
-            offset: [0, 6],
-            blur: 18,
+            offset: [0, 12],
+            blur: 32,
             spread: 0,
-            color: Color32::from_black_alpha(100),
+            color: Color32::from_black_alpha(64),
         })
         .inner_margin(Margin::symmetric(14, 8))
+}
+
+pub fn dock_frame() -> Frame {
+    Frame::new()
+        .fill(GLASS_FILL)
+        .stroke(Stroke::new(1.0, HAIRLINE))
+        .corner_radius(CornerRadius::same(22))
+        .shadow(Shadow {
+            offset: [0, 14],
+            blur: 40,
+            spread: 0,
+            color: Color32::from_black_alpha(68),
+        })
+        .inner_margin(Margin::symmetric(12, 8))
+}
+
+/// Paint 1px specular top edge + soft glass sheen into a rounded rect.
+pub fn paint_lit_glass(painter: &egui::Painter, rect: egui::Rect, radius: f32) {
+    let r = CornerRadius::same(radius as u8);
+    // Soft top sheen band.
+    let sheen_h = (rect.height() * 0.38).clamp(10.0, 28.0);
+    let sheen = egui::Rect::from_min_max(
+        rect.left_top(),
+        egui::pos2(rect.right(), rect.top() + sheen_h),
+    );
+    painter.rect_filled(sheen, r, Color32::from_rgba_unmultiplied(255, 255, 255, 10));
+    // 1px specular top edge.
+    let edge = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + radius * 0.55, rect.top() + 0.5),
+        egui::pos2(rect.right() - radius * 0.55, rect.top() + 1.5),
+    );
+    painter.rect_filled(edge, 0.0, SPECULAR_EDGE);
 }
 
 pub fn accent_button(text: &str) -> egui::Button<'static> {
@@ -205,39 +243,6 @@ pub fn axis_color(axis: usize) -> Color32 {
         0 => AXIS_X,
         1 => AXIS_Y,
         _ => AXIS_Z,
-    }
-}
-
-/// Studio radial backdrop (#2A2D33 → #0E1013).
-pub fn paint_studio_backdrop(painter: &egui::Painter, rect: egui::Rect) {
-    // Vertical gradient approximation via stacked rects + radial vignette.
-    let steps = 32;
-    for i in 0..steps {
-        let t0 = i as f32 / steps as f32;
-        let t1 = (i + 1) as f32 / steps as f32;
-        let y0 = rect.top() + rect.height() * t0;
-        let y1 = rect.top() + rect.height() * t1;
-        let c = lerp_color(STUDIO_TOP, STUDIO_BOTTOM, (t0 + t1) * 0.5);
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(rect.left(), y0),
-                egui::pos2(rect.right(), y1 + 1.0),
-            ),
-            0.0,
-            c,
-        );
-    }
-    // Soft radial darkening toward corners.
-    let center = rect.center();
-    let max_r = rect.width().max(rect.height()) * 0.72;
-    for i in (0..10).rev() {
-        let t = (i + 1) as f32 / 10.0;
-        let r = max_r * t;
-        painter.circle_filled(
-            center,
-            r,
-            Color32::from_rgba_unmultiplied(0, 0, 0, (18.0 * t) as u8),
-        );
     }
 }
 
@@ -301,15 +306,6 @@ pub fn ios_toggle(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Respon
     .inner
 }
 
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    Color32::from_rgb(
-        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t) as u8,
-        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t) as u8,
-        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t) as u8,
-    )
-}
-
 /// Screen-space AA line as a thin quad (plus egui stroke feather).
 pub fn paint_aa_segment(
     painter: &egui::Painter,
@@ -330,4 +326,178 @@ pub fn paint_aa_segment(
         color,
         Stroke::new(1.0, color.linear_multiply(0.35)),
     ));
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum DockIcon {
+    Resize,
+    Rotate,
+    Move,
+    Autofit,
+}
+
+/// 16×16 vector dock icons (stroke only).
+pub fn paint_dock_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    icon: DockIcon,
+    color: Color32,
+) {
+    let s = Stroke::new(1.4, color);
+    let c = center;
+    match icon {
+        DockIcon::Resize => {
+            // Corner brackets.
+            let o = 6.0;
+            let a = 3.0;
+            paint_aa_segment(
+                painter,
+                c + egui::vec2(-o, -o + a),
+                c + egui::vec2(-o, -o),
+                1.4,
+                color,
+            );
+            paint_aa_segment(
+                painter,
+                c + egui::vec2(-o, -o),
+                c + egui::vec2(-o + a, -o),
+                1.4,
+                color,
+            );
+            paint_aa_segment(
+                painter,
+                c + egui::vec2(o - a, -o),
+                c + egui::vec2(o, -o),
+                1.4,
+                color,
+            );
+            paint_aa_segment(
+                painter,
+                c + egui::vec2(o, -o),
+                c + egui::vec2(o, -o + a),
+                1.4,
+                color,
+            );
+            paint_aa_segment(
+                painter,
+                c + egui::vec2(-o, o - a),
+                c + egui::vec2(-o, o),
+                1.4,
+                color,
+            );
+            paint_aa_segment(
+                painter,
+                c + egui::vec2(-o, o),
+                c + egui::vec2(-o + a, o),
+                1.4,
+                color,
+            );
+            paint_aa_segment(
+                painter,
+                c + egui::vec2(o - a, o),
+                c + egui::vec2(o, o),
+                1.4,
+                color,
+            );
+            paint_aa_segment(
+                painter,
+                c + egui::vec2(o, o - a),
+                c + egui::vec2(o, o),
+                1.4,
+                color,
+            );
+        }
+        DockIcon::Rotate => {
+            painter.circle_stroke(c, 5.5, s);
+            paint_aa_segment(
+                painter,
+                c + egui::vec2(5.5, -1.0),
+                c + egui::vec2(8.0, -3.5),
+                1.4,
+                color,
+            );
+            paint_aa_segment(
+                painter,
+                c + egui::vec2(5.5, -1.0),
+                c + egui::vec2(3.0, -3.5),
+                1.4,
+                color,
+            );
+        }
+        DockIcon::Move => {
+            paint_aa_segment(
+                painter,
+                c + egui::vec2(0.0, -7.0),
+                c + egui::vec2(0.0, 7.0),
+                1.4,
+                color,
+            );
+            paint_aa_segment(
+                painter,
+                c + egui::vec2(-7.0, 0.0),
+                c + egui::vec2(7.0, 0.0),
+                1.4,
+                color,
+            );
+            paint_aa_segment(
+                painter,
+                c + egui::vec2(0.0, -7.0),
+                c + egui::vec2(-2.2, -4.5),
+                1.4,
+                color,
+            );
+            paint_aa_segment(
+                painter,
+                c + egui::vec2(0.0, -7.0),
+                c + egui::vec2(2.2, -4.5),
+                1.4,
+                color,
+            );
+            paint_aa_segment(
+                painter,
+                c + egui::vec2(0.0, 7.0),
+                c + egui::vec2(-2.2, 4.5),
+                1.4,
+                color,
+            );
+            paint_aa_segment(
+                painter,
+                c + egui::vec2(0.0, 7.0),
+                c + egui::vec2(2.2, 4.5),
+                1.4,
+                color,
+            );
+        }
+        DockIcon::Autofit => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(c, egui::vec2(11.0, 11.0)),
+                2.0,
+                s,
+                egui::StrokeKind::Outside,
+            );
+            painter.rect_stroke(
+                egui::Rect::from_center_size(c, egui::vec2(5.5, 5.5)),
+                1.0,
+                Stroke::new(1.2, color),
+                egui::StrokeKind::Outside,
+            );
+        }
+    }
+}
+
+/// Small media / drop glyph for the empty-state card.
+pub fn paint_drop_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let s = Stroke::new(1.5, color);
+    let top = center + egui::vec2(0.0, -10.0);
+    let mid = center + egui::vec2(0.0, 2.0);
+    paint_aa_segment(painter, top, mid, 1.6, color);
+    paint_aa_segment(painter, mid + egui::vec2(-5.0, -5.0), mid, 1.6, color);
+    paint_aa_segment(painter, mid + egui::vec2(5.0, -5.0), mid, 1.6, color);
+    painter.line_segment(
+        [
+            center + egui::vec2(-10.0, 10.0),
+            center + egui::vec2(10.0, 10.0),
+        ],
+        s,
+    );
 }

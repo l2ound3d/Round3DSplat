@@ -2,6 +2,17 @@
 
 use glam::{Mat4, Vec3};
 
+/// Named orthographic-ish orbit snaps used by the orientation widget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewSnap {
+    Front,
+    Back,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
 /// Orbit camera state for the UI / GPU viewer.
 #[derive(Debug, Clone, Copy)]
 pub struct OrbitCamera {
@@ -96,6 +107,37 @@ impl OrbitCamera {
         self.yaw = 0.6;
     }
 
+    /// Snap yaw/pitch to a cardinal view; keeps target + distance + flip_up.
+    pub fn snap_view(&mut self, snap: ViewSnap) {
+        const TOP: f32 = 1.35;
+        match snap {
+            ViewSnap::Front => {
+                self.yaw = std::f32::consts::FRAC_PI_2;
+                self.pitch = 0.0;
+            }
+            ViewSnap::Back => {
+                self.yaw = -std::f32::consts::FRAC_PI_2;
+                self.pitch = 0.0;
+            }
+            ViewSnap::Right => {
+                self.yaw = 0.0;
+                self.pitch = 0.0;
+            }
+            ViewSnap::Left => {
+                self.yaw = std::f32::consts::PI;
+                self.pitch = 0.0;
+            }
+            ViewSnap::Top => {
+                self.yaw = std::f32::consts::FRAC_PI_2;
+                self.pitch = if self.flip_up { -TOP } else { TOP };
+            }
+            ViewSnap::Bottom => {
+                self.yaw = std::f32::consts::FRAC_PI_2;
+                self.pitch = if self.flip_up { TOP } else { -TOP };
+            }
+        }
+    }
+
     /// World → NDC (`x,y` in `[-1,1]`, `z` depth). `None` if behind / non-finite.
     pub fn world_to_ndc(&self, world: [f32; 3], aspect: f32) -> Option<[f32; 3]> {
         let clip = self.view_proj(aspect) * glam::Vec4::new(world[0], world[1], world[2], 1.0);
@@ -136,7 +178,8 @@ impl OrbitCamera {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{OrbitCamera, ViewSnap};
+    use glam::Vec3;
 
     #[test]
     fn flip_up_defaults_on() {
@@ -153,5 +196,17 @@ mod tests {
         cam.reset_view(Vec3::new(1.0, 2.0, 3.0), 4.0);
         assert!(!cam.flip_up);
         assert_eq!(cam.target, Vec3::new(1.0, 2.0, 3.0));
+    }
+
+    #[test]
+    fn snap_view_sets_cardinals() {
+        let mut cam = OrbitCamera::default();
+        cam.snap_view(ViewSnap::Front);
+        assert!((cam.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!(cam.pitch.abs() < 1e-5);
+        cam.snap_view(ViewSnap::Right);
+        assert!(cam.yaw.abs() < 1e-5);
+        cam.snap_view(ViewSnap::Top);
+        assert!(cam.pitch.abs() > 1.0);
     }
 }

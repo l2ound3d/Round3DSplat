@@ -47,6 +47,19 @@ struct WireVertex {
     position: [f32; 3],
 }
 
+/// Fullscreen studio backdrop: gradient + vignette + fwidth ground grid.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct StudioUniforms {
+    inv_view_proj: [[f32; 4]; 4],
+    /// Camera eye xyz; w unused.
+    eye: [f32; 4],
+    /// ground_y, half_extent, grid_step, peak_alpha (0.06–0.08).
+    ground: [f32; 4],
+    /// grid origin xz + fade radius; w unused.
+    origin: [f32; 4],
+}
+
 struct GpuResources {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -67,6 +80,10 @@ struct GpuResources {
     splats_dirty: bool,
     /// Last crop/scale filter applied to the index buffer (skip re-sort when unchanged).
     last_filter: Option<CropFilter>,
+    /// Studio backdrop (drawn before splats).
+    studio_pipeline: wgpu::RenderPipeline,
+    studio_uniform_buf: wgpu::Buffer,
+    studio_bind_group: wgpu::BindGroup,
     /// Wireframe AABB overlay.
     wire_pipeline: wgpu::RenderPipeline,
     wire_uniform_buf: wgpu::Buffer,
@@ -136,6 +153,8 @@ struct FrameCallback {
     rect: Rect,
     focal: [f32; 2],
     filter: CropFilter,
+    /// World-space ground plane + grid params for the studio pass.
+    studio: StudioUniforms,
 }
 
 impl egui_wgpu::CallbackTrait for FrameCallback {
@@ -196,6 +215,7 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
             ],
         };
         queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        queue.write_buffer(&res.studio_uniform_buf, 0, bytemuck::bytes_of(&self.studio));
 
         // Wireframe OBB uses the same view_proj (flip_up lives in the camera matrices).
         if self.filter.show_wireframe {
@@ -223,6 +243,10 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
         let Some(res) = guard.as_ref() else {
             return;
         };
+        // Studio gradient + vignette + ground grid under the splats.
+        render_pass.set_pipeline(&res.studio_pipeline);
+        render_pass.set_bind_group(0, &res.studio_bind_group, &[]);
+        render_pass.draw(0..3, 0..1);
         if res.instance_count > 0 && res.splat_buf.is_some() && res.index_buf.is_some() {
             render_pass.set_pipeline(&res.pipeline);
             render_pass.set_bind_group(0, &res.bind_group, &[]);
@@ -342,6 +366,73 @@ pub fn warm_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, gpu: &V
         &index_buf,
     );
 
+    let studio_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("studio_backdrop"),
+        source: wgpu::ShaderSource::Wgsl(STUDIO_SHADER.into()),
+    });
+    let studio_bind_group_layout =
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("studio_bind_layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+    let studio_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("studio_pipeline_layout"),
+        bind_group_layouts: &[&studio_bind_group_layout],
+        push_constant_ranges: &[],
+    });
+    let studio_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("studio_pipeline"),
+        layout: Some(&studio_pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &studio_shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &studio_shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                // Replace under-splat pixels; opaque studio fill.
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    });
+    let studio_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("studio_uniforms"),
+        size: std::mem::size_of::<StudioUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let studio_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("studio_bind_group"),
+        layout: &studio_bind_group_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: studio_uniform_buf.as_entire_binding(),
+        }],
+    });
+
     let wire_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("splat_aabb_wire"),
         source: wgpu::ShaderSource::Wgsl(WIRE_SHADER.into()),
@@ -434,6 +525,9 @@ pub fn warm_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, gpu: &V
         last_eye: Vec3::splat(f32::NAN),
         splats_dirty: false,
         last_filter: None,
+        studio_pipeline,
+        studio_uniform_buf,
+        studio_bind_group,
         wire_pipeline,
         wire_uniform_buf,
         wire_bind_group,
@@ -554,8 +648,14 @@ fn upload_indices(
 
 /// Paint the anisotropic splat viewport into `rect` using egui's wgpu callback.
 ///
+/// Always draws the studio backdrop (gradient + vignette + ground grid) first.
+/// When a scene is loaded, anisotropic splats composite on top.
+///
 /// `filter` drives live cull in the index rebuild and optional AABB wireframe
 /// (same `view_proj` / `flip_up` as the splat camera).
+///
+/// `ground` is `(ground_y, half_extent, grid_step, origin_xz)` — pass scene-derived
+/// values so the grid sits under the subject; empty-state callers use camera defaults.
 pub fn paint_viewport(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -563,28 +663,191 @@ pub fn paint_viewport(
     camera: &OrbitCamera,
     _quality: ViewQuality,
     filter: &CropFilter,
+    ground: StudioGround,
 ) {
     let aspect = rect.width() / rect.height().max(1.0);
     let view = camera.view_matrix();
     let view_proj = camera.view_proj(aspect);
     let (fx, fy) = camera.focal_px(rect.width(), rect.height());
+    let eye = camera.eye();
+    let studio = StudioUniforms {
+        inv_view_proj: view_proj.inverse().to_cols_array_2d(),
+        eye: [eye.x, eye.y, eye.z, 0.0],
+        ground: [
+            ground.y,
+            ground.half,
+            ground.step,
+            ground.peak_alpha.clamp(0.04, 0.10),
+        ],
+        origin: [ground.origin_x, ground.origin_z, ground.fade_r, 0.0],
+    };
     let cb = FrameCallback {
         gpu: gpu.clone(),
         view_proj,
         view,
-        eye: camera.eye(),
+        eye,
         rect,
         focal: [fx, fy],
         filter: filter.clone(),
+        studio,
     };
     ui.painter()
         .add(egui_wgpu::Callback::new_paint_callback(rect, cb));
+}
+
+/// Ground-plane params for the studio wgpu pass.
+#[derive(Debug, Clone, Copy)]
+pub struct StudioGround {
+    pub y: f32,
+    pub half: f32,
+    pub step: f32,
+    pub origin_x: f32,
+    pub origin_z: f32,
+    pub fade_r: f32,
+    /// Peak grid line alpha (~0.06–0.08).
+    pub peak_alpha: f32,
+}
+
+impl StudioGround {
+    /// Default empty-state grid under the orbit target.
+    pub fn from_camera(camera: &OrbitCamera) -> Self {
+        let below = if camera.flip_up { 1.0 } else { -1.0 };
+        let half = camera.distance.max(2.0);
+        let step = (half / 8.0).clamp(0.25, 2.5);
+        Self {
+            y: camera.target.y + below * camera.distance * 0.35,
+            half,
+            step,
+            origin_x: camera.target.x,
+            origin_z: camera.target.z,
+            fade_r: half * 0.92,
+            peak_alpha: 0.07,
+        }
+    }
+
+    /// Place the grid under a loaded scene's robust bounds.
+    pub fn from_scene(camera: &OrbitCamera, center: Vec3, radius: f32) -> Self {
+        let below = if camera.flip_up { 1.0 } else { -1.0 };
+        let half = (radius * 2.4).max(1.5);
+        let step = (half / 8.0).clamp(0.25, 2.5);
+        Self {
+            y: center.y + below * radius * 0.92,
+            half,
+            step,
+            origin_x: camera.target.x,
+            origin_z: camera.target.z,
+            fade_r: half * 0.92,
+            peak_alpha: 0.07,
+        }
+    }
 }
 
 /// Number of Gaussians currently resident for draw (after quality stride).
 pub fn drawn_splat_count(gpu: &ViewportGpu) -> u32 {
     gpu.drawn_count()
 }
+
+const STUDIO_SHADER: &str = r#"
+struct StudioUniforms {
+    inv_view_proj: mat4x4<f32>,
+    eye: vec4<f32>,
+    ground: vec4<f32>, // y, half, step, peak_alpha
+    origin: vec4<f32>, // cx, cz, fade_r, _
+};
+
+@group(0) @binding(0) var<uniform> u: StudioUniforms;
+
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) ndc: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    // Fullscreen triangle covering NDC [-1,1]^2.
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 3.0, -1.0),
+        vec2<f32>(-1.0,  3.0),
+    );
+    let p = pos[vid];
+    var out: VsOut;
+    out.clip = vec4<f32>(p, 0.0, 1.0);
+    out.ndc = p;
+    out.uv = p * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
+    return out;
+}
+
+fn smoothstep01(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    // Studio vertical gradient #2A2D33 → #0E1013.
+    let top = vec3<f32>(0.1647, 0.1765, 0.2000);
+    let bot = vec3<f32>(0.0549, 0.0627, 0.0745);
+    var col = mix(top, bot, clamp(in.uv.y, 0.0, 1.0));
+
+    // Soft radial vignette toward corners.
+    let vig = length(in.uv - vec2<f32>(0.5, 0.5));
+    col *= 1.0 - smoothstep01(0.32, 0.92, vig) * 0.42;
+
+    // Reconstruct world ray and intersect constant-Y ground plane.
+    let near_h = u.inv_view_proj * vec4<f32>(in.ndc, -1.0, 1.0);
+    let far_h = u.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
+    let near = near_h.xyz / max(abs(near_h.w), 1e-5);
+    let far = far_h.xyz / max(abs(far_h.w), 1e-5);
+    let dir = normalize(far - near);
+    let origin = u.eye.xyz;
+    let ground_y = u.ground.x;
+    let dy = dir.y;
+    if (abs(dy) > 1e-5) {
+        let t = (ground_y - origin.y) / dy;
+        if (t > 0.02) {
+            let hit = origin + dir * t;
+            let cx = u.origin.x;
+            let cz = u.origin.y;
+            let fade_r = max(u.origin.z, 1e-3);
+            let half = max(u.ground.y, 1e-3);
+            let step = max(u.ground.z, 1e-3);
+            let peak = u.ground.w;
+            let dx = hit.x - cx;
+            let dz = hit.z - cz;
+            // Outside the drawn square: skip.
+            if (abs(dx) <= half && abs(dz) <= half) {
+                let uv = vec2<f32>(dx, dz) / step;
+                let fw = max(fwidth(uv), vec2<f32>(1e-4, 1e-4));
+                let g = abs(fract(uv - 0.5) - 0.5) / fw;
+                let line = 1.0 - min(min(g.x, g.y), 1.0);
+                // Slightly stronger axes through origin.
+                let ax = abs(uv.x) / fw.x;
+                let az = abs(uv.y) / fw.y;
+                let axis = 1.0 - min(min(ax, az), 1.0);
+                let grid = max(line * 0.85, axis * 1.15);
+                let dist = length(vec2<f32>(dx, dz)) / fade_r;
+                let radial = 1.0 - smoothstep01(0.32, 0.78, dist);
+                // Dissolve when looking along the plane (grazing).
+                let graze = smoothstep01(0.03, 0.20, abs(dy));
+                let a = clamp(peak * grid * radial * graze, 0.0, peak);
+                col = mix(col, vec3<f32>(1.0, 1.0, 1.0), a);
+                // Soft colored axis hints (very low).
+                let ax_a = clamp(peak * 1.6 * axis * radial * graze * (1.0 - min(ax, 1.0)), 0.0, peak * 1.5);
+                let az_a = clamp(peak * 1.6 * axis * radial * graze * (1.0 - min(az, 1.0)), 0.0, peak * 1.5);
+                // Prefer X vs Z by which axis line is closer.
+                if (ax < az) {
+                    col = mix(col, vec3<f32>(1.0, 0.27, 0.23), ax_a * 0.55);
+                } else {
+                    col = mix(col, vec3<f32>(0.04, 0.52, 1.0), az_a * 0.55);
+                }
+            }
+        }
+    }
+    return vec4<f32>(col, 1.0);
+}
+"#;
 
 const WIRE_SHADER: &str = r#"
 struct WireUniforms {
