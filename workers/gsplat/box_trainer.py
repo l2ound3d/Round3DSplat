@@ -265,17 +265,32 @@ def install_patches(
             if getattr(self, "split", "train") != "train":
                 return data
             index = int(self.indices[item])
-            c2w = np.asarray(self.parser.camtoworlds[index], dtype=np.float64)
-            w2c = np.linalg.inv(c2w)
-            camera_id = self.parser.camera_ids[index]
-            k = np.asarray(self.parser.Ks_dict[camera_id], dtype=np.float64)
             image = data["image"]
             if hasattr(image, "shape"):
                 h, w = int(image.shape[0]), int(image.shape[1])
             else:
                 h, w = 1, 1
+            # Cache composited GT / ROI mask per (split index, resolution).
+            cache = getattr(self, "_r3d_obb_composite_cache", None)
+            if cache is None:
+                self._r3d_obb_composite_cache = {}
+                cache = self._r3d_obb_composite_cache
+            cache_key = (index, h, w, bool(composite_outside_bg), bool(apply_image_masks))
+            hit = cache.get(cache_key)
+            if hit is not None:
+                if "image" in hit:
+                    data["image"] = hit["image"].clone()
+                if "mask" in hit:
+                    data["mask"] = hit["mask"].clone()
+                return data
+
+            c2w = np.asarray(self.parser.camtoworlds[index], dtype=np.float64)
+            w2c = np.linalg.inv(c2w)
+            camera_id = self.parser.camera_ids[index]
+            k = np.asarray(self.parser.Ks_dict[camera_id], dtype=np.float64)
             uv, z = project_points_cam(corners, w2c, k)
             aabb_mask = aabb_mask_from_corners(uv, z, w, h)
+            stored: dict = {}
             if composite_outside_bg and bool(aabb_mask.any()) and float(aabb_mask.mean()) > 0.02:
                 # Image is float HxWx3 in 0–255 (colmap Dataset). Match bg scale.
                 img_np = (
@@ -289,9 +304,11 @@ def install_patches(
                     bg_rgb=bg_rgb,
                     feather_px=float(feather_px),
                 )
-                data["image"] = torch.from_numpy(composited).to(
+                img_t = torch.from_numpy(composited).to(
                     dtype=image.dtype if hasattr(image, "dtype") else torch.float32
                 )
+                data["image"] = img_t
+                stored["image"] = img_t.detach().clone()
             if apply_image_masks:
                 # Optional hard raster mask (zeros render outside). Prefer
                 # composite_outside_bg alone — zeroing render + full SSIM fought
@@ -301,6 +318,8 @@ def install_patches(
                     data["mask"] = data["mask"].bool() & mask_t
                 else:
                     data["mask"] = mask_t
+                stored["mask"] = data["mask"].detach().clone()
+            cache[cache_key] = stored
             return data
 
         Dataset.__getitem__ = _getitem  # type: ignore[method-assign]
