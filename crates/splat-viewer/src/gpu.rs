@@ -1009,7 +1009,7 @@ fn vs_main(
     let width = max(u.viewport.z, 1.0);
     let height = max(u.viewport.w, 1.0);
     // Clamp screen-space radius so giant cov never covers the whole frame.
-    let max_radius = max(max(width, height), 1.0);
+    let max_radius = 0.35 * max(max(width, height), 1.0);
     let radius1 = min(3.0 * sqrt(lambda1), max_radius);
     let radius2 = min(3.0 * sqrt(max(lambda2, 0.1)), max_radius);
 

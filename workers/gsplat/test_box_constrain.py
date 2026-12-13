@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import struct
 import sys
 import tempfile
@@ -13,6 +14,27 @@ from pathlib import Path
 import numpy as np
 
 BOX_PATH = Path(__file__).resolve().parent / "box_constrain.py"
+
+
+def _d_safe_tmp_root() -> Path:
+    """Prefer D: scratch so Windows agents never write under C:\\Users\\…\\Temp."""
+    for key in ("ROUND3DSPLAT_TEST_TMP", "CARGO_TARGET_DIR"):
+        raw = (os.environ.get(key) or "").strip()
+        if raw:
+            root = Path(raw)
+            if key == "CARGO_TARGET_DIR":
+                root = root / "test-tmp"
+            root.mkdir(parents=True, exist_ok=True)
+            return root
+    root = Path(r"D:\_CursorProjects\tmp\test-tmp")
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def d_safe_tempdir(**kwargs):
+    """``tempfile.TemporaryDirectory`` rooted under D: when possible."""
+    kwargs.setdefault("dir", str(_d_safe_tmp_root()))
+    return tempfile.TemporaryDirectory(**kwargs)
 
 
 def load_box():
@@ -43,7 +65,7 @@ class BoxConstrainTests(unittest.TestCase):
         self.assertIsNone(self.box.parse_crop_aabb({}))
 
     def test_filter_points3d_keeps_inbox_errors_when_too_few(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with d_safe_tempdir() as tmp:
             path = Path(tmp) / "points3D.txt"
             lines = ["# header\n"]
             # 12 points: 5 inside unit box, 7 outside
@@ -98,7 +120,7 @@ class BoxConstrainTests(unittest.TestCase):
         self.assertFalse(bool(mask.all()))
 
     def test_stage_cropped_leaves_source_points3d_byte_identical(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with d_safe_tempdir() as tmp:
             src = Path(tmp) / "sfm" / "undistorted"
             sparse0 = src / "sparse" / "0"
             sparse0.mkdir(parents=True)
@@ -163,7 +185,7 @@ class BoxConstrainTests(unittest.TestCase):
         self.assertAlmostEqual(float(uv[0, 1]), 24.0)
 
     def test_filter_ply_ascii(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with d_safe_tempdir() as tmp:
             src = Path(tmp) / "in.ply"
             dst = Path(tmp) / "out.ply"
             src.write_text(
@@ -198,7 +220,7 @@ class BoxConstrainTests(unittest.TestCase):
 
     def test_filter_ply_crop_kwarg_omits_amin(self) -> None:
         """Worker path calls filter_ply_positions_ascii_or_binary(src, dst, crop=crop)."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with d_safe_tempdir() as tmp:
             src = Path(tmp) / "in.ply"
             dst = Path(tmp) / "out.ply"
             src.write_text(
@@ -233,7 +255,7 @@ class BoxConstrainTests(unittest.TestCase):
 
     def test_filter_ply_rejects_giant_scales(self) -> None:
         """Extent crop drops in-box Gaussians with max(exp(scale)) > 0.08*min_dim."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with d_safe_tempdir() as tmp:
             src = Path(tmp) / "in.ply"
             dst = Path(tmp) / "out.ply"
             # Box size 2 → limit 0.16; log(0.05) ok, log(1.0) giant.
@@ -294,6 +316,54 @@ class BoxConstrainTests(unittest.TestCase):
             np.asarray([10.0, 4.0, 8.0], dtype=np.float32),
         )
         self.assertAlmostEqual(crop.extent_max_scale(), 0.08 * 4.0)
+
+    def test_filter_ply_binary_rejects_giant_scales(self) -> None:
+        """Binary little-endian PLY with scale_0..2 drops giants like ASCII."""
+        import math
+
+        with d_safe_tempdir() as tmp:
+            src = Path(tmp) / "in.ply"
+            dst = Path(tmp) / "out.ply"
+            ok = math.log(0.05)
+            giant = math.log(1.0)
+            header = (
+                "\n".join(
+                    [
+                        "ply",
+                        "format binary_little_endian 1.0",
+                        "element vertex 2",
+                        "property float x",
+                        "property float y",
+                        "property float z",
+                        "property float scale_0",
+                        "property float scale_1",
+                        "property float scale_2",
+                        "end_header",
+                        "",
+                    ]
+                )
+            ).encode("ascii")
+            # Two vertices: small-scale kept, giant rejected (both inside unit box).
+            body = b"".join(
+                [
+                    struct.pack("<6f", 0.0, 0.0, 0.0, ok, ok, ok),
+                    struct.pack("<6f", 0.1, 0.0, 0.0, giant, ok, ok),
+                ]
+            )
+            src.write_bytes(header + body)
+            crop = self.box.CropBox.from_aabb(
+                np.asarray([-1.0, -1.0, -1.0], dtype=np.float32),
+                np.asarray([1.0, 1.0, 1.0], dtype=np.float32),
+            )
+            kept, total = self.box.filter_ply_positions_ascii_or_binary(
+                src, dst, crop=crop
+            )
+            self.assertEqual(total, 2)
+            self.assertEqual(kept, 1)
+            out = dst.read_bytes()
+            self.assertIn(b"element vertex 1", out)
+            # Surviving record is the small-scale vertex only (6 floats).
+            self.assertEqual(len(out) - out.find(b"end_header\n") - len(b"end_header\n"), 24)
 
 
 if __name__ == "__main__":

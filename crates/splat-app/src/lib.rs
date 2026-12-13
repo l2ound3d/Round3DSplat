@@ -188,11 +188,33 @@ pub fn spawn_pipeline_thread(
                 })
             }
             Err(e) => {
-                let msg = e.to_string();
-                if msg.to_ascii_lowercase().contains("cancel") {
-                    Err(format!("{label} cancelled"))
+                let detail = e.to_string();
+                let job_dir = args
+                    .job_id
+                    .as_ref()
+                    .map(|id| JobSupervisor::job_dir_hint(&args.project_root, id))
+                    .or_else(|| {
+                        supervisor
+                            .jobs
+                            .last()
+                            .map(|j| JobSupervisor::job_dir_hint(&args.project_root, &j.id))
+                    });
+                if let Some(job_dir) = job_dir {
+                    let _ = std::fs::create_dir_all(&job_dir);
+                    let _ = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(job_dir.join("job.log"))
+                        .and_then(|mut f| {
+                            use std::io::Write;
+                            writeln!(f, "{label} error: {detail}")
+                        });
+                }
+                // Keep e.to_string() in the UI banner / status.
+                if detail.to_ascii_lowercase().contains("cancel") {
+                    Err(format!("{label} cancelled: {detail}"))
                 } else {
-                    Err(format!("{label} failed"))
+                    Err(format!("{label} failed: {detail}"))
                 }
             }
         };

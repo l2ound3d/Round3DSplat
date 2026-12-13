@@ -605,7 +605,7 @@ pub struct CropFilter {
     pub obb: Obb,
     /// Snapshot used by Reset (filled on auto-fit / load).
     pub obb_reset: Obb,
-    /// Extent-aware max-scale cull (default on).
+    /// Optional max-scale cull (default off — enable with crop or UI toggle).
     pub max_scale_enabled: bool,
     /// Cull when `max(scale_x, scale_y, scale_z)` (linear) exceeds this.
     /// Synced from the OBB via [`Self::sync_extent_max_scale`] on auto-fit.
@@ -620,7 +620,7 @@ impl Default for CropFilter {
             show_wireframe: false,
             obb,
             obb_reset: obb,
-            max_scale_enabled: true,
+            max_scale_enabled: false,
             max_scale: extent_max_scale_for_size(obb.size),
         }
     }
@@ -667,7 +667,8 @@ impl CropFilter {
         if self.crop_enabled && !self.obb.contains(position) {
             return false;
         }
-        if self.max_scale_enabled {
+        // Giant-scale / 3σ-past cull only when crop is enabled (object export path).
+        if self.crop_enabled && self.max_scale_enabled {
             let m = scale_linear[0].max(scale_linear[1]).max(scale_linear[2]);
             let limit = if self.max_scale > 0.0 {
                 self.max_scale
@@ -677,8 +678,13 @@ impl CropFilter {
             if m > limit {
                 return false;
             }
-            // Reject floaters whose mean is > 3σ past the authored OBB.
             if self.is_3sigma_past_obb(position, m) {
+                return false;
+            }
+        } else if self.max_scale_enabled && !self.crop_enabled {
+            // Standalone floater slider (no crop): only the absolute max_scale limit.
+            let m = scale_linear[0].max(scale_linear[1]).max(scale_linear[2]);
+            if m > self.max_scale {
                 return false;
             }
         }
@@ -709,7 +715,6 @@ impl CropFilter {
         self.obb = obb;
         self.obb_reset = obb;
         self.sync_extent_max_scale();
-        self.max_scale_enabled = true;
     }
 }
 
@@ -861,14 +866,30 @@ mod tests {
     }
 
     #[test]
-    fn extent_max_scale_default_on_rejects_giants() {
-        // Box size 2 → default limit 0.08 * 2 = 0.16
+    fn crop_off_keeps_all_and_culling_inactive() {
         let f = CropFilter::default();
-        assert!(f.max_scale_enabled);
-        assert!((f.max_scale - 0.16).abs() < 1e-5);
+        assert!(!f.crop_enabled);
+        assert!(!f.max_scale_enabled);
+        assert!(!f.culling_active());
+        // Giants and far means stay when crop is off.
+        assert!(f.keeps([0.0, 0.0, 0.0], [50.0, 50.0, 50.0]));
+        assert!(f.keeps([100.0, 0.0, 0.0], [0.01, 0.01, 0.01]));
+    }
+
+    #[test]
+    fn crop_on_extent_max_scale_rejects_giants() {
+        // Box size 2 → limit 0.08 * 2 = 0.16; 3σ / giant cull only with crop_enabled.
+        let f = CropFilter {
+            crop_enabled: true,
+            show_wireframe: false,
+            obb: Obb::from_aabb(Aabb::new([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0])),
+            obb_reset: Obb::default(),
+            max_scale_enabled: true,
+            max_scale: 0.16,
+        };
+        assert!(f.culling_active());
         assert!(f.keeps([0.0, 0.0, 0.0], [0.05, 0.05, 0.05]));
         assert!(!f.keeps([0.0, 0.0, 0.0], [0.5, 0.05, 0.05]));
-        // 3σ past OBB: mean far outside with tiny scale still rejected by distance.
         assert!(!f.keeps([10.0, 0.0, 0.0], [0.01, 0.01, 0.01]));
     }
 
@@ -885,8 +906,10 @@ mod tests {
         f.auto_fit(&positions, &opacities, 0.0, 1.0);
         let expected = extent_max_scale_for_size(f.obb.size);
         assert!((f.max_scale - expected).abs() < 1e-5);
-        assert!(f.max_scale_enabled);
-        // Giant relative to fitted box is culled.
+        // auto_fit does not force max_scale_enabled on.
+        assert!(!f.max_scale_enabled);
+        f.crop_enabled = true;
+        f.max_scale_enabled = true;
         assert!(!f.keeps(f.obb.center, [expected * 2.0, 0.01, 0.01]));
     }
 
