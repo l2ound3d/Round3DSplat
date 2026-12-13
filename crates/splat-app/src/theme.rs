@@ -199,45 +199,22 @@ pub fn dock_frame() -> Frame {
         .inner_margin(Margin::symmetric(12, 8))
 }
 
-/// Paint a 1px specular top hairline (no opaque sheen band).
+/// Paint a 1px specular top hairline only (no sheen rect / wash band).
 ///
-/// Hairline peaks ~14–18% white at center and fades to 0 at the corners.
-/// Optional ≤4% → 0 vertical wash over ~16–20px.
-pub fn paint_lit_glass(painter: &egui::Painter, rect: egui::Rect, _radius: f32) {
-    // Optional soft vertical fade (≤4% peak → 0 over ~16–20px) — not an opaque band.
-    let fade_h = 16.0_f32.min(rect.height() * 0.4).max(1.0);
-    const FADE_STEPS: i32 = 8;
-    for i in 0..FADE_STEPS {
-        let t0 = i as f32 / FADE_STEPS as f32;
-        let t1 = (i + 1) as f32 / FADE_STEPS as f32;
-        let mid = (t0 + t1) * 0.5;
-        let alpha = ((0.025 * 255.0) * (1.0 - mid)).round() as u8;
-        if alpha < 1 {
-            continue;
-        }
-        let y0 = rect.top() + fade_h * t0;
-        let y1 = rect.top() + fade_h * t1;
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(rect.left() + 2.0, y0),
-                egui::pos2(rect.right() - 2.0, y1),
-            ),
-            0.0,
-            Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
-        );
-    }
-
-    // 1px specular hairline: ~16% at center → 0 at corners.
+/// Inset by `corner_radius` so the line sits on the flat top edge.
+/// Peaks ~14–18% white at center and fades to 0 at the corners.
+pub fn paint_lit_glass(painter: &egui::Painter, rect: egui::Rect, corner_radius: f32) {
+    let inset = corner_radius.max(0.0);
     let y = rect.top() + 0.5;
-    let x0 = rect.left() + 2.0;
-    let x1 = rect.right() - 2.0;
+    let x0 = rect.left() + inset;
+    let x1 = rect.right() - inset;
     let width = (x1 - x0).max(1.0);
     const SEGS: i32 = 24;
     for i in 0..SEGS {
         let u0 = i as f32 / SEGS as f32;
         let u1 = (i + 1) as f32 / SEGS as f32;
         let mid = (u0 + u1) * 0.5;
-        // Radial-ish falloff from center (0 at edges).
+        // Falloff from center → 0 at the inset ends.
         let edge_dist = (2.0 * (mid - 0.5)).abs();
         let fade = (1.0 - edge_dist).clamp(0.0, 1.0).powf(1.2);
         let alpha = (0.16 * 255.0 * fade).round() as u8;

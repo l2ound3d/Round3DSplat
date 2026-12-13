@@ -1274,10 +1274,11 @@ impl Round3DSplatApp {
                 }
             },
         ];
-        // Far tips first (painter's algorithm).
+        // Descending depth: far first → near last (on top + win overlapping hits).
+        // depth = tip·forward; smaller/negative is nearer the camera.
         tips.sort_by(|a, b| {
-            a.depth
-                .partial_cmp(&b.depth)
+            b.depth
+                .partial_cmp(&a.depth)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
