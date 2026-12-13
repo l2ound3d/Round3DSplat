@@ -27,22 +27,23 @@ EXTENT_SIGMA_PAST_OBB = 3.0
 # Isolated export: extent-aware only (no color / lateral subject culls — those
 # hollowed the fountain into pink fog at ~20k). Mid-train sheet opacity-kills
 # also wrecked Fountain PSNR (~18 vs ~22); isolation is dilated outside-prune
-# + refine_stop settle, then this export filter.
-EXPORT_EXTENT_SIGMA = 3.0
+# + refine_stop settle, then this export filter. Defaults land near ~35–45k on
+# Fountain-P11 (milder 0.88/σ3 left ~63k pink fog; color culls hollowed ~20k).
+EXPORT_EXTENT_SIGMA = 3.5
 # Export-only max linear scale vs (inset) OBB.
-EXPORT_EXTENT_MAX_SCALE_FRAC = 0.022
+EXPORT_EXTENT_MAX_SCALE_FRAC = 0.02
 # Reject needle/sheet anisotropies that paint white-wall curtains.
-EXPORT_MAX_ANISOTROPY = 7.0
+EXPORT_MAX_ANISOTROPY = 6.0
 # Mild shrink — keep subject body; deep 0.60 inset hollowed into pink fog.
-EXPORT_CROP_INSET = 0.88
+EXPORT_CROP_INSET = 0.85
 # Reject if distance-to-face < margin * max_scale (boundary scale cull).
-EXPORT_BOUNDARY_SCALE_MARGIN = 5.0
+EXPORT_BOUNDARY_SCALE_MARGIN = 6.0
 # Absolute face keep-out (world units) for wall-hugging sheets.
-EXPORT_BOUNDARY_FACE_MARGIN = 0.06
+EXPORT_BOUNDARY_FACE_MARGIN = 0.08
 # Dilate seed / background prune box so sky can be absorbed outside the tight crop.
 SEED_DILATE_FACTOR = 3.0
 # Opacity floor — mild translucent floater cut (not a subject strip).
-DEFAULT_EXPORT_MIN_OPACITY = 0.025
+DEFAULT_EXPORT_MIN_OPACITY = 0.03
 
 
 class BoxConstrainError(RuntimeError):
