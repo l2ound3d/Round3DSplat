@@ -1,7 +1,7 @@
 //! Shared Round3DSplat app helpers (GUI + CLI).
 
 use anyhow::Context;
-use splat_core::{discover_gsplat_worker_dir, resolve_python, RuntimePaths};
+use splat_core::{discover_gsplat_worker_dir, resolve_python, Aabb, RuntimePaths};
 use splat_jobs::{
     run_mvp_pipeline_with_cancel, CancelToken, JobSupervisor, PipelineRequest, PipelineResult,
     WorkerProgress,
@@ -26,6 +26,29 @@ pub struct PipelineCliArgs {
     pub mapper: MapperMode,
     /// Override preset `data_factor` (1 / 2 / 4).
     pub data_factor: Option<u32>,
+    pub sfm_only: bool,
+    pub skip_sfm: bool,
+    pub crop_aabb: Option<Aabb>,
+}
+
+impl PipelineCliArgs {
+    fn to_request(&self) -> PipelineRequest {
+        PipelineRequest {
+            project_root: self.project_root.clone(),
+            input: self.input.clone(),
+            preset: self.preset,
+            dry_run: self.dry_run,
+            allow_gpu: self.allow_gpu || cfg!(feature = "gpu-train"),
+            frame_policy: FramePolicy::FixedFps { fps: self.fps },
+            colmap_plan: ColmapPlan::from_mode(self.mapper),
+            worker_dir: self.worker_dir.clone(),
+            hide_console: self.hide_console,
+            data_factor: self.data_factor,
+            sfm_only: self.sfm_only,
+            skip_sfm: self.skip_sfm,
+            crop_aabb: self.crop_aabb,
+        }
+    }
 }
 
 /// Resolve runtime tools. Python never comes from bare PATH (avoids Hermes / Store stubs).
@@ -48,18 +71,7 @@ pub fn run_pipeline(
     cancel: Option<&CancelToken>,
 ) -> anyhow::Result<PipelineResult> {
     let paths = resolve_runtime_paths(args.dry_run, args.python.as_deref())?;
-    let req = PipelineRequest {
-        project_root: args.project_root.clone(),
-        input: args.input.clone(),
-        preset: args.preset,
-        dry_run: args.dry_run,
-        allow_gpu: args.allow_gpu || cfg!(feature = "gpu-train"),
-        frame_policy: FramePolicy::FixedFps { fps: args.fps },
-        colmap_plan: ColmapPlan::from_mode(args.mapper),
-        worker_dir: args.worker_dir.clone(),
-        hide_console: args.hide_console,
-        data_factor: args.data_factor,
-    };
+    let req = args.to_request();
     run_mvp_pipeline_with_cancel(supervisor, &paths, &req, cancel).map_err(Into::into)
 }
 
@@ -68,7 +80,15 @@ pub fn run_pipeline(
 pub enum UiPipelineMsg {
     Status(String),
     Progress(WorkerProgress),
-    Finished(Result<String, String>),
+    Finished(Result<PipelineUiResult, String>),
+}
+
+#[derive(Debug, Clone)]
+pub struct PipelineUiResult {
+    pub summary: String,
+    pub sfm_only: bool,
+    pub undistorted_dir: Option<PathBuf>,
+    pub ply: Option<PathBuf>,
 }
 
 pub fn spawn_pipeline_thread(
@@ -77,7 +97,14 @@ pub fn spawn_pipeline_thread(
 ) -> mpsc::Receiver<UiPipelineMsg> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(UiPipelineMsg::Status("Pipeline running…".into()));
+        let label = if args.sfm_only {
+            "SfM preview"
+        } else if args.skip_sfm {
+            "Train in box"
+        } else {
+            "Pipeline"
+        };
+        let _ = tx.send(UiPipelineMsg::Status(format!("{label} running…")));
         let mut supervisor = JobSupervisor::new();
         let progress_tx = tx.clone();
         let on_progress = move |p: WorkerProgress| {
@@ -104,22 +131,29 @@ pub fn spawn_pipeline_thread(
                         )
                     })
                     .unwrap_or_default();
-                Ok(format!(
-                    "Pipeline {} — frames={} ply={:?} spz={:?} mapper={:?} dry_run={}{progress}",
+                let summary = format!(
+                    "{label} {} — frames={} ply={:?} spz={:?} mapper={:?} dry_run={} sfm_only={}{progress}",
                     r.job_id.0,
                     r.frames.len(),
                     r.ply,
                     r.spz,
                     r.mapper_used,
-                    r.dry_run
-                ))
+                    r.dry_run,
+                    r.sfm_only
+                );
+                Ok(PipelineUiResult {
+                    summary,
+                    sfm_only: r.sfm_only,
+                    undistorted_dir: r.undistorted_dir,
+                    ply: r.ply,
+                })
             }
             Err(e) => {
                 let msg = e.to_string();
                 if msg.to_ascii_lowercase().contains("cancel") {
-                    Err(format!("Pipeline cancelled: {msg}"))
+                    Err(format!("{label} cancelled: {msg}"))
                 } else {
-                    Err(format!("Pipeline failed: {msg}"))
+                    Err(format!("{label} failed: {msg}"))
                 }
             }
         };
@@ -135,18 +169,29 @@ fn run_mvp_pipeline_with_cancel_and_progress(
     on_progress: Option<&dyn Fn(WorkerProgress)>,
 ) -> anyhow::Result<PipelineResult> {
     let paths = resolve_runtime_paths(args.dry_run, args.python.as_deref())?;
-    let req = PipelineRequest {
-        project_root: args.project_root.clone(),
-        input: args.input.clone(),
-        preset: args.preset,
-        dry_run: args.dry_run,
-        allow_gpu: args.allow_gpu || cfg!(feature = "gpu-train"),
-        frame_policy: FramePolicy::FixedFps { fps: args.fps },
-        colmap_plan: ColmapPlan::from_mode(args.mapper),
-        worker_dir: args.worker_dir.clone(),
-        hide_console: args.hide_console,
-        data_factor: args.data_factor,
-    };
+    let req = args.to_request();
     splat_jobs::run_mvp_pipeline_with_hooks(supervisor, &paths, &req, cancel, on_progress)
         .map_err(Into::into)
+}
+
+/// Parse `--crop-aabb minx,miny,minz,maxx,maxy,maxz`.
+pub fn parse_crop_aabb_arg(s: &str) -> Result<Aabb, String> {
+    let parts: Vec<&str> = s
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() != 6 {
+        return Err(format!(
+            "expected 6 comma-separated floats (min_x,min_y,min_z,max_x,max_y,max_z), got {}",
+            parts.len()
+        ));
+    }
+    let mut vals = [0.0f32; 6];
+    for (i, p) in parts.iter().enumerate() {
+        vals[i] = p
+            .parse()
+            .map_err(|_| format!("invalid crop-aabb float '{p}'"))?;
+    }
+    Ok(Aabb::from_flat6(vals))
 }

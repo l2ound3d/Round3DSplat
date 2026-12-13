@@ -64,6 +64,21 @@ Portable packaging: `.\scripts\package-portable.ps1 -Zip` → `dist/Round3DSplat
 
 Train image downsample: presets set `data_factor` (Quality **1**, Fast **2**); override with `splat-cli --data-factor`, the app selector, or `ROUND3DSPLAT_DATA_FACTOR` (`1`/`2`/`4`).
 
+### SfM preview + train in crop box (Milestone 7)
+
+```bash
+# Step 1 — stop after COLMAP undistorted + points3D (no train / no GPU gate)
+cargo run -p splat-app --bin splat-cli -- pipeline \
+  --input /path/to/images --project-root /tmp/r3d --sfm-only
+
+# Step 2 — reuse SfM; Quality MCMC inside AABB (requires --allow-gpu + env)
+cargo run -p splat-app --bin splat-cli -- pipeline \
+  --project-root /tmp/r3d --skip-sfm --allow-gpu --preset quality \
+  --crop-aabb min_x,min_y,min_z,max_x,max_y,max_z
+```
+
+GUI: **Run SfM Preview** loads the sparse cloud into the wgpu viewport and auto-fits the M6 crop wireframe; **Train Quality in Box** trains with that AABB (seed filter + 2D loss masks + periodic/final prune).
+
 ## Prerequisites
 
 - **Rust** 1.88.0 (see [`rust-toolchain.toml`](rust-toolchain.toml))

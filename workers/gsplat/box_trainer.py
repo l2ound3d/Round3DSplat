@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Minimal box-constrained wrapper around gsplat ``simple_trainer.py``.
+
+Does **not** mutate the upstream gsplat checkout/venv. Patches at runtime on the
+imported ``simple_trainer`` module (same object the CLI runs), then invokes that
+module's entrypoint — **no** ``runpy`` re-exec (which would load a fresh
+unpatched ``Runner``).
+
+Invocation mirrors simple_trainer argv; crop comes from
+``ROUND3DSPLAT_CROP_AABB=minx,miny,minz,maxx,maxy,maxz``.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+from pathlib import Path
+from types import ModuleType
+from typing import Any, Callable
+
+
+def _parse_aabb_env() -> tuple[list[float], list[float]] | None:
+    raw = os.environ.get("ROUND3DSPLAT_CROP_AABB", "").strip()
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 6:
+        raise SystemExit(f"ROUND3DSPLAT_CROP_AABB needs 6 floats, got {raw!r}")
+    vals = [float(p) for p in parts]
+    amin = [min(vals[0], vals[3]), min(vals[1], vals[4]), min(vals[2], vals[5])]
+    amax = [max(vals[0], vals[3]), max(vals[1], vals[4]), max(vals[2], vals[5])]
+    return amin, amax
+
+
+def prune_outside_aabb(
+    splats: Any,
+    amin: Any,
+    amax: Any,
+    *,
+    opacity_logit: float = -10.0,
+) -> int:
+    """Set opacity logits of out-of-box Gaussians; return how many were pruned.
+
+    Safe to call with live optimizer state — only mutates opacity Parameter data.
+    """
+    import numpy as np
+    import torch
+
+    from box_constrain import point_in_aabb
+
+    means = splats["means"]
+    if means is None or means.numel() == 0:
+        return 0
+    pts = means.detach().cpu().numpy()
+    amin_np = np.asarray(amin, dtype=np.float32)
+    amax_np = np.asarray(amax, dtype=np.float32)
+    outside = ~point_in_aabb(pts, amin_np, amax_np)
+    n = int(outside.sum())
+    if n == 0:
+        return 0
+    with torch.no_grad():
+        mask = torch.from_numpy(outside).to(device=means.device)
+        splats["opacities"].data[mask] = opacity_logit
+    return n
+
+
+def install_patches(
+    st: ModuleType,
+    amin: list[float],
+    amax: list[float],
+    prune_every: int,
+) -> Callable[[], None]:
+    """Patch ``Dataset.__getitem__`` + ``Runner.train`` on the loaded modules.
+
+    Returns an uninstall callable for tests.
+    """
+    import numpy as np
+
+    from box_constrain import (  # noqa: WPS433 — same workers/gsplat dir
+        aabb_corners,
+        aabb_mask_from_corners,
+        project_points_cam,
+    )
+
+    amin_np = np.asarray(amin, dtype=np.float32)
+    amax_np = np.asarray(amax, dtype=np.float32)
+    corners = aabb_corners(amin_np, amax_np)
+
+    from datasets.colmap import Dataset  # type: ignore
+
+    _orig_getitem = Dataset.__getitem__
+
+    def _getitem(self, item):  # noqa: ANN001
+        import torch
+
+        data = _orig_getitem(self, item)
+        index = int(self.indices[item])
+        c2w = np.asarray(self.parser.camtoworlds[index], dtype=np.float64)
+        w2c = np.linalg.inv(c2w)
+        camera_id = self.parser.camera_ids[index]
+        k = np.asarray(self.parser.Ks_dict[camera_id], dtype=np.float64)
+        image = data["image"]
+        if hasattr(image, "shape"):
+            h, w = int(image.shape[0]), int(image.shape[1])
+        else:
+            h, w = 1, 1
+        uv, z = project_points_cam(corners, w2c, k)
+        aabb_mask = aabb_mask_from_corners(uv, z, w, h)
+        mask_t = torch.from_numpy(aabb_mask).bool()
+        if "mask" in data:
+            data["mask"] = data["mask"].bool() & mask_t
+        else:
+            data["mask"] = mask_t
+        return data
+
+    Dataset.__getitem__ = _getitem  # type: ignore[method-assign]
+
+    _orig_train = st.Runner.train
+
+    def _train(self, *args, **kwargs):  # noqa: ANN001
+        cfg = self.cfg
+        orig_post = None
+        strategy = cfg.strategy
+
+        def _prune_outside() -> None:
+            prune_outside_aabb(self.splats, amin_np, amax_np)
+
+        if hasattr(strategy, "step_post_backward"):
+            orig_post = strategy.step_post_backward
+
+            def step_post_backward(*a, **kw):  # noqa: ANN001
+                ret = orig_post(*a, **kw)
+                step = kw.get("step", a[3] if len(a) > 3 else 0)
+                try:
+                    step_i = int(step)
+                except Exception:  # noqa: BLE001
+                    step_i = 0
+                if prune_every > 0 and step_i > 0 and step_i % prune_every == 0:
+                    _prune_outside()
+                return ret
+
+            strategy.step_post_backward = step_post_backward  # type: ignore[method-assign]
+
+        try:
+            return _orig_train(self, *args, **kwargs)
+        finally:
+            if orig_post is not None:
+                strategy.step_post_backward = orig_post  # type: ignore[method-assign]
+
+    st.Runner.train = _train  # type: ignore[method-assign]
+
+    def uninstall() -> None:
+        Dataset.__getitem__ = _orig_getitem  # type: ignore[method-assign]
+        st.Runner.train = _orig_train  # type: ignore[method-assign]
+
+    return uninstall
+
+
+def load_simple_trainer(trainer_path: Path) -> ModuleType:
+    """Import ``simple_trainer.py`` as a module (shared object for patches + CLI)."""
+    trainer_path = Path(trainer_path).resolve()
+    examples_dir = trainer_path.parent
+    worker_dir = Path(__file__).resolve().parent
+    if str(examples_dir) not in sys.path:
+        sys.path.insert(0, str(examples_dir))
+    if str(worker_dir) not in sys.path:
+        sys.path.insert(0, str(worker_dir))
+
+    name = "simple_trainer"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, trainer_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load simple_trainer from {trainer_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def invoke_simple_trainer_cli(st: ModuleType, argv: list[str]) -> None:
+    """Run the gsplat 1.5.3 ``simple_trainer`` ``__main__`` path on ``st``.
+
+    Uses the already-imported module so ``install_patches`` on ``st.Runner`` stick.
+    """
+    import tyro
+    from gsplat.distributed import cli
+    from gsplat.strategy import DefaultStrategy, MCMCStrategy
+
+    Config = st.Config
+    configs = {
+        "default": (
+            "Gaussian splatting training using densification heuristics from the original paper.",
+            Config(strategy=DefaultStrategy(verbose=True)),
+        ),
+        "mcmc": (
+            "Gaussian splatting training using densification from the paper "
+            "'3D Gaussian Splatting as Markov Chain Monte Carlo'.",
+            Config(
+                init_opa=0.5,
+                init_scale=0.1,
+                opacity_reg=0.01,
+                scale_reg=0.01,
+                strategy=MCMCStrategy(verbose=True),
+            ),
+        ),
+    }
+    old_argv = sys.argv
+    sys.argv = ["simple_trainer.py", *argv]
+    try:
+        cfg = tyro.extras.overridable_config_cli(configs)
+        cfg.adjust_steps(cfg.steps_scaler)
+
+        # Match v1.5.3 __main__: bind bilagrid symbols onto ``st`` (Runner globals).
+        if getattr(cfg, "use_bilateral_grid", False) or getattr(
+            cfg, "use_fused_bilagrid", False
+        ):
+            if getattr(cfg, "use_fused_bilagrid", False):
+                cfg.use_bilateral_grid = True
+                from fused_bilagrid import (  # type: ignore
+                    BilateralGrid,
+                    color_correct,
+                    slice,
+                    total_variation_loss,
+                )
+            else:
+                cfg.use_bilateral_grid = True
+                from lib_bilagrid import (  # type: ignore
+                    BilateralGrid,
+                    color_correct,
+                    slice,
+                    total_variation_loss,
+                )
+            st.BilateralGrid = BilateralGrid
+            st.color_correct = color_correct
+            st.slice = slice
+            st.total_variation_loss = total_variation_loss
+
+        if cfg.compression == "png":
+            try:
+                import plas  # noqa: F401
+                import torchpq  # noqa: F401
+            except ImportError as exc:
+                raise ImportError(
+                    "To use PNG compression, install torchpq and plas "
+                    "(see simple_trainer.py)."
+                ) from exc
+
+        if cfg.with_ut:
+            assert cfg.with_eval3d, "Training with UT requires setting `with_eval3d` flag."
+
+        cli(st.main, cfg, verbose=True)
+    finally:
+        sys.argv = old_argv
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    trainer = os.environ.get("GSPLAT_SIMPLE_TRAINER", "").strip()
+    if not trainer:
+        raise SystemExit(
+            "box_trainer requires GSPLAT_SIMPLE_TRAINER pointing at simple_trainer.py"
+        )
+    trainer_path = Path(trainer).expanduser().resolve()
+    if not trainer_path.is_file():
+        raise SystemExit(f"simple_trainer not found: {trainer_path}")
+
+    st = load_simple_trainer(trainer_path)
+    aabb = _parse_aabb_env()
+    prune_every = int(os.environ.get("ROUND3DSPLAT_BOX_PRUNE_EVERY", "500") or "500")
+    uninstall = None
+    if aabb is not None:
+        uninstall = install_patches(st, aabb[0], aabb[1], prune_every)
+    try:
+        invoke_simple_trainer_cli(st, argv)
+    finally:
+        if uninstall is not None:
+            uninstall()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

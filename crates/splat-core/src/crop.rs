@@ -1,7 +1,9 @@
 //! AABB crop box + max-scale floater filter shared by viewer and export.
 
+use serde::{Deserialize, Serialize};
+
 /// Axis-aligned bounding box in world space.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Aabb {
     pub min: [f32; 3],
     pub max: [f32; 3],
@@ -67,6 +69,38 @@ impl Aabb {
             && p[1] <= self.max[1]
             && p[2] >= self.min[2]
             && p[2] <= self.max[2]
+    }
+
+    /// Flat `[min_x, min_y, min_z, max_x, max_y, max_z]` for CLI / worker JSON.
+    pub fn to_flat6(self) -> [f32; 6] {
+        [
+            self.min[0],
+            self.min[1],
+            self.min[2],
+            self.max[0],
+            self.max[1],
+            self.max[2],
+        ]
+    }
+
+    pub fn from_flat6(v: [f32; 6]) -> Self {
+        Self::new([v[0], v[1], v[2]], [v[3], v[4], v[5]])
+    }
+
+    /// Eight corners of the box (for camera projection / wireframe).
+    pub fn corners(&self) -> [[f32; 3]; 8] {
+        let (x0, y0, z0) = (self.min[0], self.min[1], self.min[2]);
+        let (x1, y1, z1) = (self.max[0], self.max[1], self.max[2]);
+        [
+            [x0, y0, z0],
+            [x1, y0, z0],
+            [x1, y1, z0],
+            [x0, y1, z0],
+            [x0, y0, z1],
+            [x1, y0, z1],
+            [x1, y1, z1],
+            [x0, y1, z1],
+        ]
     }
 
     /// Twelve line segments (24 endpoints) for a wireframe draw.
@@ -298,5 +332,14 @@ mod tests {
     fn edge_endpoints_has_twelve_segments() {
         let a = Aabb::new([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
         assert_eq!(a.edge_endpoints().len(), 24);
+    }
+
+    #[test]
+    fn flat6_roundtrip_and_corners() {
+        let a = Aabb::from_flat6([-1.0, -2.0, -3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(a.to_flat6(), [-1.0, -2.0, -3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(a.corners().len(), 8);
+        assert!(a.contains([0.0, 0.0, 0.0]));
+        assert!(!a.contains([-2.0, 0.0, 0.0]));
     }
 }

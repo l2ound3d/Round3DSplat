@@ -117,6 +117,52 @@ class BuildArgvTests(unittest.TestCase):
             self.assertEqual(self.worker.resolve_data_factor({"data_factor": None}), 1)
             self.assertEqual(self.worker.resolve_data_factor({}), 1)
 
+    def test_crop_aabb_selects_box_trainer_script(self) -> None:
+        trainer = Path("/repo/examples/simple_trainer.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "sfm" / "undistorted"
+            out = root / "train"
+            out.mkdir(parents=True)
+            sparse0 = data / "sparse" / "0"
+            sparse0.mkdir(parents=True)
+            # Enough seed points inside the box for the filter + some outside.
+            lines = ["# pts\n"]
+            for i in range(12):
+                lines.append(f"{i} {0.01 * i} 0.0 0.0 255 255 255 0.1\n")
+            for i in range(5):
+                lines.append(f"{100 + i} {10.0 + i} 0.0 0.0 0 0 0 0.1\n")
+            pts = sparse0 / "points3D.txt"
+            original_bytes = "".join(lines).encode("utf-8")
+            pts.write_bytes(original_bytes)
+            (sparse0 / "cameras.txt").write_text("#\n", encoding="utf-8")
+            (sparse0 / "images.txt").write_text("#\n", encoding="utf-8")
+            (data / "images").mkdir()
+            cfg = self._config("mcmc", data_dir=str(data), output_dir=str(out))
+            cfg["crop_aabb"] = {"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]}
+            with (
+                mock.patch.dict(os.environ, {"ROUND3DSPLAT_DATA_FACTOR": ""}, clear=False),
+                mock.patch.object(self.worker, "emit"),
+                mock.patch.object(self.worker, "ensure_downsampled_images"),
+            ):
+                argv = self.worker.build_simple_trainer_argv(cfg, trainer=trainer)
+                # Env is restored when patch.dict exits — assert inside the block.
+                self.assertEqual(
+                    os.environ.get("GSPLAT_SIMPLE_TRAINER"),
+                    str(trainer.resolve()),
+                )
+                self.assertIn("ROUND3DSPLAT_CROP_AABB", os.environ)
+            self.assertTrue(argv[0].endswith("box_trainer.py"))
+            self.assertIn("--no-normalize-world-space", argv)
+            staged = out / "data_cropped"
+            train_data = Path(argv[argv.index("--data_dir") + 1])
+            self.assertEqual(train_data, staged.resolve())
+            # Original sfm/undistorted points3D must stay byte-identical.
+            self.assertEqual(pts.read_bytes(), original_bytes)
+            staged_pts = staged / "sparse" / "0" / "points3D.txt"
+            self.assertTrue(staged_pts.is_file())
+            self.assertNotIn("10.0", staged_pts.read_text(encoding="utf-8"))
+
     def test_missing_trainer_message(self) -> None:
         with mock.patch.dict("os.environ", {"GSPLAT_SIMPLE_TRAINER": ""}, clear=False):
             with mock.patch.dict(sys.modules, {"gsplat": mock.MagicMock(__file__="/site/gsplat/__init__.py")}):
@@ -176,6 +222,7 @@ class BuildArgvTests(unittest.TestCase):
 
             with (
                 mock.patch.object(self.worker, "find_simple_trainer", return_value=trainer),
+                mock.patch.object(self.worker, "find_vcvars64", return_value=None),
                 mock.patch.dict(sys.modules, {"torch": mock.MagicMock()}),
                 mock.patch("subprocess.Popen", side_effect=fake_popen),
                 mock.patch.object(self.worker, "emit"),
@@ -197,6 +244,31 @@ class BuildArgvTests(unittest.TestCase):
             self.assertNotIn("--cap_max", argv)
             self.assertTrue(Path(argv[argv.index("--data_dir") + 1]).is_absolute())
             self.assertTrue(Path(argv[argv.index("--result_dir") + 1]).is_absolute())
+            env = captured["kwargs"].get("env") or {}
+            if os.name == "nt":
+                self.assertEqual(
+                    env.get("TORCH_EXTENSIONS_DIR"),
+                    str(Path(r"D:\_CursorProjects\torch_extensions")),
+                )
+                self.assertTrue(
+                    str(env.get("TEMP", "")).replace("/", "\\").upper().startswith(
+                        r"D:\_CURSORPROJECTS"
+                    )
+                    or str(env.get("TEMP", "")).startswith(r"D:\_CursorProjects")
+                )
+
+    def test_configure_train_env_windows_torch_ext(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-only TORCH_EXTENSIONS_DIR policy")
+        env = self.worker.configure_train_env(
+            {"TEMP": r"C:\Users\someone\AppData\Local\Temp", "TMP": r"C:\Temp"}
+        )
+        self.assertEqual(
+            env["TORCH_EXTENSIONS_DIR"],
+            str(Path(r"D:\_CursorProjects\torch_extensions")),
+        )
+        self.assertEqual(env["TEMP"], str(Path(r"D:\_CursorProjects\tmp")))
+        self.assertEqual(env["TMP"], str(Path(r"D:\_CursorProjects\tmp")))
 
     def test_real_train_absgrad_argv(self) -> None:
         trainer = Path("/repo/examples/simple_trainer.py")
@@ -235,6 +307,7 @@ class BuildArgvTests(unittest.TestCase):
 
             with (
                 mock.patch.object(self.worker, "find_simple_trainer", return_value=trainer),
+                mock.patch.object(self.worker, "find_vcvars64", return_value=None),
                 mock.patch.dict(sys.modules, {"torch": mock.MagicMock()}),
                 mock.patch("subprocess.Popen", side_effect=fake_popen),
                 mock.patch.object(self.worker, "emit"),
@@ -277,6 +350,7 @@ class BuildArgvTests(unittest.TestCase):
             )
             with (
                 mock.patch.object(self.worker, "find_simple_trainer", return_value=trainer),
+                mock.patch.object(self.worker, "find_vcvars64", return_value=None),
                 mock.patch.dict(sys.modules, {"torch": mock.MagicMock()}),
                 mock.patch("subprocess.Popen", return_value=FakeProc()),
                 mock.patch.object(self.worker, "emit"),
