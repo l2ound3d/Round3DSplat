@@ -694,6 +694,56 @@ def _set_crop_env(crop_box) -> None:
         os.environ.pop("ROUND3DSPLAT_CROP_AABB", None)
 
 
+
+def _want_no_normalize(settings: dict[str, Any] | None = None) -> bool:
+    """True when caller opts out of gsplat world-space normalize."""
+    raw = (os.environ.get("ROUND3DSPLAT_NO_NORMALIZE") or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if settings is not None and settings.get("normalize_world_space") is False:
+        return True
+    return False
+
+
+def _count_train_images(data_dir: Path | None, *, data_factor: int = 1) -> int:
+    """Count raster images under `images` / `images_{factor}` (0 if missing)."""
+    if data_dir is None:
+        return 0
+    root = Path(data_dir)
+    candidates = []
+    if data_factor > 1:
+        candidates.append(root / f"images_{data_factor}")
+    candidates.append(root / "images")
+    exts = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".bmp"}
+    for folder in candidates:
+        if not folder.is_dir():
+            continue
+        n = 0
+        for p in folder.iterdir():
+            if p.is_file() and p.suffix.lower() in exts:
+                n += 1
+        if n:
+            return n
+    return 0
+
+
+def _runtime_cache_root() -> Path:
+    """Cache root: `<exe_dir>/runtime_state` or `<project_root>/.cache` (never C:\\)."""
+    exe = (os.environ.get("ROUND3DSPLAT_EXE_DIR") or "").strip()
+    if exe:
+        root = Path(exe).expanduser().resolve() / "runtime_state"
+    else:
+        # workers/gsplat/worker.py → project root = parents[1]
+        root = _WORKER_DIR.parent.parent / ".cache"
+    resolved = root.resolve()
+    if str(resolved).upper().startswith("C:"):
+        raise RuntimeError(
+            f"refusing C: cache root {resolved}; set ROUND3DSPLAT_EXE_DIR "
+            "to a non-C: path or run from a non-C: project checkout"
+        )
+    return resolved
+
+
 def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = None) -> list[str]:
     """Build argv after the Python interpreter for gsplat simple_trainer.py."""
     from box_constrain import (
@@ -710,11 +760,12 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
     antialiased = bool(settings.get("antialiased", True))
     sub = strategy_subcommand(settings)
     upstream = (trainer if trainer is not None else find_simple_trainer()).expanduser().resolve()
-    test_every = _env_int("ROUND3DSPLAT_TEST_EVERY", 10_000)
+    test_every_env = (os.environ.get("ROUND3DSPLAT_TEST_EVERY") or "").strip()
 
     crop_box_world = None
     crop_box_train = None
     normalize_t = None
+    no_normalize = _want_no_normalize(settings)
     train_data_dir = data_dir
     staged = prepare_crop_training_dir(config, data_factor=data_factor)
     if staged is not None:
@@ -724,10 +775,21 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
         ensure_colmap_txt_sparse(data_dir)
         ensure_downsampled_images(data_dir, data_factor)
 
+    # Prod: --test_every 10000 only when train set is tiny (<20 imgs).
+    # Otherwise keep gsplat's default (8). Env ROUND3DSPLAT_TEST_EVERY always wins.
+    # A/B benches must force ROUND3DSPLAT_TEST_EVERY=8 for apples-to-apples PSNR.
+    if test_every_env:
+        test_every = int(test_every_env)
+    else:
+        n_images = _count_train_images(train_data_dir, data_factor=data_factor)
+        test_every = 10_000 if n_images > 0 and n_images < 20 else 8
+
+    refine_stop = int(0.8 * max_steps)
+
     # Keep --normalize-world-space ON even for crop-box trains (Fountain: disabling
     # it cost ~5.6 dB / +48% wall). Transform the user world-space OBB into the
     # gsplat normalized frame so prune / export stay consistent.
-    if crop_box_world is not None:
+    if crop_box_world is not None and not no_normalize:
         try:
             examples_dir = upstream.parent.resolve()
             if str(examples_dir) not in sys.path:
@@ -739,29 +801,41 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
             import numpy as np
 
             np.save(str(np_path), normalize_t)
+            # Live preview reads this to inverse-map SH-0 snapshots to world.
+            os.environ["ROUND3DSPLAT_NORMALIZE_TRANSFORM"] = str(np_path)
             emit(
                 {
                     "type": "log",
                     "level": "info",
                     "message": (
                         "normalize-world-space ON; mapped crop OBB into gsplat frame "
-                        f"(saved {np_path.name})"
+                        f"(saved {np_path.name}); refine_stop_iter={refine_stop}"
                     ),
                 }
             )
-        except Exception as exc:  # noqa: BLE001 — fall back to world-frame crop
-            emit(
-                {
-                    "type": "log",
-                    "level": "warning",
-                    "message": (
-                        f"normalize transform failed ({exc}); "
-                        "training with world-space crop + normalize still enabled"
-                    ),
-                }
-            )
-            crop_box_train = crop_box_world
-            normalize_t = None
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"normalize transform failed ({exc}). "
+                "Fix SfM/sparse inputs, or set ROUND3DSPLAT_NO_NORMALIZE=1 / "
+                "settings.normalize_world_space=false to train with "
+                "--no-normalize-world-space (world-frame crop)."
+            ) from exc
+    elif crop_box_world is not None and no_normalize:
+        crop_box_train = crop_box_world
+        normalize_t = None
+        os.environ.pop("ROUND3DSPLAT_NORMALIZE_TRANSFORM", None)
+        emit(
+            {
+                "type": "log",
+                "level": "warning",
+                "message": (
+                    "normalize-world-space OFF (--no-normalize-world-space); "
+                    "using world-frame crop OBB"
+                ),
+            }
+        )
+    else:
+        os.environ.pop("ROUND3DSPLAT_NORMALIZE_TRANSFORM", None)
 
     # Box-constrained path: run our wrapper (masks + periodic prune) instead of
     # mutating the upstream simple_trainer checkout. Live preview also needs the
@@ -799,6 +873,8 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
         str(max_steps),
         "--test_every",
         str(test_every),
+        "--strategy.refine-stop-iter",
+        str(refine_stop),
     ]
     # cap_max is MCMCStrategy-only (--strategy.cap-max); DefaultStrategy has no cap-max.
     if sub == "mcmc":
@@ -808,34 +884,35 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
         argv.append("--strategy.absgrad")
     if antialiased:
         argv.append("--antialiased")
-    # Always leave normalize-world-space at its Config default (True). Never pass
-    # --no-normalize-world-space for crop boxes — map the OBB instead.
+    if no_normalize or (crop_box_world is not None and normalize_t is None):
+        argv.append("--no-normalize-world-space")
     return argv
 
 
 def configure_train_env(env: dict[str, str] | None = None) -> dict[str, str]:
-    """Ensure Windows JIT/temp dirs live under Round3DSplat ``.local`` (never C:)."""
+    """Ensure Windows JIT/temp dirs live under exe runtime_state or project .cache (never C:)."""
     out = dict(os.environ if env is None else env)
     out.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
     out.setdefault("PYTHONUTF8", "1")
     out.setdefault("PYTHONIOENCODING", "utf-8")
     if os.name == "nt":
-        local_root = Path(r"D:\_CursorProjects\Round3DSplat\.local")
+        local_root = _runtime_cache_root()
         local_root.mkdir(parents=True, exist_ok=True)
         torch_ext = local_root / "torch-extensions"
-        # Honor an already-set TORCH_EXTENSIONS_DIR when it is on D: and not C:.
+        # Honor an already-set TORCH_EXTENSIONS_DIR when it is not on C:.
         cur_ext = (out.get("TORCH_EXTENSIONS_DIR") or "").strip()
         if not cur_ext or cur_ext.upper().startswith("C:"):
             torch_ext.mkdir(parents=True, exist_ok=True)
             out["TORCH_EXTENSIONS_DIR"] = str(torch_ext)
         d_tmp = local_root / "tmp"
         d_tmp.mkdir(parents=True, exist_ok=True)
-        # Force TEMP/TMP onto D: when unset or still pointing at a C: profile temp.
+        # Force TEMP/TMP off C: when unset or still pointing at a C: profile temp.
         for key in ("TEMP", "TMP"):
             cur = (out.get(key) or "").strip()
             if not cur or cur.upper().startswith("C:"):
                 out[key] = str(d_tmp)
     return out
+
 
 
 def real_train(config: dict[str, Any], job_dir: Path | None = None) -> Path:

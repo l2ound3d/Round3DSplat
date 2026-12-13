@@ -22,7 +22,11 @@ MIN_SEED_POINTS = 10
 
 # Match Rust ``splat_core::crop::EXTENT_MAX_SCALE_FRAC``.
 EXTENT_MAX_SCALE_FRAC = 0.08
+# Mid-train floater guard (means that sit outside by >3σ·scale).
 EXTENT_SIGMA_PAST_OBB = 3.0
+# Isolated export: strip Gaussians whose k·σ ellipsoid extends past the OBB
+# (kills edge "white sheet" / pink haze curtains).
+EXPORT_EXTENT_SIGMA = 2.0
 # Dilate seed / background prune box so sky can be absorbed outside the tight crop.
 SEED_DILATE_FACTOR = 3.0
 # Default export opacity floor (sigmoid); drops near-transparent floaters.
@@ -348,33 +352,76 @@ def gaussian_passes_extent_crop(
     *,
     scale_linear: np.ndarray | None = None,
     max_scale: float | None = None,
+    extent_sigma: float = EXPORT_EXTENT_SIGMA,
 ) -> bool:
-    """Keep Gaussian if inside ``crop`` and not a giant / 3σ-past floater."""
+    """Keep Gaussian if inside ``crop`` and not a giant / σ-extent floater.
+
+    ``extent_sigma`` (default 2) rejects Gaussians whose per-axis
+    ``|local| + sigma * scale`` exceeds the OBB half-extent — the main fix for
+    edge curtain / white-sheet artifacts on isolated exports.
+    """
     if not bool(point_in_obb(xyz, crop)[0]):
         return False
     limit = float(crop.extent_max_scale() if max_scale is None else max_scale)
     if scale_linear is None:
         return True
     s = np.asarray(scale_linear, dtype=np.float64).reshape(-1)
+    if s.size < 3:
+        s = np.resize(s, 3)
     m = float(np.max(s)) if s.size else 0.0
     if m > limit:
         return False
-    # 3σ past OBB (mean outside by more than 3*m) — redundant when inside, but
-    # guards callers that skip the contains check.
-    if m > 1e-12:
-        r = rotation_matrix_ypr(
-            float(crop.rotation_deg[0]),
-            float(crop.rotation_deg[1]),
-            float(crop.rotation_deg[2]),
-        )
-        d = np.asarray(xyz, dtype=np.float64).reshape(3) - crop.center.astype(np.float64)
-        local = d @ r
-        half = np.abs(crop.size.astype(np.float64)) * 0.5
-        excess = np.maximum(np.abs(local) - half, 0.0)
-        dist = float(np.linalg.norm(excess))
-        if dist > EXTENT_SIGMA_PAST_OBB * m:
-            return False
+    r = rotation_matrix_ypr(
+        float(crop.rotation_deg[0]),
+        float(crop.rotation_deg[1]),
+        float(crop.rotation_deg[2]),
+    )
+    d = np.asarray(xyz, dtype=np.float64).reshape(3) - crop.center.astype(np.float64)
+    local = d @ r
+    half = np.abs(crop.size.astype(np.float64)) * 0.5
+    sigma = float(extent_sigma)
+    # 2σ (export) / 3σ containment: ellipsoid must stay inside the OBB.
+    if np.any(np.abs(local) + sigma * np.abs(s[:3]) > half + 1e-9):
+        return False
     return True
+
+
+def gaussians_pass_extent_crop_mask(
+    xyz: np.ndarray,
+    crop: CropBox,
+    *,
+    scales_linear: np.ndarray | None = None,
+    max_scale: float | None = None,
+    extent_sigma: float = EXPORT_EXTENT_SIGMA,
+) -> np.ndarray:
+    """Vectorized :func:`gaussian_passes_extent_crop` → bool mask ``(N,)``."""
+    pts = np.asarray(xyz, dtype=np.float64).reshape(-1, 3)
+    n = pts.shape[0]
+    if n == 0:
+        return np.zeros(0, dtype=bool)
+    inside = point_in_obb(pts, crop)
+    if scales_linear is None:
+        return inside
+    scales = np.asarray(scales_linear, dtype=np.float64).reshape(n, -1)
+    if scales.shape[1] < 3:
+        pad = np.zeros((n, 3), dtype=np.float64)
+        pad[:, : scales.shape[1]] = scales
+        scales = pad
+    else:
+        scales = scales[:, :3]
+    limit = float(crop.extent_max_scale() if max_scale is None else max_scale)
+    max_s = np.max(np.abs(scales), axis=1)
+    ok_scale = max_s <= limit
+    r = rotation_matrix_ypr(
+        float(crop.rotation_deg[0]),
+        float(crop.rotation_deg[1]),
+        float(crop.rotation_deg[2]),
+    )
+    local = (pts - crop.center.astype(np.float64)) @ r
+    half = np.abs(crop.size.astype(np.float64)) * 0.5
+    sigma = float(extent_sigma)
+    ok_extent = np.all(np.abs(local) + sigma * np.abs(scales) <= half + 1e-9, axis=1)
+    return inside & ok_scale & ok_extent
 
 
 def filter_ply_positions_ascii_or_binary(
@@ -387,12 +434,15 @@ def filter_ply_positions_ascii_or_binary(
     max_scale: float | None = None,
     reject_giant_scales: bool = True,
     min_opacity: float | None = DEFAULT_EXPORT_MIN_OPACITY,
+    extent_sigma: float = EXPORT_EXTENT_SIGMA,
 ) -> tuple[int, int]:
     """Filter a 3DGS PLY by XYZ (+ optional extent max-scale / opacity), writing ``dst``.
 
     Returns ``(kept, total)``. Pass ``(amin, amax)`` or ``crop=CropBox``.
     When ``scale_0..2`` (log) properties exist and ``reject_giant_scales``,
-    Gaussians with ``max(exp(scale)) > 0.08 * min_box_dim`` are dropped.
+    Gaussians with ``max(exp(scale)) > 0.08 * min_box_dim`` are dropped, and
+    Gaussians whose ``extent_sigma``·σ ellipsoid extends past the OBB are stripped
+    (default 2σ — kills edge curtains on isolated exports).
     When ``min_opacity`` is set and an ``opacity`` (logit) property exists,
     Gaussians with ``sigmoid(opacity) < min_opacity`` are dropped.
     Pass ``crop=None`` with no amin/amax to opacity-prune only (full scene).
@@ -406,6 +456,7 @@ def filter_ply_positions_ascii_or_binary(
         else float(crop_filter.extent_max_scale() if max_scale is None else max_scale)
     )
     opacity_floor = None if min_opacity is None or float(min_opacity) <= 0 else float(min_opacity)
+    sigma = float(extent_sigma)
     raw = Path(src).read_bytes()
     header_end = raw.find(b"end_header\n")
     if header_end < 0:
@@ -466,7 +517,11 @@ def filter_ply_positions_ascii_or_binary(
             return bool(point_in_obb(xyz, crop_filter)[0])
         lin = np.exp(scales_log.astype(np.float64))
         return gaussian_passes_extent_crop(
-            xyz, crop_filter, scale_linear=lin, max_scale=scale_limit
+            xyz,
+            crop_filter,
+            scale_linear=lin,
+            max_scale=scale_limit,
+            extent_sigma=sigma,
         )
 
     if fmt == "ascii":
@@ -524,32 +579,67 @@ def filter_ply_positions_ascii_or_binary(
         offsets.append(stride)
         stride += sizes.get(t, 4)
 
-    def read_f32(record: bytes, prop_i: int) -> float:
-        t = props[prop_i][0]
-        off = offsets[prop_i]
-        if t in ("float", "float32"):
-            return struct.unpack_from("<f", record, off)[0]
-        if t in ("double", "float64"):
-            return float(struct.unpack_from("<d", record, off)[0])
-        raise BoxConstrainError(f"unsupported xyz type {t}")
+    # Vectorized path when all relevant props are float32 (gsplat export).
+    float_props = all(props[i][0] in ("float", "float32") for i in (ix, iy, iz))
+    if float_props and n_vertex > 0 and len(body) >= n_vertex * stride:
+        raw_f = np.frombuffer(body, dtype="<f4", count=n_vertex * (stride // 4))
+        mat = raw_f.reshape(n_vertex, stride // 4)
+        xyz = np.stack([mat[:, offsets[ix] // 4], mat[:, offsets[iy] // 4], mat[:, offsets[iz] // 4]], axis=1)
+        keep = np.ones(n_vertex, dtype=bool)
+        if opacity_floor is not None and iop is not None and props[iop][0] in ("float", "float32"):
+            opa = 1.0 / (1.0 + np.exp(-mat[:, offsets[iop] // 4].astype(np.float64)))
+            keep &= opa >= opacity_floor
+        if crop_filter is not None:
+            if has_scales and scale_limit is not None and all(
+                props[i][0] in ("float", "float32") for i in (is0, is1, is2)
+            ):
+                scales_log = np.stack(
+                    [
+                        mat[:, offsets[is0] // 4],
+                        mat[:, offsets[is1] // 4],
+                        mat[:, offsets[is2] // 4],
+                    ],
+                    axis=1,
+                )
+                scales_lin = np.exp(scales_log.astype(np.float64))
+                keep &= gaussians_pass_extent_crop_mask(
+                    xyz,
+                    crop_filter,
+                    scales_linear=scales_lin,
+                    max_scale=scale_limit,
+                    extent_sigma=sigma,
+                )
+            else:
+                keep &= point_in_obb(xyz, crop_filter)
+        kept_idx = np.nonzero(keep)[0]
+        kept_records = [body[i * stride : (i + 1) * stride] for i in kept_idx]
+    else:
+        def read_f32(record: bytes, prop_i: int) -> float:
+            t = props[prop_i][0]
+            off = offsets[prop_i]
+            if t in ("float", "float32"):
+                return struct.unpack_from("<f", record, off)[0]
+            if t in ("double", "float64"):
+                return float(struct.unpack_from("<d", record, off)[0])
+            raise BoxConstrainError(f"unsupported xyz type {t}")
 
-    for i in range(n_vertex):
-        rec = body[i * stride : (i + 1) * stride]
-        if len(rec) < stride:
-            break
-        xyz = np.asarray(
-            [read_f32(rec, ix), read_f32(rec, iy), read_f32(rec, iz)],
-            dtype=np.float32,
-        )
-        scales_log = None
-        if has_scales:
-            scales_log = np.asarray(
-                [read_f32(rec, is0), read_f32(rec, is1), read_f32(rec, is2)],
+        for i in range(n_vertex):
+            rec = body[i * stride : (i + 1) * stride]
+            if len(rec) < stride:
+                break
+            xyz = np.asarray(
+                [read_f32(rec, ix), read_f32(rec, iy), read_f32(rec, iz)],
                 dtype=np.float32,
             )
-        opacity_logit = read_f32(rec, iop) if iop is not None else None
-        if keep_vertex(xyz, scales_log, opacity_logit):
-            kept_records.append(rec)
+            scales_log = None
+            if has_scales:
+                scales_log = np.asarray(
+                    [read_f32(rec, is0), read_f32(rec, is1), read_f32(rec, is2)],
+                    dtype=np.float32,
+                )
+            opacity_logit = read_f32(rec, iop) if iop is not None else None
+            if keep_vertex(xyz, scales_log, opacity_logit):
+                kept_records.append(rec)
 
     new_header = []
     for line in lines:
@@ -837,22 +927,147 @@ def compute_normalize_transform_for_data_dir(data_dir: Path) -> np.ndarray:
 
 
 def _quat_multiply(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
-    """Hamilton product; quats are ``(w, x, y, z)``."""
-    w1, x1, y1, z1 = q1
-    w2, x2, y2, z2 = q2
-    return np.asarray(
+    """Hamilton product; quats are ``(w, x, y, z)``. Supports ``(..., 4)`` batches."""
+    q1 = np.asarray(q1, dtype=np.float64)
+    q2 = np.asarray(q2, dtype=np.float64)
+    w1, x1, y1, z1 = q1[..., 0], q1[..., 1], q1[..., 2], q1[..., 3]
+    w2, x2, y2, z2 = q2[..., 0], q2[..., 1], q2[..., 2], q2[..., 3]
+    return np.stack(
         [
             w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
             w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
             w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
             w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
         ],
-        dtype=np.float64,
+        axis=-1,
     )
 
 
+def _orthonormalize_rotation(linear: np.ndarray) -> np.ndarray:
+    """Polar orthonormalize a 3x3 linear map (proper rotation)."""
+    u, _, vt = np.linalg.svd(np.asarray(linear, dtype=np.float64))
+    r = u @ vt
+    if np.linalg.det(r) < 0:
+        u = u.copy()
+        u[:, -1] *= -1.0
+        r = u @ vt
+    return r
+
+
+def _wigner_d_element(l: int, mp: int, m: int, cb2: float, sb2: float) -> float:
+    from math import factorial
+
+    pref = np.sqrt(
+        factorial(l + mp) * factorial(l - mp) * factorial(l + m) * factorial(l - m)
+    )
+    s = 0.0
+    kmin = max(0, m - mp)
+    kmax = min(l - mp, l + m)
+    for k in range(kmin, kmax + 1):
+        den = (
+            factorial(l - mp - k)
+            * factorial(l + m - k)
+            * factorial(k + mp - m)
+            * factorial(k)
+        )
+        term = ((-1) ** (k + mp - m)) / den
+        term *= (cb2 ** (2 * l + m - mp - 2 * k)) * (sb2 ** (2 * k + mp - m))
+        s += term
+    return float(pref * s)
+
+
+def _wigner_d_matrix(l: int, beta: float) -> np.ndarray:
+    """Wigner-d d^l_{m'm}(beta) with rows/cols ordered m=-l..+l."""
+    n = 2 * l + 1
+    d = np.zeros((n, n), dtype=np.float64)
+    cb2 = np.cos(beta / 2.0)
+    sb2 = np.sin(beta / 2.0)
+    ms = list(range(-l, l + 1))
+    for mi, m in enumerate(ms):
+        for mj, mp in enumerate(ms):
+            d[mj, mi] = _wigner_d_element(l, mp, m, cb2, sb2)
+    return d
+
+
+def _complex_to_real_sh_u(l: int) -> np.ndarray:
+    """Unitary map complex SH (m=-l..l) -> real SH (m=-l..l)."""
+    n = 2 * l + 1
+    u = np.zeros((n, n), dtype=np.complex128)
+    mid = l
+    u[mid, mid] = 1.0 + 0j
+    s2 = 1.0 / np.sqrt(2.0)
+    for m in range(1, l + 1):
+        i_pos = mid + m
+        i_neg = mid - m
+        phase = (-1) ** m
+        u[i_pos, i_pos] = s2 * phase
+        u[i_pos, i_neg] = s2
+        u[i_neg, i_pos] = -1j * s2 * phase
+        u[i_neg, i_neg] = 1j * s2
+    return u
+
+
+def _real_sh_rotation_matrix(l: int, r: np.ndarray) -> np.ndarray:
+    """Real-SH band-l rotation matrix for directions transformed by r."""
+    r = np.asarray(r, dtype=np.float64)
+    sy = float(np.sqrt(r[0, 2] ** 2 + r[1, 2] ** 2))
+    if sy > 1e-8:
+        alpha = np.arctan2(r[1, 2], r[0, 2])
+        beta = np.arctan2(sy, r[2, 2])
+        gamma = np.arctan2(r[2, 1], -r[2, 0])
+    else:
+        alpha = np.arctan2(-r[0, 1], r[1, 1])
+        beta = 0.0 if r[2, 2] > 0 else np.pi
+        gamma = 0.0
+    ms = np.arange(-l, l + 1, dtype=np.float64)
+    dz_a = np.diag(np.exp(-1j * alpha * ms))
+    dy = _wigner_d_matrix(l, beta).astype(np.complex128)
+    dz_g = np.diag(np.exp(-1j * gamma * ms))
+    d_complex = dz_a @ dy @ dz_g
+    u = _complex_to_real_sh_u(l)
+    r_real = u @ d_complex @ u.conj().T
+    return np.real(r_real)
+
+
+def rotate_sh_rest_bands(
+    rest_per_channel: np.ndarray,
+    r_t: np.ndarray,
+) -> np.ndarray:
+    """Rotate Inria 3DGS f_rest bands 1-3 by R^T.
+
+    rest_per_channel is (N, 15) (or (15,)) — one RGB channel's rest
+    coeffs (deg1:3 + deg2:5 + deg3:7). r_t rotates directions.
+    """
+    rest = np.asarray(rest_per_channel, dtype=np.float64)
+    single = rest.ndim == 1
+    if single:
+        rest = rest.reshape(1, -1)
+    n, k = rest.shape
+    out = rest.copy()
+    r_t = _orthonormalize_rotation(r_t)
+
+    if k >= 3:
+        # Band 1: Inria uses (-y, z, -x)·(c0,c1,c2); XYZ vector v=[-c2,-c0,c1].
+        c0, c1, c2 = rest[:, 0], rest[:, 1], rest[:, 2]
+        v = np.stack([-c2, -c0, c1], axis=1)
+        v2 = (r_t @ v.T).T
+        out[:, 0] = -v2[:, 1]
+        out[:, 1] = v2[:, 2]
+        out[:, 2] = -v2[:, 0]
+
+    if k >= 8:
+        r2 = _real_sh_rotation_matrix(2, r_t)
+        out[:, 3:8] = (r2 @ rest[:, 3:8].T).T
+
+    if k >= 15:
+        r3 = _real_sh_rotation_matrix(3, r_t)
+        out[:, 8:15] = (r3 @ rest[:, 8:15].T).T
+
+    return out[0] if single else out
+
+
 def _rotation_to_quat(r: np.ndarray) -> np.ndarray:
-    """Rotation matrix → ``(w, x, y, z)`` quaternion."""
+    """Rotation matrix -> (w, x, y, z) quaternion."""
     r = np.asarray(r, dtype=np.float64)
     tr = float(r[0, 0] + r[1, 1] + r[2, 2])
     if tr > 0:
@@ -884,31 +1099,79 @@ def _rotation_to_quat(r: np.ndarray) -> np.ndarray:
     return q / n if n > 0 else np.asarray([1.0, 0.0, 0.0, 0.0])
 
 
-def unnormalize_ply_similarity(
-    src: Path,
-    dst: Path,
+def unnormalize_gaussians(
+    means: np.ndarray,
+    scales_log: np.ndarray | None,
+    quats: np.ndarray | None,
     matrix: np.ndarray,
-) -> int:
-    """Apply ``inv(T)`` to PLY means / log-scales / quats (normalized → world).
+    *,
+    sh_rest_channel_major: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Apply inv(T) to means / log-scales / quats / optional SH rest.
 
-    Returns vertex count written. SH coefficients are left as-is (viewer crop /
-    isolation only requires matching XYZ frame).
+    sh_rest_channel_major is (N, 45) = [R×15|G×15|B×15] when present.
+    Returns updated arrays (SH rest rotated by R^T of the inv rotation).
     """
     t = np.asarray(matrix, dtype=np.float64)
     t_inv = np.linalg.inv(t)
     linear = t_inv[:3, :3]
     translate = t_inv[:3, 3]
-    scale = similarity_scale(t)  # forward scale; inv scale = 1/s
+    scale = similarity_scale(t)
     inv_scale = 1.0 / max(scale, 1e-12)
-    # Prefer polar-style orthonormalization of linear for quat.
-    u, _, vt = np.linalg.svd(linear)
-    r_inv = u @ vt
-    if np.linalg.det(r_inv) < 0:
-        u[:, -1] *= -1
-        r_inv = u @ vt
+    r_inv = _orthonormalize_rotation(linear)
+    r_t = r_inv.T  # rotate SH bands by R^T
     q_r = _rotation_to_quat(r_inv)
-    log_scale_delta = float(np.log(inv_scale))
+    log_delta = float(np.log(inv_scale))
 
+    means = np.asarray(means, dtype=np.float64).reshape(-1, 3)
+    means_out = means @ linear.T + translate
+
+    scales_out = None
+    if scales_log is not None:
+        scales_out = np.asarray(scales_log, dtype=np.float64).reshape(-1, 3) + log_delta
+
+    quats_out = None
+    if quats is not None:
+        q = np.asarray(quats, dtype=np.float64).reshape(-1, 4)
+        nrm = np.linalg.norm(q, axis=1, keepdims=True)
+        nrm = np.maximum(nrm, 1e-12)
+        q = q / nrm
+        q_r_b = np.broadcast_to(q_r.reshape(1, 4), q.shape)
+        q2 = _quat_multiply(q_r_b, q)
+        q2 /= np.maximum(np.linalg.norm(q2, axis=1, keepdims=True), 1e-12)
+        quats_out = q2
+
+    rest_out = None
+    if sh_rest_channel_major is not None:
+        rest = np.asarray(sh_rest_channel_major, dtype=np.float64)
+        if rest.ndim == 1:
+            rest = rest.reshape(1, -1)
+        n = rest.shape[0]
+        sh_dim = rest.shape[1] // 3
+        rest_out = rest.copy()
+        for ch in range(3):
+            sl = slice(ch * sh_dim, (ch + 1) * sh_dim)
+            band = rest[:, sl]
+            if sh_dim >= 3:
+                tmp = np.zeros((n, 15), dtype=np.float64)
+                take = min(sh_dim, 15)
+                tmp[:, :take] = band[:, :take]
+                rotated = rotate_sh_rest_bands(tmp, r_t)
+                rest_out[:, sl] = rotated[:, :sh_dim]
+
+    return means_out, scales_out, quats_out, rest_out
+
+
+def unnormalize_ply_similarity(
+    src: Path,
+    dst: Path,
+    matrix: np.ndarray,
+) -> int:
+    """Apply inv(T) to PLY means / log-scales / quats / SH bands 1-3.
+
+    Vectorized for binary little-endian gsplat exports. Returns vertex count.
+    """
+    t = np.asarray(matrix, dtype=np.float64)
     raw = Path(src).read_bytes()
     header_end = raw.find(b"end_header\n")
     header_term = b"end_header\n"
@@ -945,140 +1208,111 @@ def unnormalize_ply_similarity(
         return idx
 
     ix, iy, iz = require_prop("x"), require_prop("y"), require_prop("z")
-    iq0 = prop_index("rot_0")
-    iq1 = prop_index("rot_1")
-    iq2 = prop_index("rot_2")
-    iq3 = prop_index("rot_3")
-    is0, is1, is2 = prop_index("scale_0"), prop_index("scale_1"), prop_index("scale_2")
-    has_quat = None not in (iq0, iq1, iq2, iq3)
-    has_scales = None not in (is0, is1, is2)
+    iq = [prop_index(f"rot_{i}") for i in range(4)]
+    isc = [prop_index(f"scale_{i}") for i in range(3)]
+    has_quat = all(i is not None for i in iq)
+    has_scales = all(i is not None for i in isc)
+    rest_idxs = [prop_index(f"f_rest_{i}") for i in range(45)]
+    rest_present = [i for i in rest_idxs if i is not None]
     body = raw[len(header_bytes) :]
 
-    if fmt == "ascii":
-        out_lines: list[str] = []
-        for line in body.decode("utf-8", errors="replace").splitlines():
-            if not line.strip():
-                continue
-            parts = line.split()
-            if len(parts) < len(props):
-                continue
-            xyz = np.asarray(
-                [float(parts[ix]), float(parts[iy]), float(parts[iz])],
-                dtype=np.float64,
-            )
-            xyz_n = linear @ xyz + translate
-            parts[ix] = f"{xyz_n[0]:.8g}"
-            parts[iy] = f"{xyz_n[1]:.8g}"
-            parts[iz] = f"{xyz_n[2]:.8g}"
-            if has_scales:
-                for si in (is0, is1, is2):
-                    parts[si] = f"{float(parts[si]) + log_scale_delta:.8g}"
-            if has_quat:
-                q = np.asarray(
-                    [
-                        float(parts[iq0]),
-                        float(parts[iq1]),
-                        float(parts[iq2]),
-                        float(parts[iq3]),
-                    ],
-                    dtype=np.float64,
-                )
-                qn = np.linalg.norm(q)
-                if qn > 0:
-                    q = q / qn
-                q2 = _quat_multiply(q_r, q)
-                q2 /= max(np.linalg.norm(q2), 1e-12)
-                parts[iq0] = f"{q2[0]:.8g}"
-                parts[iq1] = f"{q2[1]:.8g}"
-                parts[iq2] = f"{q2[2]:.8g}"
-                parts[iq3] = f"{q2[3]:.8g}"
-            out_lines.append(" ".join(parts))
-        out = header_bytes + ("\n".join(out_lines) + ("\n" if out_lines else "")).encode(
-            "utf-8"
+    if fmt == "binary_little_endian" and all(p[0] in ("float", "float32") for p in props):
+        stride = 4 * len(props)
+        if n_vertex <= 0 or len(body) < n_vertex * stride:
+            raise BoxConstrainError(f"PLY body too short: {src}")
+        mat = np.frombuffer(body, dtype="<f4", count=n_vertex * len(props)).reshape(
+            n_vertex, len(props)
         )
+        means = np.stack([mat[:, ix], mat[:, iy], mat[:, iz]], axis=1).astype(np.float64)
+        scales = (
+            np.stack([mat[:, isc[0]], mat[:, isc[1]], mat[:, isc[2]]], axis=1).astype(np.float64)
+            if has_scales
+            else None
+        )
+        quats = (
+            np.stack([mat[:, iq[0]], mat[:, iq[1]], mat[:, iq[2]], mat[:, iq[3]]], axis=1).astype(
+                np.float64
+            )
+            if has_quat
+            else None
+        )
+        rest = None
+        if len(rest_present) >= 9:
+            rest = np.stack([mat[:, i] for i in rest_present], axis=1).astype(np.float64)
+            if rest.shape[1] < 45:
+                pad = np.zeros((n_vertex, 45), dtype=np.float64)
+                pad[:, : rest.shape[1]] = rest
+                rest = pad
+        means_o, scales_o, quats_o, rest_o = unnormalize_gaussians(
+            means, scales, quats, t, sh_rest_channel_major=rest
+        )
+        out = mat.copy()
+        out[:, ix] = means_o[:, 0]
+        out[:, iy] = means_o[:, 1]
+        out[:, iz] = means_o[:, 2]
+        if scales_o is not None:
+            out[:, isc[0]] = scales_o[:, 0]
+            out[:, isc[1]] = scales_o[:, 1]
+            out[:, isc[2]] = scales_o[:, 2]
+        if quats_o is not None:
+            out[:, iq[0]] = quats_o[:, 0]
+            out[:, iq[1]] = quats_o[:, 1]
+            out[:, iq[2]] = quats_o[:, 2]
+            out[:, iq[3]] = quats_o[:, 3]
+        if rest_o is not None:
+            for j, pi in enumerate(rest_present):
+                out[:, pi] = rest_o[:, j]
         Path(dst).parent.mkdir(parents=True, exist_ok=True)
-        Path(dst).write_bytes(out)
-        return len(out_lines)
+        Path(dst).write_bytes(header_bytes + out.astype("<f4", copy=False).tobytes())
+        return n_vertex
 
-    if fmt != "binary_little_endian":
+    if fmt != "ascii":
         raise BoxConstrainError(f"unsupported PLY format {fmt}")
-
-    sizes = {
-        "float": 4,
-        "float32": 4,
-        "double": 8,
-        "float64": 8,
-        "uchar": 1,
-        "uint8": 1,
-        "char": 1,
-        "int": 4,
-        "int32": 4,
-        "uint": 4,
-        "uint32": 4,
-        "short": 2,
-        "ushort": 2,
-    }
-    stride = 0
-    offsets: list[int] = []
-    for t_name, _n in props:
-        offsets.append(stride)
-        stride += sizes.get(t_name, 4)
-
-    def read_f32(record: bytearray, prop_i: int) -> float:
-        t_name = props[prop_i][0]
-        off = offsets[prop_i]
-        if t_name in ("float", "float32"):
-            return struct.unpack_from("<f", record, off)[0]
-        if t_name in ("double", "float64"):
-            return float(struct.unpack_from("<d", record, off)[0])
-        raise BoxConstrainError(f"unsupported float type {t_name}")
-
-    def write_f32(record: bytearray, prop_i: int, value: float) -> None:
-        t_name = props[prop_i][0]
-        off = offsets[prop_i]
-        if t_name in ("float", "float32"):
-            struct.pack_into("<f", record, off, float(value))
-        elif t_name in ("double", "float64"):
-            struct.pack_into("<d", record, off, float(value))
-        else:
-            raise BoxConstrainError(f"unsupported float type {t_name}")
-
-    out_body = bytearray()
-    for i in range(n_vertex):
-        rec = bytearray(body[i * stride : (i + 1) * stride])
-        if len(rec) < stride:
-            break
-        xyz = np.asarray(
-            [read_f32(rec, ix), read_f32(rec, iy), read_f32(rec, iz)],
-            dtype=np.float64,
+    out_lines: list[str] = []
+    for line in body.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) < len(props):
+            continue
+        means = np.asarray([[float(parts[ix]), float(parts[iy]), float(parts[iz])]])
+        scales = (
+            np.asarray([[float(parts[isc[0]]), float(parts[isc[1]]), float(parts[isc[2]])]])
+            if has_scales
+            else None
         )
-        xyz_n = linear @ xyz + translate
-        write_f32(rec, ix, xyz_n[0])
-        write_f32(rec, iy, xyz_n[1])
-        write_f32(rec, iz, xyz_n[2])
-        if has_scales:
-            for si in (is0, is1, is2):
-                write_f32(rec, si, read_f32(rec, si) + log_scale_delta)
-        if has_quat:
-            q = np.asarray(
-                [
-                    read_f32(rec, iq0),
-                    read_f32(rec, iq1),
-                    read_f32(rec, iq2),
-                    read_f32(rec, iq3),
-                ],
-                dtype=np.float64,
+        quats = (
+            np.asarray(
+                [[float(parts[iq[0]]), float(parts[iq[1]]), float(parts[iq[2]]), float(parts[iq[3]])]]
             )
-            qn = np.linalg.norm(q)
-            if qn > 0:
-                q = q / qn
-            q2 = _quat_multiply(q_r, q)
-            q2 /= max(np.linalg.norm(q2), 1e-12)
-            write_f32(rec, iq0, q2[0])
-            write_f32(rec, iq1, q2[1])
-            write_f32(rec, iq2, q2[2])
-            write_f32(rec, iq3, q2[3])
-        out_body.extend(rec)
+            if has_quat
+            else None
+        )
+        rest = None
+        if len(rest_present) >= 9:
+            rest = np.asarray([[float(parts[i]) for i in rest_present]], dtype=np.float64)
+            if rest.shape[1] < 45:
+                pad = np.zeros((1, 45), dtype=np.float64)
+                pad[:, : rest.shape[1]] = rest
+                rest = pad
+        means_o, scales_o, quats_o, rest_o = unnormalize_gaussians(
+            means, scales, quats, t, sh_rest_channel_major=rest
+        )
+        parts[ix] = f"{means_o[0, 0]:.8g}"
+        parts[iy] = f"{means_o[0, 1]:.8g}"
+        parts[iz] = f"{means_o[0, 2]:.8g}"
+        if scales_o is not None:
+            for j, pi in enumerate(isc):
+                parts[pi] = f"{scales_o[0, j]:.8g}"
+        if quats_o is not None:
+            for j, pi in enumerate(iq):
+                parts[pi] = f"{quats_o[0, j]:.8g}"
+        if rest_o is not None:
+            for j, pi in enumerate(rest_present):
+                parts[pi] = f"{rest_o[0, j]:.8g}"
+        out_lines.append(" ".join(parts))
     Path(dst).parent.mkdir(parents=True, exist_ok=True)
-    Path(dst).write_bytes(header_bytes + bytes(out_body))
-    return n_vertex
+    Path(dst).write_bytes(
+        header_bytes + ("\n".join(out_lines) + ("\n" if out_lines else "")).encode("utf-8")
+    )
+    return len(out_lines)

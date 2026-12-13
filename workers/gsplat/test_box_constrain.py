@@ -335,6 +335,105 @@ class BoxConstrainTests(unittest.TestCase):
         mapped = (c0 @ t[:3, :3].T) + t[:3, 3]
         np.testing.assert_allclose(np.sort(c1, axis=0), np.sort(mapped, axis=0), atol=1e-4)
 
+
+    def test_transform_obb_rotation(self) -> None:
+        """Rotated normalize similarity maps OBB axes through R."""
+        crop = self.box.CropBox(
+            center=np.asarray([1.0, 2.0, 3.0], dtype=np.float32),
+            size=np.asarray([2.0, 4.0, 6.0], dtype=np.float32),
+            rotation_deg=np.asarray([0.0, 0.0, 0.0], dtype=np.float32),
+        )
+        # 90 deg about Z: x->y, y->-x
+        ang = np.deg2rad(90.0)
+        c, s = np.cos(ang), np.sin(ang)
+        t = np.eye(4, dtype=np.float64)
+        t[:3, :3] = np.asarray([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+        t[:3, 3] = np.asarray([10.0, 0.0, 0.0])
+        out = self.box.transform_obb(crop, t)
+        expected_center = t[:3, :3] @ crop.center.astype(np.float64) + t[:3, 3]
+        np.testing.assert_allclose(out.center, expected_center, atol=1e-5)
+        np.testing.assert_allclose(out.size, crop.size, atol=1e-4)
+        # Corners must map.
+        c0 = crop.corners()
+        mapped = (c0 @ t[:3, :3].T) + t[:3, 3]
+        c1 = out.corners()
+        np.testing.assert_allclose(np.sort(c1, axis=0), np.sort(mapped, axis=0), atol=1e-4)
+
+    def test_unnormalize_gaussians_inverse_of_normalize(self) -> None:
+        """inv(T) restores means / log-scales after a uniform similarity."""
+        rng = np.random.default_rng(0)
+        means = rng.normal(size=(8, 3))
+        scales = rng.normal(size=(8, 3)) * 0.1
+        # Unit quats
+        q = rng.normal(size=(8, 4))
+        q /= np.linalg.norm(q, axis=1, keepdims=True)
+        t = np.eye(4, dtype=np.float64)
+        t[:3, :3] *= 2.5
+        t[:3, 3] = np.asarray([1.0, -2.0, 0.5])
+        # Apply T then inv(T) via unnormalize (which applies inv).
+        means_n = means @ t[:3, :3].T + t[:3, 3]
+        scales_n = scales + np.log(2.5)
+        # Rotate quats by R of T
+        r = t[:3, :3] / 2.5
+        # Use unnormalize on normalized values
+        means_o, scales_o, quats_o, _ = self.box.unnormalize_gaussians(
+            means_n, scales_n, q, t
+        )
+        np.testing.assert_allclose(means_o, means, atol=1e-6)
+        np.testing.assert_allclose(scales_o, scales, atol=1e-6)
+
+    def test_rotate_sh_rest_bands_identity_and_rt(self) -> None:
+        """Identity leaves SH rest unchanged; R^T round-trips band-1 XYZ."""
+        rng = np.random.default_rng(1)
+        rest = rng.normal(size=(5, 15))
+        out = self.box.rotate_sh_rest_bands(rest, np.eye(3))
+        np.testing.assert_allclose(out, rest, atol=1e-10)
+        # 90 deg Y then apply R and R^T on band 1
+        ang = np.deg2rad(90.0)
+        c, s = np.cos(ang), np.sin(ang)
+        r = np.asarray([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
+        once = self.box.rotate_sh_rest_bands(rest, r.T)
+        back = self.box.rotate_sh_rest_bands(once, r)
+        np.testing.assert_allclose(back[:, :3], rest[:, :3], atol=1e-6)
+
+    def test_unnormalize_ply_binary_vectorized(self) -> None:
+        """Binary PLY unnormalize maps means by inv(T)."""
+        with d_safe_tempdir() as tmp:
+            src = Path(tmp) / "in.ply"
+            dst = Path(tmp) / "out.ply"
+            header = (
+                "ply\nformat binary_little_endian 1.0\n"
+                "element vertex 2\n"
+                "property float x\nproperty float y\nproperty float z\n"
+                "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+                "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+                "end_header\n"
+            ).encode("ascii")
+            # Two verts: means (1,0,0) and (0,1,0); log-scale 0; quat identity
+            rows = np.asarray(
+                [
+                    [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                ],
+                dtype="<f4",
+            )
+            src.write_bytes(header + rows.tobytes())
+            t = np.eye(4, dtype=np.float64)
+            t[:3, :3] *= 2.0
+            t[0, 3] = 3.0
+            n = self.box.unnormalize_ply_similarity(src, dst, t)
+            self.assertEqual(n, 2)
+            raw = dst.read_bytes()
+            body = raw[raw.index(b"end_header\n") + len(b"end_header\n") :]
+            out = np.frombuffer(body, dtype="<f4").reshape(2, 10)
+            # inv(T): scale 0.5, translate -1.5 on x after scale
+            # means_world = means_n @ R^T * s_inv + t_inv
+            # For T = [[2,0,0,3],[0,2,0,0],[0,0,2,0],[0,0,0,1]],
+            # inv: scale 0.5, translate (-1.5,0,0)
+            np.testing.assert_allclose(out[0, :3], [ (1.0 - 3.0) / 2.0, 0.0, 0.0 ], atol=1e-5)
+            np.testing.assert_allclose(out[1, :3], [ (0.0 - 3.0) / 2.0, 0.5, 0.0 ], atol=1e-5)
+            np.testing.assert_allclose(out[:, 3:6], -np.log(2.0), atol=1e-5)
+
     def test_ypr_roundtrip_identity(self) -> None:
         r = self.box.rotation_matrix_ypr(25.0, -12.0, 8.0)
         ypr = self.box.ypr_degrees_from_rotation(r)

@@ -172,11 +172,26 @@ class BuildArgvTests(unittest.TestCase):
             (data / "images").mkdir()
             cfg = self._config("mcmc", data_dir=str(data), output_dir=str(out))
             cfg["crop_aabb"] = {"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]}
+            import numpy as np
+
+            eye = np.eye(4, dtype=np.float64)
             with (
-                mock.patch.dict(os.environ, {"ROUND3DSPLAT_DATA_FACTOR": ""}, clear=False),
+                mock.patch.dict(
+                    os.environ,
+                    {"ROUND3DSPLAT_DATA_FACTOR": "", "ROUND3DSPLAT_TEST_EVERY": ""},
+                    clear=False,
+                ),
                 mock.patch.object(self.worker, "emit"),
                 mock.patch.object(self.worker, "ensure_downsampled_images"),
+                mock.patch(
+                    "box_constrain.compute_normalize_transform_for_data_dir",
+                    return_value=eye,
+                ),
             ):
+                # 11 fake images → prod default test_every=10000 for <20 imgs.
+                img_dir = data / "images"
+                for i in range(11):
+                    (img_dir / f"img{i:02d}.jpg").write_bytes(b"x")
                 argv = self.worker.build_simple_trainer_argv(cfg, trainer=trainer)
                 # Env is restored when patch.dict exits — assert inside the block.
                 self.assertEqual(
@@ -189,6 +204,9 @@ class BuildArgvTests(unittest.TestCase):
             # M15: keep normalize-world-space ON; OBB is mapped into gsplat frame.
             self.assertNotIn("--no-normalize-world-space", argv)
             self.assertEqual(argv[argv.index("--test_every") + 1], "10000")
+            # Default _config max_steps=30_000 → refine_stop = int(0.8 * 30000) = 24000.
+            self.assertEqual(argv[argv.index("--strategy.refine-stop-iter") + 1], "24000")
+            self.assertTrue((out / "normalize_transform.npy").is_file())
             staged = out / "data_cropped"
             train_data = Path(argv[argv.index("--data_dir") + 1])
             self.assertEqual(train_data, staged.resolve())
@@ -291,15 +309,13 @@ class BuildArgvTests(unittest.TestCase):
             self.assertTrue(Path(argv[argv.index("--result_dir") + 1]).is_absolute())
             env = captured["kwargs"].get("env") or {}
             if os.name == "nt":
-                self.assertEqual(
-                    env.get("TORCH_EXTENSIONS_DIR"),
-                    str(Path(r"D:\_CursorProjects\Round3DSplat\.local\torch-extensions")),
-                )
-                temp = str(env.get("TEMP", "")).replace("/", "\\")
-                self.assertTrue(
-                    temp.upper().startswith(r"D:\_CURSORPROJECTS\ROUND3DSPLAT\.LOCAL")
-                    or temp.startswith(r"D:\_CursorProjects\Round3DSplat\.local")
-                )
+                ext = str(env.get("TORCH_EXTENSIONS_DIR") or "")
+                self.assertTrue(ext, "TORCH_EXTENSIONS_DIR must be set")
+                self.assertFalse(ext.upper().startswith("C:"))
+                self.assertTrue(ext.replace("/", "\\").endswith("torch-extensions"))
+                temp = str(env.get("TEMP") or "")
+                self.assertTrue(temp, "TEMP must be set")
+                self.assertFalse(temp.upper().startswith("C:"))
 
     def test_configure_train_env_windows_torch_ext(self) -> None:
         if os.name != "nt":
@@ -307,18 +323,11 @@ class BuildArgvTests(unittest.TestCase):
         env = self.worker.configure_train_env(
             {"TEMP": r"C:\Users\someone\AppData\Local\Temp", "TMP": r"C:\Temp"}
         )
-        self.assertEqual(
-            env["TORCH_EXTENSIONS_DIR"],
-            str(Path(r"D:\_CursorProjects\Round3DSplat\.local\torch-extensions")),
-        )
-        self.assertEqual(
-            env["TEMP"],
-            str(Path(r"D:\_CursorProjects\Round3DSplat\.local\tmp")),
-        )
-        self.assertEqual(
-            env["TMP"],
-            str(Path(r"D:\_CursorProjects\Round3DSplat\.local\tmp")),
-        )
+        cache = self.worker._runtime_cache_root()
+        self.assertEqual(env["TORCH_EXTENSIONS_DIR"], str(cache / "torch-extensions"))
+        self.assertEqual(Path(env["TEMP"]).resolve(), (cache / "tmp").resolve())
+        self.assertEqual(Path(env["TMP"]).resolve(), (cache / "tmp").resolve())
+        self.assertFalse(str(Path(env["TEMP"]).resolve()).upper().startswith("C:"))
 
     def test_real_train_absgrad_argv(self) -> None:
         trainer = Path("/repo/examples/simple_trainer.py")

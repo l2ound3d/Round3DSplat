@@ -156,6 +156,53 @@ end_header
     return atomic_write_bytes(path, body.encode("utf-8"))
 
 
+
+def _resolve_normalize_matrix(result_dir: Any = None):
+    """Load normalize ``T`` from env path or ``<result_dir>/normalize_transform.npy``."""
+    import numpy as np
+
+    env = (os.environ.get("ROUND3DSPLAT_NORMALIZE_TRANSFORM") or "").strip()
+    candidates: list[Path] = []
+    if env:
+        candidates.append(Path(env))
+    if result_dir is not None:
+        candidates.append(Path(result_dir) / "normalize_transform.npy")
+    for path in candidates:
+        try:
+            if path.is_file():
+                return np.load(str(path))
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _unnormalize_tensors_if_needed(means, scales, quats, result_dir=None):
+    """Apply ``inv(T)`` to Gaussian tensors when a normalize matrix is present."""
+    import torch
+    import numpy as np
+
+    matrix = _resolve_normalize_matrix(result_dir)
+    if matrix is None:
+        return means, scales, quats
+    try:
+        from box_constrain import unnormalize_gaussians
+    except Exception:  # noqa: BLE001
+        return means, scales, quats
+
+    device = means.device
+    dtype = means.dtype
+    means_np = means.detach().float().cpu().numpy()
+    scales_np = scales.detach().float().cpu().numpy()
+    quats_np = quats.detach().float().cpu().numpy()
+    means_o, scales_o, quats_o, _ = unnormalize_gaussians(
+        means_np, scales_np, quats_np, matrix
+    )
+    means_t = torch.as_tensor(means_o, device=device, dtype=dtype)
+    scales_t = torch.as_tensor(scales_o, device=device, dtype=dtype)
+    quats_t = torch.as_tensor(quats_o, device=device, dtype=dtype)
+    return means_t, scales_t, quats_t
+
+
 class LivePreviewTracker:
     """Stateful cadence + optional SH-0 export during training."""
 
@@ -202,7 +249,11 @@ class LivePreviewTracker:
             return False
 
     def _export_sh0(self, runner: Any, step: int) -> None:
-        """Export means/scales/quats/opacity + SH-0/DC only (empty shN)."""
+        """Export means/scales/quats/opacity + SH-0/DC only (empty shN).
+
+        When world-space normalize is active, apply ``inv(T)`` to pos / log-scale /
+        quat so the live PLY sits in SfM/world (same frame as the crop OBB).
+        """
         import torch
         from gsplat import export_splats
 
@@ -228,13 +279,17 @@ class LivePreviewTracker:
         else:
             sh0 = splats["sh0"]
 
+        means_e, scales_e, quats_e = _unnormalize_tensors_if_needed(
+            means, scales, quats, getattr(cfg, "result_dir", None)
+        )
+
         shN = torch.empty([sh0.shape[0], 0, 3], device=sh0.device)
         tmp = self.path.with_name(self.path.name + f".{os.getpid()}.{step}.tmp")
         try:
             export_splats(
-                means=means,
-                scales=scales,
-                quats=quats,
+                means=means_e,
+                scales=scales_e,
+                quats=quats_e,
                 opacities=opacities,
                 sh0=sh0,
                 shN=shN,

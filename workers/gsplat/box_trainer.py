@@ -252,12 +252,9 @@ def install_patches(
         try:
             return _orig_train(self, *args, **kwargs)
         finally:
-            # Final tight opacity prune so the last PLY is already isolated before
-            # the worker's world-frame export filter.
-            try:
-                prune_outside_obb(self.splats, crop)
-            except Exception:  # noqa: BLE001
-                pass
+            # Isolation comes from dilated mid-train prune + tight world-frame
+            # export filter (worker). No final tight prune here — it was dead
+            # weight once export already strips 2σ extent past the OBB.
             if orig_post is not None:
                 strategy.step_post_backward = orig_post  # type: ignore[method-assign]
 
@@ -272,14 +269,21 @@ def install_patches(
 
 
 def install_train_speed_patches(st: ModuleType) -> Callable[[], None]:
-    """Preload train images into RAM + throttle ``loss.item()`` GPU syncs."""
+    """Preload train images into RAM + throttle ``loss.item()`` GPU syncs.
+
+    When preloading is on, force ``DataLoader(num_workers=0)`` so workers do not
+    fork after the parent fills the RAM cache (and so ``persistent_workers`` is
+    not left True with zero workers).
+    """
     from datasets.colmap import Dataset  # type: ignore
+    import torch.utils.data as tud
 
     preload_on = (os.environ.get("ROUND3DSPLAT_PRELOAD_IMAGES") or "1").strip().lower()
     do_preload = preload_on not in ("0", "false", "no", "off")
 
     _orig_getitem = Dataset.__getitem__
     _orig_runner_init = st.Runner.__init__
+    _orig_dataloader = tud.DataLoader
 
     def _cached_getitem(self, item):  # noqa: ANN001
         import torch
@@ -304,6 +308,15 @@ def install_train_speed_patches(st: ModuleType) -> Callable[[], None]:
 
     Dataset.__getitem__ = _cached_getitem  # type: ignore[method-assign]
 
+    def _dataloader(*args, **kwargs):  # noqa: ANN001
+        if do_preload:
+            kwargs["num_workers"] = 0
+            kwargs["persistent_workers"] = False
+        return _orig_dataloader(*args, **kwargs)
+
+    if do_preload:
+        tud.DataLoader = _dataloader  # type: ignore[misc, assignment]
+
     def _runner_init(self, *args, **kwargs):  # noqa: ANN001
         _orig_runner_init(self, *args, **kwargs)
         if not do_preload:
@@ -312,7 +325,7 @@ def install_train_speed_patches(st: ModuleType) -> Callable[[], None]:
             n = len(self.trainset)
             for i in range(n):
                 _ = self.trainset[i]
-            print(f"[Round3DSplat] preloaded {n} train images into RAM")
+            print(f"[Round3DSplat] preloaded {n} train images into RAM (DataLoader num_workers=0)")
         except Exception as exc:  # noqa: BLE001
             print(f"[Round3DSplat] image preload skipped: {exc}")
 
@@ -321,6 +334,8 @@ def install_train_speed_patches(st: ModuleType) -> Callable[[], None]:
     def uninstall() -> None:
         Dataset.__getitem__ = _orig_getitem  # type: ignore[method-assign]
         st.Runner.__init__ = _orig_runner_init  # type: ignore[method-assign]
+        if do_preload:
+            tud.DataLoader = _orig_dataloader  # type: ignore[misc, assignment]
 
     return uninstall
 
