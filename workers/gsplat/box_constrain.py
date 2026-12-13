@@ -24,29 +24,29 @@ MIN_SEED_POINTS = 10
 EXTENT_MAX_SCALE_FRAC = 0.08
 # Mid-train floater guard (means that sit outside by >3σ·scale).
 EXTENT_SIGMA_PAST_OBB = 3.0
-# Isolated export: extent-aware only (no color / lateral subject culls — those
-# hollowed the fountain into pink fog at ~20k). Mid-train sheet opacity-kills
-# also wrecked Fountain PSNR (~18 vs ~22); isolation is dilated outside-prune
-# + refine_stop settle, then this export filter. Defaults land near ~35–45k on
-# Fountain-P11 (milder 0.88/σ3 left ~63k pink fog; color culls hollowed ~20k).
+# Isolated export (Option 1): train uncropped; prune at export only.
+# Locked to Fountain-P11 **T_bal** (user pick): inset 0.80, σ 3.5, aniso 5,
+# max-scale frac 0.018, opacity ≥ 0.03, boundary scale 8 / face 0.10.
+# No color / lateral subject culls (those hollowed ~20k). Mid-train sheet kills
+# and photometric composites stay OFF by default.
 EXPORT_EXTENT_SIGMA = 3.5
 # Export-only max linear scale vs (inset) OBB.
-EXPORT_EXTENT_MAX_SCALE_FRAC = 0.02
+EXPORT_EXTENT_MAX_SCALE_FRAC = 0.018
 # Reject needle/sheet anisotropies that paint white-wall curtains.
-EXPORT_MAX_ANISOTROPY = 6.0
-# Mild shrink — keep subject body; deep 0.60 inset hollowed into pink fog.
-EXPORT_CROP_INSET = 0.85
+EXPORT_MAX_ANISOTROPY = 5.0
+# Uniform OBB shrink about center (deep ≤0.70 hollowed; 0.85 left peripheral haze).
+EXPORT_CROP_INSET = 0.80
 # Reject if distance-to-face < margin * max_scale (boundary scale cull).
-EXPORT_BOUNDARY_SCALE_MARGIN = 6.0
+EXPORT_BOUNDARY_SCALE_MARGIN = 8.0
 # Absolute face keep-out (world units) for wall-hugging sheets.
-EXPORT_BOUNDARY_FACE_MARGIN = 0.08
+EXPORT_BOUNDARY_FACE_MARGIN = 0.10
 # Dilate seed / background prune box so sky can be absorbed outside the tight crop.
 SEED_DILATE_FACTOR = 3.0
 # Photometric / composite OBB shrink about center (seeds/export keep full crop).
 # Mid of 0.85–0.9 — pulls wall-edge pixels out of the loss ROI.
 PHOTO_OBB_INSET = 0.88
-# Opacity floor for isolated export (Option 1: train uncropped, prune at export).
-DEFAULT_EXPORT_MIN_OPACITY = 0.005
+# Opacity floor for isolated export (T_bal).
+DEFAULT_EXPORT_MIN_OPACITY = 0.03
 
 
 class BoxConstrainError(RuntimeError):
