@@ -1117,8 +1117,8 @@ impl Round3DSplatApp {
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 theme::pill_frame().show(ui, |ui| {
-                    let outer = ui.available_rect_before_wrap();
-                    theme::paint_lit_glass(ui.painter(), outer.expand(6.0), 22.0);
+                    let outer = ui.min_rect();
+                    theme::paint_lit_glass(ui.painter(), outer, 22.0);
                     ui.horizontal(|ui| {
                         self.paint_axis_gizmo(ui);
                         ui.add_space(4.0);
@@ -1140,73 +1140,195 @@ impl Round3DSplatApp {
             });
     }
 
-    /// Corner orientation triad: clickable lobes snap Front/Back/Left/Right/Top/Bottom.
+    /// ±axis orientation triad: depth-sorted, dim negatives, labeled positives,
+    /// hit-test on projected tips (Top/Bottom swap with `flip_up`).
     fn paint_axis_gizmo(&mut self, ui: &mut egui::Ui) {
-        let size = egui::vec2(56.0, 56.0);
+        let size = egui::vec2(60.0, 60.0);
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let c = rect.center();
-        let len = 18.0;
-        // Project simple orthographic triad from current yaw/pitch for feedback,
-        // but hit targets are fixed screen lobes mapped to snaps.
-        let yaw = self.camera.yaw;
-        let pitch = self.camera.pitch;
-        let project = |vx: f32, vy: f32, vz: f32| -> egui::Pos2 {
-            // Lightweight view of unit axes in the widget.
-            let cy = yaw.cos();
-            let sy = yaw.sin();
-            let cp = pitch.cos();
-            let sp = pitch.sin();
-            // Rotate world → camera-ish 2D.
-            let x = vx * cy + vz * sy;
-            let y = vx * (-sy * sp) + vy * cp + vz * (cy * sp);
-            c + egui::vec2(x * len, -y * len)
-        };
-        let axes = [
-            (1.0, 0.0, 0.0, theme::AXIS_X),
-            (0.0, 1.0, 0.0, theme::AXIS_Y),
-            (0.0, 0.0, 1.0, theme::AXIS_Z),
-        ];
-        for (vx, vy, vz, color) in axes {
-            let tip = project(vx, vy, vz);
-            theme::paint_aa_segment(ui.painter(), c, tip, 2.0, color);
-            ui.painter().circle_filled(tip, 4.5, color);
-        }
-        ui.painter()
-            .circle_filled(c, 3.0, egui::Color32::from_rgb(0xF5, 0xF5, 0xF7));
+        let len = 20.0;
 
-        // Clickable lobes around the widget.
-        let hits: [(egui::Vec2, ViewSnap, &str); 6] = [
-            (egui::vec2(0.0, -20.0), ViewSnap::Top, "Top"),
-            (egui::vec2(0.0, 20.0), ViewSnap::Bottom, "Bottom"),
-            (egui::vec2(20.0, 0.0), ViewSnap::Right, "Right"),
-            (egui::vec2(-20.0, 0.0), ViewSnap::Left, "Left"),
-            (egui::vec2(12.0, 12.0), ViewSnap::Front, "Front"),
-            (egui::vec2(-12.0, -12.0), ViewSnap::Back, "Back"),
+        // Project with the live camera basis so flip_up matches the viewport.
+        let eye = self.camera.eye();
+        let target = self.camera.target;
+        let mut forward = [target.x - eye.x, target.y - eye.y, target.z - eye.z];
+        let fl = (forward[0] * forward[0] + forward[1] * forward[1] + forward[2] * forward[2])
+            .sqrt()
+            .max(1e-8);
+        forward = [forward[0] / fl, forward[1] / fl, forward[2] / fl];
+        let world_up = self.camera.up();
+        // right = forward × up
+        let mut right = [
+            forward[1] * world_up.z - forward[2] * world_up.y,
+            forward[2] * world_up.x - forward[0] * world_up.z,
+            forward[0] * world_up.y - forward[1] * world_up.x,
         ];
-        for (i, (offset, snap, label)) in hits.iter().enumerate() {
-            let hit = egui::Rect::from_center_size(c + *offset, egui::vec2(16.0, 16.0));
-            let id = ui.id().with(("orient_hit", i));
-            let resp = ui.interact(hit, id, egui::Sense::click());
-            if resp.hovered() {
-                ui.painter().circle_stroke(
-                    hit.center(),
-                    7.0,
-                    egui::Stroke::new(1.0, theme::ACCENT),
+        let rl = (right[0] * right[0] + right[1] * right[1] + right[2] * right[2])
+            .sqrt()
+            .max(1e-8);
+        right = [right[0] / rl, right[1] / rl, right[2] / rl];
+        // up = right × forward
+        let up = [
+            right[1] * forward[2] - right[2] * forward[1],
+            right[2] * forward[0] - right[0] * forward[2],
+            right[0] * forward[1] - right[1] * forward[0],
+        ];
+        let project = |vx: f32, vy: f32, vz: f32| -> (egui::Pos2, f32) {
+            let sx = vx * right[0] + vy * right[1] + vz * right[2];
+            let sy = vx * up[0] + vy * up[1] + vz * up[2];
+            let depth = vx * forward[0] + vy * forward[1] + vz * forward[2];
+            (c + egui::vec2(sx * len, -sy * len), depth)
+        };
+
+        let (pos_y_snap, neg_y_snap, pos_y_label, neg_y_label) = if self.camera.flip_up {
+            // World up is −Y when flipped.
+            (ViewSnap::Bottom, ViewSnap::Top, "Bottom", "Top")
+        } else {
+            (ViewSnap::Top, ViewSnap::Bottom, "Top", "Bottom")
+        };
+
+        struct Tip {
+            tip: egui::Pos2,
+            depth: f32,
+            color: egui::Color32,
+            positive: bool,
+            label: Option<&'static str>,
+            snap: ViewSnap,
+            snap_name: &'static str,
+        }
+
+        let mut tips = vec![
+            {
+                let (p, d) = project(1.0, 0.0, 0.0);
+                Tip {
+                    tip: p,
+                    depth: d,
+                    color: theme::AXIS_X,
+                    positive: true,
+                    label: Some("X"),
+                    snap: ViewSnap::Right,
+                    snap_name: "Right",
+                }
+            },
+            {
+                let (p, d) = project(-1.0, 0.0, 0.0);
+                Tip {
+                    tip: p,
+                    depth: d,
+                    color: theme::AXIS_X,
+                    positive: false,
+                    label: None,
+                    snap: ViewSnap::Left,
+                    snap_name: "Left",
+                }
+            },
+            {
+                let (p, d) = project(0.0, 1.0, 0.0);
+                Tip {
+                    tip: p,
+                    depth: d,
+                    color: theme::AXIS_Y,
+                    positive: true,
+                    label: Some("Y"),
+                    snap: pos_y_snap,
+                    snap_name: pos_y_label,
+                }
+            },
+            {
+                let (p, d) = project(0.0, -1.0, 0.0);
+                Tip {
+                    tip: p,
+                    depth: d,
+                    color: theme::AXIS_Y,
+                    positive: false,
+                    label: None,
+                    snap: neg_y_snap,
+                    snap_name: neg_y_label,
+                }
+            },
+            {
+                let (p, d) = project(0.0, 0.0, 1.0);
+                Tip {
+                    tip: p,
+                    depth: d,
+                    color: theme::AXIS_Z,
+                    positive: true,
+                    label: Some("Z"),
+                    snap: ViewSnap::Front,
+                    snap_name: "Front",
+                }
+            },
+            {
+                let (p, d) = project(0.0, 0.0, -1.0);
+                Tip {
+                    tip: p,
+                    depth: d,
+                    color: theme::AXIS_Z,
+                    positive: false,
+                    label: None,
+                    snap: ViewSnap::Back,
+                    snap_name: "Back",
+                }
+            },
+        ];
+        // Far tips first (painter's algorithm).
+        tips.sort_by(|a, b| {
+            a.depth
+                .partial_cmp(&b.depth)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let painter = ui.painter();
+        for tip in &tips {
+            let color = if tip.positive {
+                tip.color
+            } else {
+                egui::Color32::from_rgba_unmultiplied(
+                    tip.color.r(),
+                    tip.color.g(),
+                    tip.color.b(),
+                    90,
+                )
+            };
+            let width = if tip.positive { 2.0 } else { 1.35 };
+            theme::paint_aa_segment(painter, c, tip.tip, width, color);
+            let r = if tip.positive { 4.5 } else { 3.0 };
+            painter.circle_filled(tip.tip, r, color);
+            if let Some(label) = tip.label {
+                painter.text(
+                    tip.tip + egui::vec2(6.0, -6.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    label,
+                    theme::section_font(),
+                    tip.color,
                 );
             }
-            if resp.clicked() {
-                self.camera.snap_view(*snap);
-                self.status = format!("View: {label}");
+        }
+        painter.circle_filled(c, 3.0, egui::Color32::from_rgb(0xF5, 0xF5, 0xF7));
+
+        // Hit-test projected tips (not fixed screen lobes).
+        for (i, tip) in tips.iter().enumerate() {
+            let hit = egui::Rect::from_center_size(tip.tip, egui::vec2(16.0, 16.0));
+            let id = ui.id().with(("orient_tip", i));
+            let resp = ui.interact(hit, id, egui::Sense::click());
+            if resp.hovered() {
+                ui.painter()
+                    .circle_stroke(tip.tip, 7.0, egui::Stroke::new(1.0, theme::ACCENT));
             }
-            resp.on_hover_text(format!("Snap {label}"));
+            if resp.clicked() {
+                self.camera.snap_view(tip.snap);
+                self.status = format!("View: {}", tip.snap_name);
+            }
+            resp.on_hover_text(format!("Snap {}", tip.snap_name));
         }
     }
 
     fn draw_inspector(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         let _ = rect;
         let busy = self.pipeline_rx.is_some() || self.export_busy;
+        // Extra vertical gap below the orientation pill (~64px widget + padding + gap).
         egui::Area::new(egui::Id::new("inspector"))
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0 + 52.0))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0 + 108.0))
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 theme::inspector_frame().show(ui, |ui| {
@@ -1725,21 +1847,48 @@ impl Round3DSplatApp {
             .as_ref()
             .map(|g| drawn_splat_count(g))
             .unwrap_or(0);
-        let text = format!("{:.0} FPS · {drawn}", self.fps);
+        let text = format!(
+            "{:.0} fps · {} splats",
+            self.fps,
+            Self::format_splat_count(drawn)
+        );
         egui::Area::new(egui::Id::new("fps_readout"))
             .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(16.0, -18.0))
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
-                theme::pill_frame().show(ui, |ui| {
-                    let r = ui.max_rect().expand(4.0);
-                    theme::paint_lit_glass(ui.painter(), r, 22.0);
-                    ui.label(
-                        egui::RichText::new(text)
-                            .font(theme::numeric_font())
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                });
+                // Slim pill: hairline only, no heavy sheen wash.
+                egui::Frame::new()
+                    .fill(theme::GLASS_FILL)
+                    .stroke(egui::Stroke::new(1.0, theme::HAIRLINE))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 16,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(48),
+                    })
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        ui.label(
+                            egui::RichText::new(text)
+                                .font(theme::numeric_font())
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    });
             });
+    }
+
+    fn format_splat_count(n: u32) -> String {
+        if n == 0 {
+            "0".into()
+        } else if n >= 1_000_000 {
+            format!("{:.1}M", n as f64 / 1_000_000.0)
+        } else if n >= 1_000 {
+            format!("{:.1}k", n as f64 / 1_000.0)
+        } else {
+            n.to_string()
+        }
     }
 
     fn draw_gizmo_readout(&self, ui: &mut egui::Ui, rect: egui::Rect) {

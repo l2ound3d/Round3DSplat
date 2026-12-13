@@ -26,8 +26,6 @@ pub const HAIRLINE: Color32 = Color32::from_rgba_premultiplied(28, 28, 28, 28);
 pub const WHITE_05: Color32 = Color32::from_rgba_premultiplied(13, 13, 13, 13);
 pub const WHITE_08: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
 pub const WHITE_12: Color32 = Color32::from_rgba_premultiplied(31, 31, 31, 31);
-/// Specular top-edge highlight for lit glass.
-pub const SPECULAR_EDGE: Color32 = Color32::from_rgba_premultiplied(55, 55, 55, 55);
 pub const RADIUS: f32 = 16.0;
 
 pub const STUDIO_BOTTOM: Color32 = Color32::from_rgb(0x0E, 0x10, 0x13);
@@ -201,22 +199,59 @@ pub fn dock_frame() -> Frame {
         .inner_margin(Margin::symmetric(12, 8))
 }
 
-/// Paint 1px specular top edge + soft glass sheen into a rounded rect.
-pub fn paint_lit_glass(painter: &egui::Painter, rect: egui::Rect, radius: f32) {
-    let r = CornerRadius::same(radius as u8);
-    // Soft top sheen band.
-    let sheen_h = (rect.height() * 0.38).clamp(10.0, 28.0);
-    let sheen = egui::Rect::from_min_max(
-        rect.left_top(),
-        egui::pos2(rect.right(), rect.top() + sheen_h),
-    );
-    painter.rect_filled(sheen, r, Color32::from_rgba_unmultiplied(255, 255, 255, 10));
-    // 1px specular top edge.
-    let edge = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + radius * 0.55, rect.top() + 0.5),
-        egui::pos2(rect.right() - radius * 0.55, rect.top() + 1.5),
-    );
-    painter.rect_filled(edge, 0.0, SPECULAR_EDGE);
+/// Paint a 1px specular top hairline (no opaque sheen band).
+///
+/// Hairline peaks ~14–18% white at center and fades to 0 at the corners.
+/// Optional ≤4% → 0 vertical wash over ~16–20px.
+pub fn paint_lit_glass(painter: &egui::Painter, rect: egui::Rect, _radius: f32) {
+    // Optional soft vertical fade (≤4% peak → 0 over ~16–20px) — not an opaque band.
+    let fade_h = 16.0_f32.min(rect.height() * 0.4).max(1.0);
+    const FADE_STEPS: i32 = 8;
+    for i in 0..FADE_STEPS {
+        let t0 = i as f32 / FADE_STEPS as f32;
+        let t1 = (i + 1) as f32 / FADE_STEPS as f32;
+        let mid = (t0 + t1) * 0.5;
+        let alpha = ((0.025 * 255.0) * (1.0 - mid)).round() as u8;
+        if alpha < 1 {
+            continue;
+        }
+        let y0 = rect.top() + fade_h * t0;
+        let y1 = rect.top() + fade_h * t1;
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 2.0, y0),
+                egui::pos2(rect.right() - 2.0, y1),
+            ),
+            0.0,
+            Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+        );
+    }
+
+    // 1px specular hairline: ~16% at center → 0 at corners.
+    let y = rect.top() + 0.5;
+    let x0 = rect.left() + 2.0;
+    let x1 = rect.right() - 2.0;
+    let width = (x1 - x0).max(1.0);
+    const SEGS: i32 = 24;
+    for i in 0..SEGS {
+        let u0 = i as f32 / SEGS as f32;
+        let u1 = (i + 1) as f32 / SEGS as f32;
+        let mid = (u0 + u1) * 0.5;
+        // Radial-ish falloff from center (0 at edges).
+        let edge_dist = (2.0 * (mid - 0.5)).abs();
+        let fade = (1.0 - edge_dist).clamp(0.0, 1.0).powf(1.2);
+        let alpha = (0.16 * 255.0 * fade).round() as u8;
+        if alpha < 2 {
+            continue;
+        }
+        paint_aa_segment(
+            painter,
+            egui::pos2(x0 + width * u0, y),
+            egui::pos2(x0 + width * u1, y),
+            1.0,
+            Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+        );
+    }
 }
 
 pub fn accent_button(text: &str) -> egui::Button<'static> {

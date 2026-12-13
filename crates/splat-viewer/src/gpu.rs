@@ -804,45 +804,47 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let origin = u.eye.xyz;
     let ground_y = u.ground.x;
     let dy = dir.y;
-    if (abs(dy) > 1e-5) {
-        let t = (ground_y - origin.y) / dy;
-        if (t > 0.02) {
-            let hit = origin + dir * t;
-            let cx = u.origin.x;
-            let cz = u.origin.y;
-            let fade_r = max(u.origin.z, 1e-3);
-            let half = max(u.ground.y, 1e-3);
-            let step = max(u.ground.z, 1e-3);
-            let peak = u.ground.w;
-            let dx = hit.x - cx;
-            let dz = hit.z - cz;
-            // Outside the drawn square: skip.
-            if (abs(dx) <= half && abs(dz) <= half) {
-                let uv = vec2<f32>(dx, dz) / step;
-                let fw = max(fwidth(uv), vec2<f32>(1e-4, 1e-4));
-                let g = abs(fract(uv - 0.5) - 0.5) / fw;
-                let line = 1.0 - min(min(g.x, g.y), 1.0);
-                // Slightly stronger axes through origin.
-                let ax = abs(uv.x) / fw.x;
-                let az = abs(uv.y) / fw.y;
-                let axis = 1.0 - min(min(ax, az), 1.0);
-                let grid = max(line * 0.85, axis * 1.15);
-                let dist = length(vec2<f32>(dx, dz)) / fade_r;
-                let radial = 1.0 - smoothstep01(0.32, 0.78, dist);
-                // Dissolve when looking along the plane (grazing).
-                let graze = smoothstep01(0.03, 0.20, abs(dy));
-                let a = clamp(peak * grid * radial * graze, 0.0, peak);
-                col = mix(col, vec3<f32>(1.0, 1.0, 1.0), a);
-                // Soft colored axis hints (very low).
-                let ax_a = clamp(peak * 1.6 * axis * radial * graze * (1.0 - min(ax, 1.0)), 0.0, peak * 1.5);
-                let az_a = clamp(peak * 1.6 * axis * radial * graze * (1.0 - min(az, 1.0)), 0.0, peak * 1.5);
-                // Prefer X vs Z by which axis line is closer.
-                if (ax < az) {
-                    col = mix(col, vec3<f32>(1.0, 0.27, 0.23), ax_a * 0.55);
-                } else {
-                    col = mix(col, vec3<f32>(0.04, 0.52, 1.0), az_a * 0.55);
-                }
-            }
+    let cx = u.origin.x;
+    let cz = u.origin.y;
+    let fade_r = max(u.origin.z, 1e-3);
+    let half = max(u.ground.y, 1e-3);
+    let step = max(u.ground.z, 1e-3);
+    let peak = u.ground.w;
+
+    // Stable plane hit for derivatives (even when nearly parallel / behind).
+    let dy_safe = select(dy, 1e-5 * select(-1.0, 1.0, dy >= 0.0), abs(dy) <= 1e-5);
+    let t_raw = (ground_y - origin.y) / dy_safe;
+    let hit = origin + dir * t_raw;
+    let uv = vec2<f32>(hit.x - cx, hit.z - cz) / step;
+    // HARD: fwidth must run unconditionally before any divergent branches.
+    let fw = max(fwidth(uv), vec2<f32>(1e-4, 1e-4));
+
+    let on_plane = abs(dy) > 1e-5 && t_raw > 0.02;
+    let dx = hit.x - cx;
+    let dz = hit.z - cz;
+    let in_square = abs(dx) <= half && abs(dz) <= half;
+    if (on_plane && in_square) {
+        let g = abs(fract(uv - 0.5) - 0.5) / fw;
+        let line = 1.0 - min(min(g.x, g.y), 1.0);
+        // Slightly stronger axes through origin.
+        let ax = abs(uv.x) / fw.x;
+        let az = abs(uv.y) / fw.y;
+        let axis = 1.0 - min(min(ax, az), 1.0);
+        let grid = max(line * 0.85, axis * 1.15);
+        let dist = length(vec2<f32>(dx, dz)) / fade_r;
+        let radial = 1.0 - smoothstep01(0.32, 0.78, dist);
+        // Dissolve when looking along the plane (grazing).
+        let graze = smoothstep01(0.03, 0.20, abs(dy));
+        let a = clamp(peak * grid * radial * graze, 0.0, peak);
+        col = mix(col, vec3<f32>(1.0, 1.0, 1.0), a);
+        // Soft colored axis hints (very low).
+        let ax_a = clamp(peak * 1.6 * axis * radial * graze * (1.0 - min(ax, 1.0)), 0.0, peak * 1.5);
+        let az_a = clamp(peak * 1.6 * axis * radial * graze * (1.0 - min(az, 1.0)), 0.0, peak * 1.5);
+        // Prefer X vs Z by which axis line is closer.
+        if (ax < az) {
+            col = mix(col, vec3<f32>(1.0, 0.27, 0.23), ax_a * 0.55);
+        } else {
+            col = mix(col, vec3<f32>(0.04, 0.52, 1.0), az_a * 0.55);
         }
     }
     return vec4<f32>(col, 1.0);

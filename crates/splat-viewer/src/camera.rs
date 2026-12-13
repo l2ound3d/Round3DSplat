@@ -107,7 +107,12 @@ impl OrbitCamera {
         self.yaw = 0.6;
     }
 
-    /// Snap yaw/pitch to a cardinal view; keeps target + distance + flip_up.
+    /// Snap yaw/pitch to a cardinal view; keeps target + distance + `flip_up`.
+    ///
+    /// Top/Bottom place the eye on the **world-up / world-down** side.
+    /// With `flip_up`, world up is −Y, so Top sits at lower world Y.
+    /// Pitch sign is always the same: `eye.y = target.y + y_sign * dist * sin(pitch)`
+    /// with `y_sign = flip_up ? -1 : +1`, so +pitch moves the eye along world-up.
     pub fn snap_view(&mut self, snap: ViewSnap) {
         const TOP: f32 = 1.35;
         match snap {
@@ -129,11 +134,12 @@ impl OrbitCamera {
             }
             ViewSnap::Top => {
                 self.yaw = std::f32::consts::FRAC_PI_2;
-                self.pitch = if self.flip_up { -TOP } else { TOP };
+                // +pitch → eye along world-up for both flip conventions.
+                self.pitch = TOP;
             }
             ViewSnap::Bottom => {
                 self.yaw = std::f32::consts::FRAC_PI_2;
-                self.pitch = if self.flip_up { TOP } else { -TOP };
+                self.pitch = -TOP;
             }
         }
     }
@@ -208,5 +214,42 @@ mod tests {
         assert!(cam.yaw.abs() < 1e-5);
         cam.snap_view(ViewSnap::Top);
         assert!(cam.pitch.abs() > 1.0);
+    }
+
+    #[test]
+    fn snap_top_bottom_respect_world_y() {
+        let mut cam = OrbitCamera {
+            target: Vec3::ZERO,
+            distance: 10.0,
+            flip_up: true,
+            ..Default::default()
+        };
+        // flip_up: world up = −Y → Top sits at lower world Y.
+        cam.snap_view(ViewSnap::Top);
+        assert!(
+            cam.eye().y < cam.target.y,
+            "flip_up Top should be on −Y side, eye.y={}",
+            cam.eye().y
+        );
+        cam.snap_view(ViewSnap::Bottom);
+        assert!(
+            cam.eye().y > cam.target.y,
+            "flip_up Bottom should be on +Y side, eye.y={}",
+            cam.eye().y
+        );
+
+        cam.flip_up = false;
+        cam.snap_view(ViewSnap::Top);
+        assert!(
+            cam.eye().y > cam.target.y,
+            "+Y-up Top should be on +Y side, eye.y={}",
+            cam.eye().y
+        );
+        cam.snap_view(ViewSnap::Bottom);
+        assert!(
+            cam.eye().y < cam.target.y,
+            "+Y-up Bottom should be on −Y side, eye.y={}",
+            cam.eye().y
+        );
     }
 }
