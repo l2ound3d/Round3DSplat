@@ -194,6 +194,41 @@ class BoxConstrainTests(unittest.TestCase):
             self.assertIn("element vertex 2", text)
             self.assertNotIn("5.0", text)
 
+    def test_filter_ply_crop_kwarg_omits_amin(self) -> None:
+        """Worker path calls filter_ply_positions_ascii_or_binary(src, dst, crop=crop)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "in.ply"
+            dst = Path(tmp) / "out.ply"
+            src.write_text(
+                "\n".join(
+                    [
+                        "ply",
+                        "format ascii 1.0",
+                        "element vertex 3",
+                        "property float x",
+                        "property float y",
+                        "property float z",
+                        "property float opacity",
+                        "end_header",
+                        "0.0 0.0 0.0 1.0",
+                        "5.0 0.0 0.0 1.0",
+                        "0.1 0.1 0.1 0.5",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            crop = self.box.CropBox.from_aabb(
+                np.asarray([-1.0, -1.0, -1.0], dtype=np.float32),
+                np.asarray([1.0, 1.0, 1.0], dtype=np.float32),
+            )
+            kept, total = self.box.filter_ply_positions_ascii_or_binary(
+                src, dst, crop=crop
+            )
+            self.assertEqual(total, 3)
+            self.assertEqual(kept, 2)
+            self.assertIn("element vertex 2", dst.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

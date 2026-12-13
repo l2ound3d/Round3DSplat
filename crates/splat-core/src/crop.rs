@@ -293,12 +293,12 @@ impl Obb {
         [n[0] / len, n[1] / len, n[2] / len]
     }
 
-    /// RGB for face handles: X red, Y green, Z blue.
+    /// RGB for face handles: Apple axis colors X#FF453A Y#30D158 Z#0A84FF.
     pub fn face_rgb(face: usize) -> [f32; 3] {
         match face / 2 {
-            0 => [0.95, 0.25, 0.25],
-            1 => [0.25, 0.90, 0.35],
-            _ => [0.30, 0.45, 0.98],
+            0 => [1.0, 0.271, 0.227],   // #FF453A
+            1 => [0.188, 0.820, 0.345], // #30D158
+            _ => [0.039, 0.518, 1.0],   // #0A84FF
         }
     }
 

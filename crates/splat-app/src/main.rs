@@ -5,19 +5,22 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod theme;
+
 use eframe::egui;
 use splat_app::{spawn_pipeline_thread, PipelineCliArgs, ProgressPanel, RunStage, UiPipelineMsg};
 use splat_core::{
-    angle_delta_rad, closest_ray_axis_params, ray_plane_intersect, ring_angle_rad,
-    rotation_deg_after_world_axis_drag, CropFilter, ProjectManifest, TrainPreset, FACE_MIN_SIZE,
+    angle_delta_rad, closest_ray_axis_params, orthonormal_basis, ray_plane_intersect,
+    ring_angle_rad, rotation_deg_after_world_axis_drag, CropFilter, ProjectManifest, TrainPreset,
+    FACE_MIN_SIZE,
 };
 use splat_export::{export_cropped, export_ply_and_spz, export_splat, ExportFormat};
 use splat_jobs::{CancelToken, JobSupervisor};
 use splat_media::FramePolicy;
 use splat_sfm::{load_points3d, resolve_points3d_path, MapperMode};
 use splat_viewer::{
-    drawn_splat_count, estimate_psnr_from_loss, init_viewport_gpu, load_splat, paint_viewport,
-    OrbitCamera, SplatScene, TrainHud, ViewQuality, ViewportGpu,
+    drawn_splat_count, init_viewport_gpu, load_splat, paint_viewport, OrbitCamera, SplatScene,
+    TrainHud, ViewQuality, ViewportGpu,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,6 +32,7 @@ use std::time::Instant;
 enum GizmoMode {
     Resize,
     Rotate,
+    Move,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +48,13 @@ enum GizmoDrag {
         start_rotation: [f32; 3],
         /// Frozen world axis at drag start (local ring axis in world).
         start_axis_world: [f32; 3],
+    },
+    /// Translate OBB center. `axis = None` → free drag on the view plane through center.
+    Move {
+        axis: Option<usize>,
+        last_hit: [f32; 3],
+        /// OBB center at drag start — readout shows total delta from this.
+        start_center: [f32; 3],
     },
 }
 
@@ -118,22 +129,16 @@ struct Round3DSplatApp {
     gizmo_drag: GizmoDrag,
     gizmo_hover_face: Option<usize>,
     gizmo_hover_ring: Option<usize>,
+    gizmo_hover_move: Option<Option<usize>>,
+    /// Live readout shown in the floating cursor pill while dragging.
+    gizmo_readout: Option<String>,
+    file_popover_open: bool,
     progress: ProgressPanel,
 }
 
 impl Round3DSplatApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // Dark pro-tool chrome.
-        let mut visuals = egui::Visuals::dark();
-        visuals.window_fill = egui::Color32::from_rgb(18, 20, 24);
-        visuals.panel_fill = egui::Color32::from_rgb(22, 24, 28);
-        visuals.extreme_bg_color = egui::Color32::from_rgb(12, 13, 16);
-        visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(28, 30, 36);
-        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(36, 40, 48);
-        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(48, 54, 64);
-        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(58, 66, 78);
-        visuals.selection.bg_fill = egui::Color32::from_rgb(70, 110, 160);
-        cc.egui_ctx.set_visuals(visuals);
+        theme::apply(&cc.egui_ctx);
 
         let viewport = init_viewport_gpu(cc).map(|(gpu, _)| gpu);
 
@@ -184,6 +189,9 @@ impl Round3DSplatApp {
             gizmo_drag: GizmoDrag::None,
             gizmo_hover_face: None,
             gizmo_hover_ring: None,
+            gizmo_hover_move: None,
+            gizmo_readout: None,
+            file_popover_open: false,
             progress: ProgressPanel::default(),
         };
         if let Some(path) = load_ply {
@@ -209,7 +217,60 @@ impl Round3DSplatApp {
         }
         if std::env::var_os("ROUND3DSPLAT_SMOKE_GIZMO_ROTATE").is_some() {
             app.crop.show_wireframe = true;
+            app.crop.crop_enabled = true;
             app.gizmo_mode = GizmoMode::Rotate;
+        }
+        // Apple UI smoke: ROUND3DSPLAT_SMOKE_GIZMO=resize|rotate|move seeds mid-drag visuals.
+        if let Ok(mode) = std::env::var("ROUND3DSPLAT_SMOKE_GIZMO") {
+            app.crop.crop_enabled = true;
+            app.crop.show_wireframe = true;
+            match mode.to_ascii_lowercase().as_str() {
+                "rotate" => {
+                    app.gizmo_mode = GizmoMode::Rotate;
+                    let axis = 1usize;
+                    let n = app.crop.obb.ring_axis_world(axis);
+                    let start_rotation = app.crop.obb.rotation_deg;
+                    app.gizmo_hover_ring = Some(axis);
+                    app.gizmo_drag = GizmoDrag::Ring {
+                        axis,
+                        start_angle: 0.0,
+                        start_rotation,
+                        start_axis_world: n,
+                    };
+                    // Apply a visible mid-drag rotation for arc fill + readout.
+                    let dtheta = 35.0_f32.to_radians();
+                    app.crop.obb.rotation_deg =
+                        rotation_deg_after_world_axis_drag(start_rotation, n, dtheta);
+                    app.gizmo_readout = Some(format!("Yaw  {:+.1}°", 35.0));
+                }
+                "move" => {
+                    app.gizmo_mode = GizmoMode::Move;
+                    app.gizmo_hover_move = Some(Some(0));
+                    let start_center = app.crop.obb.center;
+                    let dx = app.crop.obb.size[0] * 0.08;
+                    app.gizmo_drag = GizmoDrag::Move {
+                        axis: Some(0),
+                        last_hit: start_center,
+                        start_center,
+                    };
+                    app.crop.obb.center[0] += dx;
+                    app.gizmo_readout = Some(format!("X  {dx:+.3}"));
+                }
+                _ => {
+                    app.gizmo_mode = GizmoMode::Resize;
+                    app.gizmo_hover_face = Some(0);
+                    app.gizmo_drag = GizmoDrag::Face {
+                        face: 0,
+                        last_t: 0.0,
+                    };
+                    let before = app.crop.obb.size[0];
+                    app.crop.obb.drag_face(0, app.crop.obb.size[0] * 0.12);
+                    app.gizmo_readout = Some(format!(
+                        "Size X  {:.3} → {:.3}",
+                        before, app.crop.obb.size[0]
+                    ));
+                }
+            }
         }
         // Seed a visible Training progress strip for smoke screenshots.
         if std::env::var_os("ROUND3DSPLAT_SMOKE_PROGRESS").is_some() {
@@ -602,354 +663,9 @@ impl eframe::App for Round3DSplatApp {
         self.poll_export(ctx);
         self.poll_pipeline(ctx);
 
-        egui::TopBottomPanel::top("menu")
-            .frame(
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(14, 15, 18))
-                    .inner_margin(8.0),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.heading(
-                        egui::RichText::new("Round3DSplat")
-                            .color(egui::Color32::from_rgb(230, 234, 240)),
-                    );
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new("object-scale · pro viewport")
-                            .weak()
-                            .small(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(format!("export {:?}", self.export_format))
-                                .weak()
-                                .small(),
-                        );
-                    });
-                });
-            });
-
-        egui::SidePanel::left("sidebar")
-            .default_width(300.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(22, 24, 28))
-                    .inner_margin(10.0),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    // —— Input ——
-                    ui.heading("Input");
-                    ui.horizontal(|ui| {
-                        if ui.button("Browse folder").clicked() {
-                            self.browse_input_folder();
-                        }
-                        if ui.button("Browse video").clicked() {
-                            self.browse_input_video();
-                        }
-                    });
-                    ui.label(
-                        egui::RichText::new("Or drop a folder / video here")
-                            .small()
-                            .weak(),
-                    );
-                    ui.text_edit_singleline(&mut self.input_path);
-                    ui.label("Output");
-                    let root_edit = ui.text_edit_singleline(&mut self.project_root);
-                    if root_edit.lost_focus() {
-                        self.try_autoload_project_ply();
-                    }
-                    ui.label(
-                        egui::RichText::new(
-                            "Auto: <dir>\\Round3DSplat or <stem>_Round3DSplat (ingest skips those).",
-                        )
-                        .small()
-                        .weak(),
-                    );
-
-                    ui.add_space(10.0);
-                    // —— Step 1 ——
-                    ui.heading("1. Preview Scene");
-                    let busy = self.pipeline_rx.is_some() || self.export_busy;
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(!busy, egui::Button::new("Preview Scene"))
-                            .on_hover_text("SfM only → sparse cloud + autofit crop box")
-                            .clicked()
-                        {
-                            self.start_sfm_preview_from_ui();
-                        }
-                    });
-
-                    ui.add_space(8.0);
-                    // —— Step 2: Position / Size / Rotate ——
-                    ui.heading("Position / Size / Rotate");
-                    ui.checkbox(&mut self.crop.crop_enabled, "Crop");
-                    ui.checkbox(&mut self.crop.show_wireframe, "Show wireframe");
-                    if self.crop.show_wireframe {
-                        ui.horizontal(|ui| {
-                            ui.label("Gizmo");
-                            if ui
-                                .selectable_label(self.gizmo_mode == GizmoMode::Resize, "Resize")
-                                .clicked()
-                            {
-                                self.gizmo_mode = GizmoMode::Resize;
-                                self.gizmo_drag = GizmoDrag::None;
-                            }
-                            if ui
-                                .selectable_label(self.gizmo_mode == GizmoMode::Rotate, "Rotate")
-                                .clicked()
-                            {
-                                self.gizmo_mode = GizmoMode::Rotate;
-                                self.gizmo_drag = GizmoDrag::None;
-                            }
-                        });
-                    }
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(self.scene.is_some(), egui::Button::new("Autofit"))
-                            .on_hover_text("Robust 10–90% AABB (rotation reset to 0)")
-                            .clicked()
-                        {
-                            if let Some(scene) = self.scene.clone() {
-                                self.auto_fit_crop_from_scene(&scene);
-                                self.status = "Crop autofit (10–90% opaque).".into();
-                            }
-                        }
-                        if ui
-                            .button("Reset")
-                            .on_hover_text("Restore last autofit / load bounds")
-                            .clicked()
-                        {
-                            self.crop.reset_bounds();
-                            self.status = "Crop bounds reset.".into();
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Pos");
-                        ui.add(egui::DragValue::new(&mut self.crop.obb.center[0]).speed(0.01));
-                        ui.add(egui::DragValue::new(&mut self.crop.obb.center[1]).speed(0.01));
-                        ui.add(egui::DragValue::new(&mut self.crop.obb.center[2]).speed(0.01));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Size");
-                        for i in 0..3 {
-                            ui.add(
-                                egui::DragValue::new(&mut self.crop.obb.size[i])
-                                    .speed(0.01)
-                                    .range(FACE_MIN_SIZE..=1.0e6),
-                            );
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Yaw");
-                        ui.add(
-                            egui::DragValue::new(&mut self.crop.obb.rotation_deg[0])
-                                .speed(0.5)
-                                .suffix("°"),
-                        )
-                        .on_hover_text("Yaw about +Y (degrees). 0 = AABB.");
-                        ui.label("Pitch");
-                        ui.add(
-                            egui::DragValue::new(&mut self.crop.obb.rotation_deg[1])
-                                .speed(0.5)
-                                .suffix("°"),
-                        )
-                        .on_hover_text("Pitch about +X after yaw.");
-                        ui.label("Roll");
-                        ui.add(
-                            egui::DragValue::new(&mut self.crop.obb.rotation_deg[2])
-                                .speed(0.5)
-                                .suffix("°"),
-                        )
-                        .on_hover_text("Roll about +Z after yaw+pitch. R=Ry·Rx·Rz.");
-                    });
-                    let (kept, total) = self.crop_kept_total();
-                    ui.label(
-                        egui::RichText::new(format!("Kept {kept} / {total}"))
-                            .small()
-                            .monospace(),
-                    );
-
-                    ui.add_space(8.0);
-                    // —— Step 3 ——
-                    ui.heading("2. Build Highest Quality");
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("Build Highest Quality"))
-                        .on_hover_text(
-                            "Quality MCMC · data_factor=1 · 2M cap · crop OBB · reuses SfM",
-                        )
-                        .clicked()
-                    {
-                        self.start_quality_in_box_from_ui();
-                    }
-
-                    ui.add_space(10.0);
-                    // —— Progress (always visible; not Advanced) ——
-                    ui.heading("Progress");
-                    self.draw_progress_panel(ui);
-
-                    ui.add_space(10.0);
-                    ui.heading("Export");
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(self.export_format == ExportFormat::Ply, "PLY")
-                            .clicked()
-                        {
-                            self.export_format = ExportFormat::Ply;
-                        }
-                        if ui
-                            .selectable_label(self.export_format == ExportFormat::SpzV3, "SPZ")
-                            .clicked()
-                        {
-                            self.export_format = ExportFormat::SpzV3;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(!busy, egui::Button::new("Export"))
-                            .clicked()
-                        {
-                            self.start_export_background();
-                        }
-                        if ui.button("Open Output Folder").clicked() {
-                            self.open_export_folder();
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(self.scene.is_some(), egui::Button::new("Reset Camera"))
-                            .clicked()
-                        {
-                            self.reset_camera();
-                        }
-                        ui.checkbox(&mut self.camera.flip_up, "Flip Up");
-                    });
-
-                    ui.add_space(10.0);
-                    egui::CollapsingHeader::new("Advanced")
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            ui.label("SfM mapper");
-                            ui.horizontal(|ui| {
-                                for (mode, label) in [
-                                    (MapperMode::Auto, "Auto"),
-                                    (MapperMode::Global, "Global"),
-                                    (MapperMode::Incremental, "Incremental"),
-                                ] {
-                                    if ui
-                                        .selectable_label(self.mapper_mode == mode, label)
-                                        .on_hover_text(
-                                            "Auto prefers COLMAP global_mapper with incremental fallback",
-                                        )
-                                        .clicked()
-                                    {
-                                        self.mapper_mode = mode;
-                                    }
-                                }
-                            });
-                            ui.label("Viewport quality");
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .selectable_label(
-                                        self.view_quality == ViewQuality::Quality,
-                                        "Quality",
-                                    )
-                                    .clicked()
-                                {
-                                    self.view_quality = ViewQuality::Quality;
-                                    self.refresh_view_quality();
-                                }
-                                if ui
-                                    .selectable_label(self.view_quality == ViewQuality::Fast, "Fast")
-                                    .clicked()
-                                {
-                                    self.view_quality = ViewQuality::Fast;
-                                    self.refresh_view_quality();
-                                }
-                            });
-                            ui.label("Data factor (full pipeline)");
-                            ui.horizontal(|ui| {
-                                for factor in splat_core::DATA_FACTORS {
-                                    if ui
-                                        .selectable_label(
-                                            self.data_factor == factor,
-                                            factor.to_string(),
-                                        )
-                                        .on_hover_text(
-                                            "gsplat downsample; Step 3 Build forces 1",
-                                        )
-                                        .clicked()
-                                    {
-                                        self.data_factor = factor;
-                                    }
-                                }
-                            });
-                            ui.checkbox(&mut self.crop.max_scale_enabled, "Max-scale cull")
-                                .on_hover_text(
-                                    "Cull Gaussians whose linear max(sx,sy,sz) exceeds the slider",
-                                );
-                            ui.add_enabled_ui(self.crop.max_scale_enabled, |ui| {
-                                ui.add(
-                                    egui::Slider::new(&mut self.crop.max_scale, 0.01..=10.0)
-                                        .logarithmic(true)
-                                        .text("max scale"),
-                                );
-                            });
-                            ui.checkbox(&mut self.dry_run, "Dry-run (no GPU)")
-                                .on_hover_text(
-                                    "CLI/tests keep ROUND3DSPLAT_ALLOW_GPU; desktop GPU is default",
-                                );
-                            ui.label("Python (optional)");
-                            ui.text_edit_singleline(&mut self.python_path);
-                            ui.label("PLY path");
-                            ui.text_edit_singleline(&mut self.ply_path);
-                            if ui
-                                .add_enabled(!self.ply_loading, egui::Button::new("Load PLY"))
-                                .clicked()
-                            {
-                                let p = PathBuf::from(self.ply_path.trim());
-                                if p.as_os_str().is_empty() {
-                                    self.status = "Set a PLY path first.".into();
-                                } else {
-                                    self.load_ply_path(&p);
-                                }
-                            }
-                            if ui
-                                .add_enabled(!busy, egui::Button::new("Run full pipeline"))
-                                .on_hover_text("Ingest → SfM → train (uses Advanced data factor)")
-                                .clicked()
-                            {
-                                self.start_pipeline_from_ui();
-                            }
-                            if !self.jobs.jobs.is_empty() {
-                                ui.separator();
-                                ui.label("Jobs");
-                                for job in &self.jobs.jobs {
-                                    let prog = job
-                                        .progress
-                                        .as_ref()
-                                        .map(|p| {
-                                            let pct = p.fraction.unwrap_or(0.0) * 100.0;
-                                            let iter = p.iter.unwrap_or(0);
-                                            let max = p.max_iter.unwrap_or(0);
-                                            format!(" {pct:.0}% {iter}/{max}")
-                                        })
-                                        .unwrap_or_default();
-                                    ui.label(format!("{} {:?}{prog}", job.id.0, job.state));
-                                }
-                            }
-                        });
-
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new(&self.status).small());
-                    let _ = &self.frame_policy;
-                });
-            });
-
+        // Full-bleed studio viewport + floating Apple chrome (no SidePanel).
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(egui::Color32::from_rgb(10, 11, 14)))
+            .frame(egui::Frame::new().fill(theme::STUDIO_BOTTOM))
             .show(ctx, |ui| {
                 let full = ui.available_rect_before_wrap();
                 let (rect, response) =
@@ -958,8 +674,11 @@ impl eframe::App for Round3DSplatApp {
                 let gizmo_active = self.handle_gizmo_interaction(ui, &response, rect);
                 let gizmo_dragging = matches!(
                     self.gizmo_drag,
-                    GizmoDrag::Face { .. } | GizmoDrag::Ring { .. }
+                    GizmoDrag::Face { .. } | GizmoDrag::Ring { .. } | GizmoDrag::Move { .. }
                 );
+                if !gizmo_dragging && std::env::var_os("ROUND3DSPLAT_SMOKE_GIZMO").is_none() {
+                    self.gizmo_readout = None;
+                }
 
                 // Orbit (LMB) / pan (MMB or RMB) / zoom — suppress pan+zoom during active gizmo drag.
                 if !gizmo_active && response.dragged_by(egui::PointerButton::Primary) {
@@ -978,100 +697,21 @@ impl eframe::App for Round3DSplatApp {
                     self.camera.zoom(scroll * 0.01);
                 }
 
-                // Dominant viewport backdrop.
-                ui.painter()
-                    .rect_filled(rect, 0.0, egui::Color32::from_rgb(8, 9, 12));
-                // Subtle grid horizon line for empty state atmosphere.
-                let mid_y = rect.center().y;
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(rect.left() + 24.0, mid_y),
-                        egui::pos2(rect.right() - 24.0, mid_y),
-                    ],
-                    egui::Stroke::new(1.0, egui::Color32::from_rgb(32, 36, 44)),
-                );
+                theme::paint_studio_backdrop(ui.painter(), rect);
+                self.paint_ground_grid_3d(ui, rect);
 
                 if let Some(gpu) = &self.viewport {
                     if self.scene.is_some() {
-                        paint_viewport(ui, rect, gpu, &self.camera, self.view_quality, &self.crop);
+                        // AA OBB is drawn in egui; suppress GPU hairline wire.
+                        let mut filter = self.crop.clone();
+                        filter.show_wireframe = false;
+                        paint_viewport(ui, rect, gpu, &self.camera, self.view_quality, &filter);
                     }
                 }
 
-                if self.crop.show_wireframe {
+                if self.crop.show_wireframe || self.crop.crop_enabled {
+                    self.paint_aa_obb_wire(ui, rect);
                     self.paint_gizmo_overlays(ui, rect);
-                }
-
-                ui.painter().text(
-                    egui::pos2(rect.right() - 12.0, rect.top() + 12.0),
-                    egui::Align2::RIGHT_TOP,
-                    "anisotropic 3DGS",
-                    egui::FontId::proportional(12.0),
-                    egui::Color32::from_rgb(140, 150, 165),
-                );
-
-                let drawn = self
-                    .viewport
-                    .as_ref()
-                    .map(|g| drawn_splat_count(g))
-                    .unwrap_or(0);
-                let scene_count = self.scene.as_ref().map(|s| s.len()).unwrap_or(0);
-
-                // Live viewport + training HUD overlay.
-                let hud_rect = egui::Rect::from_min_size(
-                    rect.min + egui::vec2(12.0, 12.0),
-                    egui::vec2(300.0, 118.0),
-                );
-                ui.painter().rect_filled(
-                    hud_rect,
-                    4.0,
-                    egui::Color32::from_rgba_unmultiplied(12, 14, 18, 200),
-                );
-                let mut hud_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(hud_rect.shrink(8.0))
-                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
-                );
-                let (kept, _) = self.crop_kept_total();
-                hud_ui.label(
-                    egui::RichText::new(format!(
-                        "{:>5.1} FPS   {} draw / {} kept / {} total",
-                        self.fps, drawn, kept, scene_count
-                    ))
-                    .monospace()
-                    .size(12.0),
-                );
-                let frac = self.hud.fraction.unwrap_or(0.0);
-                hud_ui.label(
-                    egui::RichText::new(format!(
-                        "Train  {:>3.0}%   iter {}/{}",
-                        frac * 100.0,
-                        self.hud.iter.unwrap_or(0),
-                        self.hud.max_iter.unwrap_or(0)
-                    ))
-                    .monospace()
-                    .size(13.0),
-                );
-                let (psnr_tag, psnr_text) = if let Some(p) = self.hud.psnr {
-                    ("PSNR", format!("{p:.2} dB"))
-                } else if let Some(est) = self.hud.loss.and_then(estimate_psnr_from_loss) {
-                    ("~PSNR", format!("{est:.2} dB"))
-                } else {
-                    ("PSNR", "—".into())
-                };
-                hud_ui.label(
-                    egui::RichText::new(format!(
-                        "{psnr_tag}  {psnr_text}   loss {}",
-                        self.hud
-                            .loss
-                            .map(|l| format!("{l:.5}"))
-                            .unwrap_or_else(|| "—".into())
-                    ))
-                    .monospace()
-                    .size(12.0)
-                    .weak(),
-                );
-                if let Some(msg) = &self.hud.message {
-                    hud_ui.label(egui::RichText::new(msg).small().weak());
                 }
 
                 if self.ply_loading {
@@ -1079,18 +719,20 @@ impl eframe::App for Round3DSplatApp {
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
                         "Loading PLY…",
-                        egui::FontId::proportional(18.0),
-                        egui::Color32::from_rgb(160, 170, 185),
+                        theme::heading_font(),
+                        theme::TEXT_SECONDARY,
                     );
                 } else if self.scene.is_none() {
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "Drop a trained .ply  ·  LMB orbit · MMB/RMB pan",
-                        egui::FontId::proportional(18.0),
-                        egui::Color32::from_rgb(120, 128, 140),
-                    );
+                    self.paint_empty_drop_zone(ui, rect);
                 }
+
+                // Floating overlays (screen-space chrome).
+                self.draw_file_pill(ui, rect);
+                self.draw_camera_chips(ui, rect);
+                self.draw_inspector(ui, rect);
+                self.draw_mode_toolbar(ui, rect);
+                self.draw_progress_pill(ui, rect);
+                self.draw_gizmo_readout(ui, rect);
 
                 if self.progress.is_running() || self.pipeline_rx.is_some() || self.export_busy {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1099,7 +741,7 @@ impl eframe::App for Round3DSplatApp {
                     || self.scene.is_some()
                     || matches!(
                         self.gizmo_drag,
-                        GizmoDrag::Face { .. } | GizmoDrag::Ring { .. }
+                        GizmoDrag::Face { .. } | GizmoDrag::Ring { .. } | GizmoDrag::Move { .. }
                     )
                 {
                     ctx.request_repaint();
@@ -1220,90 +862,607 @@ fn save_color_image_png(path: &Path, color: &egui::ColorImage) -> Result<(), Str
 }
 
 impl Round3DSplatApp {
-    fn draw_progress_panel(&mut self, ui: &mut egui::Ui) {
-        if let Some(err) = self.progress.error.clone() {
-            egui::Frame::new()
-                .fill(egui::Color32::from_rgb(90, 28, 28))
-                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(180, 70, 70)))
-                .inner_margin(8.0)
-                .corner_radius(4.0)
-                .show(ui, |ui| {
+    fn paint_empty_drop_zone(&self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let zone = egui::Rect::from_center_size(rect.center(), egui::vec2(420.0, 180.0));
+        ui.painter().rect_stroke(
+            zone,
+            16.0,
+            egui::Stroke::new(
+                1.5,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 50),
+            ),
+            egui::StrokeKind::Outside,
+        );
+        // Dashed feel via segmented edges.
+        let dash = 10.0;
+        let gap = 8.0;
+        let color = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 70);
+        for (a, b) in [
+            (zone.left_top(), zone.right_top()),
+            (zone.right_top(), zone.right_bottom()),
+            (zone.right_bottom(), zone.left_bottom()),
+            (zone.left_bottom(), zone.left_top()),
+        ] {
+            let dir = b - a;
+            let len = dir.length();
+            if len < 1.0 {
+                continue;
+            }
+            let u = dir / len;
+            let mut t = 0.0;
+            while t < len {
+                let t1 = (t + dash).min(len);
+                theme::paint_aa_segment(ui.painter(), a + u * t, a + u * t1, 1.5, color);
+                t += dash + gap;
+            }
+        }
+        ui.painter().text(
+            zone.center() - egui::vec2(0.0, 12.0),
+            egui::Align2::CENTER_CENTER,
+            "Drop folder, video, or .ply",
+            theme::heading_font(),
+            theme::TEXT_PRIMARY,
+        );
+        ui.painter().text(
+            zone.center() + egui::vec2(0.0, 14.0),
+            egui::Align2::CENTER_CENTER,
+            "LMB orbit · MMB/RMB pan · scroll zoom",
+            theme::body_font(),
+            theme::TEXT_SECONDARY,
+        );
+    }
+
+    fn draw_file_pill(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let origin = egui::pos2(rect.left() + 16.0, rect.top() + 16.0);
+        egui::Area::new(egui::Id::new("file_pill"))
+            .fixed_pos(origin)
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                theme::pill_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.colored_label(egui::Color32::from_rgb(255, 200, 200), "Error");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if self.input_path.is_empty() {
+                            "Round3DSplat".to_string()
+                        } else {
+                            Path::new(&self.input_path)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("Input")
+                                .to_string()
+                        };
+                        let btn = ui.add(
+                            egui::Button::new(
+                                egui::RichText::new(label)
+                                    .font(theme::body_font())
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .fill(egui::Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::NONE),
+                        );
+                        let (chev_rect, chev_resp) =
+                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::click());
+                        theme::paint_chevron(
+                            ui.painter(),
+                            chev_rect.center(),
+                            self.file_popover_open,
+                        );
+                        if btn.clicked() || chev_resp.clicked() {
+                            self.file_popover_open = !self.file_popover_open;
+                        }
+                    });
+                });
+                if self.file_popover_open {
+                    ui.add_space(6.0);
+                    theme::glass_frame().show(ui, |ui| {
+                        ui.set_width(280.0);
+                        theme::section_label(ui, "Input");
+                        ui.horizontal(|ui| {
+                            if ui.button("Browse folder").clicked() {
+                                self.browse_input_folder();
+                                self.file_popover_open = false;
+                            }
+                            if ui.button("Browse video").clicked() {
+                                self.browse_input_video();
+                                self.file_popover_open = false;
+                            }
+                        });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.input_path)
+                                .font(theme::numeric_font())
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(6.0);
+                        theme::section_label(ui, "Output");
+                        let root_edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.project_root)
+                                .font(theme::numeric_font())
+                                .desired_width(f32::INFINITY),
+                        );
+                        if root_edit.lost_focus() {
+                            self.try_autoload_project_ply();
+                        }
+                        ui.add_space(6.0);
+                        theme::section_label(ui, "PLY");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ply_path)
+                                    .font(theme::numeric_font())
+                                    .desired_width(180.0),
+                            );
+                            if ui
+                                .add_enabled(!self.ply_loading, egui::Button::new("Load PLY"))
+                                .clicked()
+                            {
+                                let p = PathBuf::from(self.ply_path.trim());
+                                if p.as_os_str().is_empty() {
+                                    self.status = "Set a PLY path first.".into();
+                                } else {
+                                    self.load_ply_path(&p);
+                                    self.file_popover_open = false;
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+    }
+
+    fn draw_camera_chips(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let origin = egui::pos2(rect.right() - 16.0, rect.top() + 16.0);
+        egui::Area::new(egui::Id::new("camera_chips"))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                let _ = origin;
+                ui.horizontal(|ui| {
+                    theme::pill_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(self.scene.is_some(), egui::Button::new("Reset"))
+                                .clicked()
+                            {
+                                self.reset_camera();
+                            }
+                            let flip = ui.selectable_label(self.camera.flip_up, "Flip");
+                            if flip.clicked() {
+                                self.camera.flip_up = !self.camera.flip_up;
+                            }
+                        });
+                    });
+                });
+            });
+    }
+
+    fn draw_inspector(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let _ = rect;
+        let busy = self.pipeline_rx.is_some() || self.export_busy;
+        egui::Area::new(egui::Id::new("inspector"))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0 + 52.0))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                theme::inspector_frame().show(ui, |ui| {
+                    ui.set_width(300.0);
+                    let max_h = (ui.ctx().screen_rect().height() - 96.0).max(460.0);
+                    ui.set_max_height(max_h);
+                    egui::ScrollArea::vertical()
+                        .max_height(max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.label(
+                                egui::RichText::new("Inspector")
+                                    .font(theme::heading_font())
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.add_space(4.0);
+                            theme::section_label(ui, "Preview");
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("Preview Scene"))
+                                .on_hover_text("SfM only → sparse cloud + autofit crop box")
+                                .clicked()
+                            {
+                                self.start_sfm_preview_from_ui();
+                            }
+
+                            ui.add_space(6.0);
+                            theme::section_label(ui, "Crop");
+                            let crop_resp =
+                                theme::ios_toggle(ui, &mut self.crop.crop_enabled, "Crop");
+                            if crop_resp.changed() && self.crop.crop_enabled {
+                                self.crop.show_wireframe = true;
+                            }
+                            theme::ios_toggle(ui, &mut self.crop.show_wireframe, "Show wireframe");
+
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Pos")
+                                        .font(theme::section_font())
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                                for i in 0..3 {
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.crop.obb.center[i])
+                                            .speed(0.01)
+                                            .prefix(["X ", "Y ", "Z "][i]),
+                                    );
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Size")
+                                        .font(theme::section_font())
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                                for i in 0..3 {
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.crop.obb.size[i])
+                                            .speed(0.01)
+                                            .range(FACE_MIN_SIZE..=1.0e6)
+                                            .prefix(["X ", "Y ", "Z "][i]),
+                                    );
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                for (i, label) in ["Yaw", "Pitch", "Roll"].iter().enumerate() {
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.crop.obb.rotation_deg[i])
+                                            .speed(0.5)
+                                            .suffix("°")
+                                            .prefix(format!("{label} ")),
+                                    );
+                                }
+                            });
+
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(self.scene.is_some(), egui::Button::new("Autofit"))
+                                    .clicked()
+                                {
+                                    if let Some(scene) = self.scene.clone() {
+                                        self.auto_fit_crop_from_scene(&scene);
+                                        self.status = "Crop autofit (10–90% opaque).".into();
+                                    }
+                                }
+                                if ui.button("Reset").clicked() {
+                                    self.crop.reset_bounds();
+                                    self.status = "Crop bounds reset.".into();
+                                }
+                            });
+                            let (kept, total) = self.crop_kept_total();
+                            let pct = if total > 0 {
+                                100.0 * kept as f32 / total as f32
+                            } else {
+                                0.0
+                            };
+                            ui.label(
+                                egui::RichText::new(format!("Kept {pct:.1}%   {kept} / {total}"))
+                                    .font(theme::numeric_font())
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+
+                            ui.add_space(8.0);
+                            if ui
+                                .add_enabled(!busy, theme::accent_button("Build Highest Quality"))
+                                .on_hover_text(
+                                    "Quality MCMC · data_factor=1 · 2M cap · crop OBB · reuses SfM",
+                                )
+                                .clicked()
+                            {
+                                self.start_quality_in_box_from_ui();
+                            }
+
+                            ui.add_space(4.0);
+                            theme::section_label(ui, "Export");
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(
+                                        self.export_format == ExportFormat::Ply,
+                                        "PLY",
+                                    )
+                                    .clicked()
+                                {
+                                    self.export_format = ExportFormat::Ply;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        self.export_format == ExportFormat::SpzV3,
+                                        "SPZ",
+                                    )
+                                    .clicked()
+                                {
+                                    self.export_format = ExportFormat::SpzV3;
+                                }
+                                ui.separator();
+                                if ui.add_enabled(!busy, egui::Button::new("Export")).clicked() {
+                                    self.start_export_background();
+                                }
+                                if ui.small_button("Open").clicked() {
+                                    self.open_export_folder();
+                                }
+                            });
+
+                            ui.add_space(4.0);
+                            egui::CollapsingHeader::new(
+                                egui::RichText::new("Advanced")
+                                    .font(theme::section_font())
+                                    .color(theme::TEXT_SECONDARY),
+                            )
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.label("SfM mapper");
+                                ui.horizontal(|ui| {
+                                    for (mode, label) in [
+                                        (MapperMode::Auto, "Auto"),
+                                        (MapperMode::Global, "Global"),
+                                        (MapperMode::Incremental, "Incremental"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(self.mapper_mode == mode, label)
+                                            .clicked()
+                                        {
+                                            self.mapper_mode = mode;
+                                        }
+                                    }
+                                });
+                                ui.label("Viewport quality");
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .selectable_label(
+                                            self.view_quality == ViewQuality::Quality,
+                                            "Quality",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.view_quality = ViewQuality::Quality;
+                                        self.refresh_view_quality();
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            self.view_quality == ViewQuality::Fast,
+                                            "Fast",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.view_quality = ViewQuality::Fast;
+                                        self.refresh_view_quality();
+                                    }
+                                });
+                                ui.label("Data factor (full pipeline)");
+                                ui.horizontal(|ui| {
+                                    for factor in splat_core::DATA_FACTORS {
+                                        if ui
+                                            .selectable_label(
+                                                self.data_factor == factor,
+                                                factor.to_string(),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.data_factor = factor;
+                                        }
+                                    }
+                                });
+                                ui.checkbox(&mut self.crop.max_scale_enabled, "Max-scale cull");
+                                ui.add_enabled_ui(self.crop.max_scale_enabled, |ui| {
+                                    ui.add(
+                                        egui::Slider::new(&mut self.crop.max_scale, 0.01..=10.0)
+                                            .logarithmic(true)
+                                            .text("max scale"),
+                                    );
+                                });
+                                ui.checkbox(&mut self.dry_run, "Dry-run (no GPU)");
+                                ui.label("Python (optional)");
+                                ui.text_edit_singleline(&mut self.python_path);
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new("Run full pipeline"))
+                                    .clicked()
+                                {
+                                    self.start_pipeline_from_ui();
+                                }
+                                if !self.jobs.jobs.is_empty() {
+                                    ui.separator();
+                                    ui.label("Jobs");
+                                    for job in &self.jobs.jobs {
+                                        let prog = job
+                                            .progress
+                                            .as_ref()
+                                            .map(|p| {
+                                                let pct = p.fraction.unwrap_or(0.0) * 100.0;
+                                                let iter = p.iter.unwrap_or(0);
+                                                let max = p.max_iter.unwrap_or(0);
+                                                format!(" {pct:.0}% {iter}/{max}")
+                                            })
+                                            .unwrap_or_default();
+                                        ui.label(format!("{} {:?}{prog}", job.id.0, job.state));
+                                    }
+                                }
+                                let drawn = self
+                                    .viewport
+                                    .as_ref()
+                                    .map(|g| drawn_splat_count(g))
+                                    .unwrap_or(0);
+                                let scene_count = self.scene.as_ref().map(|s| s.len()).unwrap_or(0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{:.1} FPS · {drawn} draw · {scene_count} total",
+                                        self.fps
+                                    ))
+                                    .font(theme::numeric_font())
+                                    .color(theme::TEXT_SECONDARY),
+                                );
+                                ui.label(
+                                    egui::RichText::new(&self.status)
+                                        .font(theme::section_font())
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                            });
+                            let _ = &self.frame_policy;
+                        });
+                });
+            });
+    }
+
+    fn draw_mode_toolbar(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let _ = rect;
+        egui::Area::new(egui::Id::new("mode_toolbar"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -20.0))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(theme::GLASS_FILL)
+                    .stroke(egui::Stroke::new(1.0, theme::HAIRLINE))
+                    .corner_radius(egui::CornerRadius::same(22))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 22,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(110),
+                    })
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_height(44.0);
+                        ui.horizontal_centered(|ui| {
+                            for (mode, label) in [
+                                (GizmoMode::Resize, "Resize"),
+                                (GizmoMode::Rotate, "Rotate"),
+                                (GizmoMode::Move, "Move"),
+                            ] {
+                                let selected = self.gizmo_mode == mode;
+                                let rich = egui::RichText::new(label).font(theme::body_font());
+                                let resp = ui.selectable_label(selected, rich);
+                                if resp.clicked() {
+                                    self.gizmo_mode = mode;
+                                    self.gizmo_drag = GizmoDrag::None;
+                                    self.crop.show_wireframe = true;
+                                }
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(self.scene.is_some(), egui::Button::new("Autofit"))
+                                .clicked()
+                            {
+                                if let Some(scene) = self.scene.clone() {
+                                    self.auto_fit_crop_from_scene(&scene);
+                                    self.status = "Crop autofit (10–90% opaque).".into();
+                                }
+                            }
+                        });
+                    });
+            });
+    }
+
+    fn draw_progress_pill(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let _ = rect;
+        let running = self.progress.is_running() || self.pipeline_rx.is_some() || self.export_busy;
+        let has_banner = self.progress.error.is_some() || self.progress.success.is_some();
+        if !running && !has_banner {
+            return;
+        }
+        egui::Area::new(egui::Id::new("progress_pill"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -78.0))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                theme::pill_frame().show(ui, |ui| {
+                    ui.set_min_width(320.0);
+                    if let Some(err) = self.progress.error.clone() {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 105, 97),
+                                egui::RichText::new("Error").font(theme::section_font()),
+                            );
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .font(theme::body_font())
+                                    .color(theme::TEXT_PRIMARY),
+                            );
                             if ui.small_button("Dismiss").clicked() {
                                 self.progress.dismiss_error();
                             }
                         });
-                    });
-                    ui.label(
-                        egui::RichText::new(err).color(egui::Color32::from_rgb(255, 220, 220)),
-                    );
-                });
-            ui.add_space(6.0);
-        }
-        if let Some(ok) = self.progress.success.clone() {
-            egui::Frame::new()
-                .fill(egui::Color32::from_rgb(24, 72, 40))
-                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 160, 90)))
-                .inner_margin(8.0)
-                .corner_radius(4.0)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(egui::Color32::from_rgb(200, 255, 210), "Done");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    } else if let Some(ok) = self.progress.success.clone() {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(
+                                theme::AXIS_Y,
+                                egui::RichText::new("Done").font(theme::section_font()),
+                            );
+                            ui.label(
+                                egui::RichText::new(ok)
+                                    .font(theme::body_font())
+                                    .color(theme::TEXT_PRIMARY),
+                            );
                             if ui.small_button("Dismiss").clicked() {
                                 self.progress.dismiss_success();
                             }
                         });
-                    });
-                    ui.label(egui::RichText::new(ok).color(egui::Color32::from_rgb(220, 255, 230)));
-                });
-            ui.add_space(6.0);
-        }
-
-        let running = self.progress.is_running() || self.pipeline_rx.is_some() || self.export_busy;
-        ui.horizontal(|ui| {
-            if running {
-                ui.spinner();
-            }
-            let stage_text = if self.progress.is_running() {
-                self.progress.stage_line()
-            } else if self.pipeline_rx.is_some() {
-                "Running…".into()
-            } else if self.export_busy {
-                "Exporting".into()
-            } else {
-                "Idle".into()
-            };
-            ui.label(egui::RichText::new(stage_text).strong());
-        });
-
-        if running {
-            if let Some(frac) = self.progress.bar_fraction() {
-                ui.add(egui::ProgressBar::new(frac).show_percentage());
-            } else {
-                // Indeterminate: animate a moving bar.
-                let t = ui.input(|i| i.time) as f32;
-                let pulse = 0.15 + 0.35 * (t * 2.0).sin().mul_add(0.5, 0.5);
-                ui.add(egui::ProgressBar::new(pulse).animate(true));
-            }
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(self.progress.elapsed_mm_ss())
-                        .monospace()
-                        .small(),
-                );
-                if self.pipeline_rx.is_some() && ui.button("Cancel").clicked() {
-                    if let Some(token) = &self.cancel {
-                        token.cancel();
                     }
-                    self.status = "Cancel requested…".into();
-                }
+                    if running {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            let stage_text = if self.progress.is_running() {
+                                self.progress.stage_line()
+                            } else if self.export_busy {
+                                "Exporting".into()
+                            } else {
+                                "Running…".into()
+                            };
+                            ui.label(
+                                egui::RichText::new(stage_text)
+                                    .font(theme::body_font())
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                        });
+                        if let Some(frac) = self.progress.bar_fraction() {
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_width(280.0)
+                                    .show_percentage(),
+                            );
+                        } else {
+                            let t = ui.input(|i| i.time) as f32;
+                            let pulse = 0.15 + 0.35 * (t * 2.0).sin().mul_add(0.5, 0.5);
+                            ui.add(
+                                egui::ProgressBar::new(pulse)
+                                    .desired_width(280.0)
+                                    .animate(true),
+                            );
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(self.progress.elapsed_mm_ss())
+                                    .font(theme::numeric_font())
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            if self.pipeline_rx.is_some() && ui.button("Cancel").clicked() {
+                                if let Some(token) = &self.cancel {
+                                    token.cancel();
+                                }
+                                self.status = "Cancel requested…".into();
+                            }
+                        });
+                    }
+                });
             });
-        } else if self.progress.error.is_none() && self.progress.success.is_none() {
-            ui.label(egui::RichText::new("No active job").small().weak());
-        }
+    }
+
+    fn draw_gizmo_readout(&self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let Some(text) = &self.gizmo_readout else {
+            return;
+        };
+        let pos = ui
+            .ctx()
+            .pointer_hover_pos()
+            .unwrap_or_else(|| rect.center());
+        egui::Area::new(egui::Id::new("gizmo_readout"))
+            .fixed_pos(pos + egui::vec2(18.0, 18.0))
+            .order(egui::Order::Tooltip)
+            .show(ui.ctx(), |ui| {
+                theme::pill_frame().show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(text)
+                            .font(theme::numeric_font())
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                });
+            });
     }
 
     fn world_to_screen(&self, rect: egui::Rect, world: [f32; 3]) -> Option<egui::Pos2> {
@@ -1325,6 +1484,173 @@ impl Round3DSplatApp {
         )
     }
 
+    fn paint_ground_grid_3d(&self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let painter = ui.painter_at(rect);
+        let target = self.camera.target;
+        // Ground plane sits under the subject along world up (flip_up → +Y is down).
+        let below = if self.camera.flip_up { 1.0 } else { -1.0 };
+        let ground_y = if let Some(scene) = &self.scene {
+            scene.center.y + below * scene.radius * 0.92
+        } else {
+            target.y + below * self.camera.distance * 0.35
+        };
+        let cx = target.x;
+        let cz = target.z;
+        let half = if let Some(scene) = &self.scene {
+            (scene.radius * 2.4).max(1.5)
+        } else {
+            self.camera.distance.max(2.0)
+        };
+        let step = (half / 8.0).clamp(0.25, 2.5);
+        let fade_r = half;
+
+        let mut x = cx - half;
+        while x <= cx + half + 1e-4 {
+            let a = [x, ground_y, cz - half];
+            let b = [x, ground_y, cz + half];
+            self.paint_ground_segment(&painter, rect, a, b, [cx, cz, fade_r]);
+            x += step;
+        }
+        let mut z = cz - half;
+        while z <= cz + half + 1e-4 {
+            let a = [cx - half, ground_y, z];
+            let b = [cx + half, ground_y, z];
+            self.paint_ground_segment(&painter, rect, a, b, [cx, cz, fade_r]);
+            z += step;
+        }
+        // Subtle X / Z axes through the grid origin.
+        if let (Some(sa), Some(sb)) = (
+            self.world_to_screen(rect, [cx - half, ground_y, cz]),
+            self.world_to_screen(rect, [cx + half, ground_y, cz]),
+        ) {
+            let c = egui::Color32::from_rgba_unmultiplied(
+                theme::AXIS_X.r(),
+                theme::AXIS_X.g(),
+                theme::AXIS_X.b(),
+                44,
+            );
+            theme::paint_aa_segment(&painter, sa, sb, 1.6, c);
+        }
+        if let (Some(sa), Some(sb)) = (
+            self.world_to_screen(rect, [cx, ground_y, cz - half]),
+            self.world_to_screen(rect, [cx, ground_y, cz + half]),
+        ) {
+            let c = egui::Color32::from_rgba_unmultiplied(
+                theme::AXIS_Z.r(),
+                theme::AXIS_Z.g(),
+                theme::AXIS_Z.b(),
+                44,
+            );
+            theme::paint_aa_segment(&painter, sa, sb, 1.6, c);
+        }
+    }
+
+    /// `origin_fade` = `[cx, cz, fade_r]` in world XZ.
+    fn paint_ground_segment(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        a: [f32; 3],
+        b: [f32; 3],
+        origin_fade: [f32; 3],
+    ) {
+        let Some(sa) = self.world_to_screen(rect, a) else {
+            return;
+        };
+        let Some(sb) = self.world_to_screen(rect, b) else {
+            return;
+        };
+        let mid_x = (a[0] + b[0]) * 0.5;
+        let mid_z = (a[2] + b[2]) * 0.5;
+        let dist = ((mid_x - origin_fade[0]).hypot(mid_z - origin_fade[1]) / origin_fade[2])
+            .clamp(0.0, 1.0);
+        let alpha = (42.0 * (1.0 - dist).powf(1.55)) as u8;
+        if alpha < 4 {
+            return;
+        }
+        let color = egui::Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
+        theme::paint_aa_segment(painter, sa, sb, 1.15, color);
+    }
+
+    fn paint_aa_obb_wire(&self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let painter = ui.painter_at(rect);
+        let corners = self.crop.obb.corners();
+        let eye = self.camera.eye().to_array();
+        let dist = |p: [f32; 3]| -> f32 {
+            let dx = p[0] - eye[0];
+            let dy = p[1] - eye[1];
+            let dz = p[2] - eye[2];
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        };
+        // Twelve edges as corner-index pairs.
+        let edges: [[usize; 2]; 12] = [
+            [0, 1],
+            [1, 2],
+            [2, 3],
+            [3, 0],
+            [4, 5],
+            [5, 6],
+            [6, 7],
+            [7, 4],
+            [0, 4],
+            [1, 5],
+            [2, 6],
+            [3, 7],
+        ];
+        let mut depths = [0.0f32; 12];
+        let mut d_min = f32::MAX;
+        let mut d_max = 0.0f32;
+        for (i, e) in edges.iter().enumerate() {
+            let mid = [
+                (corners[e[0]][0] + corners[e[1]][0]) * 0.5,
+                (corners[e[0]][1] + corners[e[1]][1]) * 0.5,
+                (corners[e[0]][2] + corners[e[1]][2]) * 0.5,
+            ];
+            depths[i] = dist(mid);
+            d_min = d_min.min(depths[i]);
+            d_max = d_max.max(depths[i]);
+        }
+        let span = (d_max - d_min).max(1e-4);
+        for (i, e) in edges.iter().enumerate() {
+            // Near → 85% alpha, far → 35%.
+            let t = ((depths[i] - d_min) / span).clamp(0.0, 1.0);
+            let alpha = (0.85 - 0.50 * t) * 255.0;
+            let color = egui::Color32::from_rgba_unmultiplied(245, 245, 247, alpha as u8);
+            if let (Some(a), Some(b)) = (
+                self.world_to_screen(rect, corners[e[0]]),
+                self.world_to_screen(rect, corners[e[1]]),
+            ) {
+                // Thin mid-edge.
+                theme::paint_aa_segment(&painter, a, b, 1.4, color);
+                // Corner brackets (short caps at each end).
+                let dir = b - a;
+                let len = dir.length().max(1.0);
+                let u = dir / len;
+                let br = (len * 0.18).clamp(6.0, 18.0);
+                theme::paint_aa_segment(&painter, a, a + u * br, 2.4, color);
+                theme::paint_aa_segment(&painter, b, b - u * br, 2.4, color);
+            }
+        }
+
+        // 8% white face hover fill.
+        if let Some(face) = self.gizmo_hover_face {
+            let idxs = splat_core::Obb::face_corner_indices(face);
+            let mut pts = Vec::with_capacity(4);
+            for &i in &idxs {
+                if let Some(p) = self.world_to_screen(rect, corners[i]) {
+                    pts.push(p);
+                }
+            }
+            if pts.len() == 4 {
+                painter.add(egui::Shape::convex_polygon(
+                    pts,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20), // ~8%
+                    egui::Stroke::NONE,
+                ));
+            }
+        }
+    }
+
     /// Returns true when orbit should be suppressed (gizmo hover-drag).
     fn handle_gizmo_interaction(
         &mut self,
@@ -1332,10 +1658,11 @@ impl Round3DSplatApp {
         response: &egui::Response,
         rect: egui::Rect,
     ) -> bool {
-        if !self.crop.show_wireframe {
+        if !(self.crop.show_wireframe || self.crop.crop_enabled) {
             self.gizmo_drag = GizmoDrag::None;
             self.gizmo_hover_face = None;
             self.gizmo_hover_ring = None;
+            self.gizmo_hover_move = None;
             return false;
         }
 
@@ -1343,8 +1670,12 @@ impl Round3DSplatApp {
             .interact_pointer_pos()
             .or_else(|| ui.input(|i| i.pointer.hover_pos().filter(|p| rect.contains(*p))));
 
-        if response.drag_stopped() || ui.input(|i| i.pointer.any_released()) {
+        if (response.drag_stopped() || ui.input(|i| i.pointer.any_released()))
+            && !matches!(self.gizmo_drag, GizmoDrag::None)
+            && std::env::var_os("ROUND3DSPLAT_SMOKE_GIZMO").is_none()
+        {
             self.gizmo_drag = GizmoDrag::None;
+            self.gizmo_readout = None;
         }
 
         // Active drag.
@@ -1357,7 +1688,6 @@ impl Round3DSplatApp {
                     if let Some((_, t_axis)) = closest_ray_axis_params(ray_o, ray_d, axis_o, axis_d)
                     {
                         let delta = t_axis - last_t;
-                        // Re-anchor measurement at the face after each step.
                         self.crop.obb.drag_face(face, delta);
                         let new_center = self.crop.obb.face_center(face);
                         let new_n = self.crop.obb.face_normal(face);
@@ -1372,16 +1702,21 @@ impl Round3DSplatApp {
                             face,
                             last_t: new_t,
                         };
+                        let (ax, _) = splat_core::Obb::face_axis_sign(face);
+                        self.gizmo_readout = Some(format!(
+                            "Size {}  {:.3}",
+                            ["X", "Y", "Z"][ax],
+                            self.crop.obb.size[ax]
+                        ));
                     }
                     return true;
                 }
                 GizmoDrag::Ring {
+                    axis,
                     start_angle,
                     start_rotation,
                     start_axis_world,
-                    ..
                 } => {
-                    // Angle about the frozen start axis; R_new = R_axis(dθ)·R_start.
                     if let Some(hit) =
                         ray_plane_intersect(ray_o, ray_d, self.crop.obb.center, start_axis_world)
                     {
@@ -1392,6 +1727,73 @@ impl Round3DSplatApp {
                             start_axis_world,
                             dtheta,
                         );
+                        let label = ["Pitch", "Yaw", "Roll"][axis.min(2)];
+                        self.gizmo_readout = Some(format!("{label}  {:+.1}°", dtheta.to_degrees()));
+                    }
+                    return true;
+                }
+                GizmoDrag::Move {
+                    axis,
+                    last_hit,
+                    start_center,
+                } => {
+                    let hit = match axis {
+                        Some(ax) => {
+                            let dir = self.crop.obb.ring_axis_world(ax);
+                            closest_ray_axis_params(ray_o, ray_d, self.crop.obb.center, dir).map(
+                                |(_, t)| {
+                                    [
+                                        self.crop.obb.center[0] + dir[0] * t,
+                                        self.crop.obb.center[1] + dir[1] * t,
+                                        self.crop.obb.center[2] + dir[2] * t,
+                                    ]
+                                },
+                            )
+                        }
+                        None => {
+                            let eye = self.camera.eye().to_array();
+                            let view_n = [
+                                eye[0] - self.crop.obb.center[0],
+                                eye[1] - self.crop.obb.center[1],
+                                eye[2] - self.crop.obb.center[2],
+                            ];
+                            let len = (view_n[0] * view_n[0]
+                                + view_n[1] * view_n[1]
+                                + view_n[2] * view_n[2])
+                                .sqrt()
+                                .max(1e-8);
+                            let view_n = [view_n[0] / len, view_n[1] / len, view_n[2] / len];
+                            ray_plane_intersect(ray_o, ray_d, self.crop.obb.center, view_n)
+                        }
+                    };
+                    if let Some(hit) = hit {
+                        let d = [
+                            hit[0] - last_hit[0],
+                            hit[1] - last_hit[1],
+                            hit[2] - last_hit[2],
+                        ];
+                        self.crop.obb.center[0] += d[0];
+                        self.crop.obb.center[1] += d[1];
+                        self.crop.obb.center[2] += d[2];
+                        self.gizmo_drag = GizmoDrag::Move {
+                            axis,
+                            last_hit: [last_hit[0] + d[0], last_hit[1] + d[1], last_hit[2] + d[2]],
+                            start_center,
+                        };
+                        let total = [
+                            self.crop.obb.center[0] - start_center[0],
+                            self.crop.obb.center[1] - start_center[1],
+                            self.crop.obb.center[2] - start_center[2],
+                        ];
+                        self.gizmo_readout = match axis {
+                            Some(0) => Some(format!("X  {:+.3}", total[0])),
+                            Some(1) => Some(format!("Y  {:+.3}", total[1])),
+                            Some(2) => Some(format!("Z  {:+.3}", total[2])),
+                            _ => Some(format!(
+                                "Δ  {:+.3}, {:+.3}, {:+.3}",
+                                total[0], total[1], total[2]
+                            )),
+                        };
                     }
                     return true;
                 }
@@ -1403,6 +1805,7 @@ impl Round3DSplatApp {
         let Some(pos) = pointer else {
             self.gizmo_hover_face = None;
             self.gizmo_hover_ring = None;
+            self.gizmo_hover_move = None;
             return false;
         };
         let (ray_o, ray_d) = self.pointer_ray(rect, pos);
@@ -1410,6 +1813,7 @@ impl Round3DSplatApp {
         match self.gizmo_mode {
             GizmoMode::Resize => {
                 self.gizmo_hover_ring = None;
+                self.gizmo_hover_move = None;
                 let mut best: Option<(usize, f32)> = None;
                 for face in 0..6 {
                     let c = self.crop.obb.face_center(face);
@@ -1421,10 +1825,9 @@ impl Round3DSplatApp {
                         let px = self.world_to_screen(rect, c);
                         let Some(screen_c) = px else { continue };
                         let dist = screen_c.distance(pos);
-                        // Also accept near face edges.
                         let corners = self.crop.obb.corners();
                         let idxs = splat_core::Obb::face_corner_indices(face);
-                        let mut edge_hit = dist < 14.0;
+                        let mut edge_hit = dist < 16.0;
                         if !edge_hit {
                             for e in 0..4 {
                                 let a = corners[idxs[e]];
@@ -1440,7 +1843,7 @@ impl Round3DSplatApp {
                             }
                         }
                         if edge_hit
-                            || (t_axis.abs() < self.crop.obb.size[face / 2] * 0.15 && dist < 22.0)
+                            || (t_axis.abs() < self.crop.obb.size[face / 2] * 0.15 && dist < 24.0)
                         {
                             let score = dist;
                             if best.map(|(_, s)| score < s).unwrap_or(true) {
@@ -1465,9 +1868,10 @@ impl Round3DSplatApp {
             }
             GizmoMode::Rotate => {
                 self.gizmo_hover_face = None;
+                self.gizmo_hover_move = None;
                 let mut best: Option<(usize, f32)> = None;
                 for axis in 0..3 {
-                    let poly = self.crop.obb.ring_polyline(axis, 48);
+                    let poly = self.crop.obb.ring_polyline(axis, 96);
                     let mut min_d = f32::MAX;
                     for w in poly.windows(2) {
                         if let (Some(a), Some(b)) = (
@@ -1477,7 +1881,7 @@ impl Round3DSplatApp {
                             min_d = min_d.min(point_segment_dist(pos, a, b));
                         }
                     }
-                    if min_d < 12.0 && best.map(|(_, s)| min_d < s).unwrap_or(true) {
+                    if min_d < 14.0 && best.map(|(_, s)| min_d < s).unwrap_or(true) {
                         best = Some((axis, min_d));
                     }
                 }
@@ -1500,7 +1904,90 @@ impl Round3DSplatApp {
                 }
                 self.gizmo_hover_ring.is_some()
             }
+            GizmoMode::Move => {
+                self.gizmo_hover_face = None;
+                self.gizmo_hover_ring = None;
+                let mut best: Option<(Option<usize>, f32)> = None;
+                // Center handle.
+                if let Some(c) = self.world_to_screen(rect, self.crop.obb.center) {
+                    let d = c.distance(pos);
+                    if d < 14.0 {
+                        best = Some((None, d));
+                    }
+                }
+                // Axis arrows at 0.55 * half-size along local axes.
+                for axis in 0..3 {
+                    let tip = self.move_arrow_tip(axis);
+                    if let Some(p) = self.world_to_screen(rect, tip) {
+                        let d = p.distance(pos);
+                        if d < 14.0 && best.map(|(_, s)| d < s).unwrap_or(true) {
+                            best = Some((Some(axis), d));
+                        }
+                    }
+                    if let (Some(a), Some(b)) = (
+                        self.world_to_screen(rect, self.crop.obb.center),
+                        self.world_to_screen(rect, tip),
+                    ) {
+                        let d = point_segment_dist(pos, a, b);
+                        if d < 10.0 && best.map(|(_, s)| d < s).unwrap_or(true) {
+                            best = Some((Some(axis), d));
+                        }
+                    }
+                }
+                self.gizmo_hover_move = best.map(|(a, _)| a);
+                if response.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some(axis) = self.gizmo_hover_move {
+                        let last_hit = match axis {
+                            Some(ax) => {
+                                let dir = self.crop.obb.ring_axis_world(ax);
+                                closest_ray_axis_params(ray_o, ray_d, self.crop.obb.center, dir)
+                                    .map(|(_, t)| {
+                                        [
+                                            self.crop.obb.center[0] + dir[0] * t,
+                                            self.crop.obb.center[1] + dir[1] * t,
+                                            self.crop.obb.center[2] + dir[2] * t,
+                                        ]
+                                    })
+                                    .unwrap_or(self.crop.obb.center)
+                            }
+                            None => {
+                                let eye = self.camera.eye().to_array();
+                                let view_n = [
+                                    eye[0] - self.crop.obb.center[0],
+                                    eye[1] - self.crop.obb.center[1],
+                                    eye[2] - self.crop.obb.center[2],
+                                ];
+                                let len = (view_n[0] * view_n[0]
+                                    + view_n[1] * view_n[1]
+                                    + view_n[2] * view_n[2])
+                                    .sqrt()
+                                    .max(1e-8);
+                                let view_n = [view_n[0] / len, view_n[1] / len, view_n[2] / len];
+                                ray_plane_intersect(ray_o, ray_d, self.crop.obb.center, view_n)
+                                    .unwrap_or(self.crop.obb.center)
+                            }
+                        };
+                        self.gizmo_drag = GizmoDrag::Move {
+                            axis,
+                            last_hit,
+                            start_center: self.crop.obb.center,
+                        };
+                        return true;
+                    }
+                }
+                self.gizmo_hover_move.is_some()
+            }
         }
+    }
+
+    fn move_arrow_tip(&self, axis: usize) -> [f32; 3] {
+        let dir = self.crop.obb.ring_axis_world(axis);
+        let len = self.crop.obb.size[axis] * 0.55;
+        [
+            self.crop.obb.center[0] + dir[0] * len,
+            self.crop.obb.center[1] + dir[1] * len,
+            self.crop.obb.center[2] + dir[2] * len,
+        ]
     }
 
     fn paint_gizmo_overlays(&self, ui: &mut egui::Ui, rect: egui::Rect) {
@@ -1508,12 +1995,7 @@ impl Round3DSplatApp {
         match self.gizmo_mode {
             GizmoMode::Resize => {
                 for face in 0..6 {
-                    let rgb = splat_core::Obb::face_rgb(face);
-                    let color = egui::Color32::from_rgb(
-                        (rgb[0] * 255.0) as u8,
-                        (rgb[1] * 255.0) as u8,
-                        (rgb[2] * 255.0) as u8,
-                    );
+                    let color = theme::axis_color(face / 2);
                     let hover = self.gizmo_hover_face == Some(face)
                         || matches!(self.gizmo_drag, GizmoDrag::Face { face: f, .. } if f == face);
                     if hover {
@@ -1524,42 +2006,183 @@ impl Round3DSplatApp {
                                 self.world_to_screen(rect, corners[idxs[e]]),
                                 self.world_to_screen(rect, corners[idxs[(e + 1) % 4]]),
                             ) {
-                                painter.line_segment(
-                                    [a, b],
-                                    egui::Stroke::new(2.5, color.gamma_multiply(1.2)),
+                                theme::paint_aa_segment(
+                                    &painter,
+                                    a,
+                                    b,
+                                    2.8,
+                                    color.gamma_multiply(1.15),
                                 );
                             }
                         }
                     }
                     if let Some(p) = self.world_to_screen(rect, self.crop.obb.face_center(face)) {
-                        let r = if hover { 7.0 } else { 5.0 };
-                        painter.circle_filled(p, r, color);
+                        // Capsule / pill handle in screen space.
+                        let n = self.crop.obb.face_normal(face);
+                        let tangent = [
+                            self.crop.obb.center[0] + n[1] * 0.08 - n[2] * 0.05,
+                            self.crop.obb.center[1] - n[0] * 0.08,
+                            self.crop.obb.center[2] + n[0] * 0.05,
+                        ];
+                        let q = self
+                            .world_to_screen(rect, tangent)
+                            .unwrap_or(p + egui::vec2(10.0, 0.0));
+                        let dir = (q - p).normalized();
+                        let half = if hover { 11.0 } else { 8.0 };
+                        let a = p - dir * half;
+                        let b = p + dir * half;
+                        let thickness = if hover { 7.0 } else { 5.5 };
+                        theme::paint_aa_segment(&painter, a, b, thickness, color);
+                        painter.circle_filled(a, thickness * 0.55, color);
+                        painter.circle_filled(b, thickness * 0.55, color);
                         painter.circle_stroke(
                             p,
-                            r,
-                            egui::Stroke::new(1.0, egui::Color32::from_rgb(20, 22, 26)),
+                            if hover { 3.5 } else { 2.5 },
+                            egui::Stroke::new(1.0, egui::Color32::from_black_alpha(160)),
                         );
                     }
                 }
             }
             GizmoMode::Rotate => {
-                let colors = [
-                    egui::Color32::from_rgb(230, 70, 70),  // Pitch X
-                    egui::Color32::from_rgb(70, 200, 90),  // Yaw Y
-                    egui::Color32::from_rgb(70, 110, 240), // Roll Z
-                ];
-                for (axis, color) in colors.iter().enumerate() {
+                for axis in 0..3 {
+                    let color = theme::axis_color(axis);
                     let hover = self.gizmo_hover_ring == Some(axis)
                         || matches!(self.gizmo_drag, GizmoDrag::Ring { axis: a, .. } if a == axis);
-                    let stroke = egui::Stroke::new(if hover { 3.0 } else { 1.6 }, *color);
-                    let poly = self.crop.obb.ring_polyline(axis, 64);
+                    let stroke_w = if hover { 3.2 } else { 1.8 };
+                    let poly = self.crop.obb.ring_polyline(axis, 96);
                     for w in poly.windows(2) {
                         if let (Some(a), Some(b)) = (
                             self.world_to_screen(rect, w[0]),
                             self.world_to_screen(rect, w[1]),
                         ) {
-                            painter.line_segment([a, b], stroke);
+                            let c = if hover {
+                                color
+                            } else {
+                                color.linear_multiply(0.75)
+                            };
+                            theme::paint_aa_segment(&painter, a, b, stroke_w, c);
                         }
+                    }
+                    // Tick marks every 15°.
+                    let n = self.crop.obb.ring_axis_world(axis);
+                    let (u, v) = orthonormal_basis(n);
+                    let radius = self.crop.obb.ring_radius();
+                    for k in 0..24 {
+                        let t = std::f32::consts::TAU * (k as f32) / 24.0;
+                        let (c, s) = (t.cos(), t.sin());
+                        let outer = [
+                            self.crop.obb.center[0] + radius * (u[0] * c + v[0] * s),
+                            self.crop.obb.center[1] + radius * (u[1] * c + v[1] * s),
+                            self.crop.obb.center[2] + radius * (u[2] * c + v[2] * s),
+                        ];
+                        let inner_r = radius * if k % 6 == 0 { 0.90 } else { 0.94 };
+                        let inner = [
+                            self.crop.obb.center[0] + inner_r * (u[0] * c + v[0] * s),
+                            self.crop.obb.center[1] + inner_r * (u[1] * c + v[1] * s),
+                            self.crop.obb.center[2] + inner_r * (u[2] * c + v[2] * s),
+                        ];
+                        if let (Some(a), Some(b)) = (
+                            self.world_to_screen(rect, inner),
+                            self.world_to_screen(rect, outer),
+                        ) {
+                            theme::paint_aa_segment(
+                                &painter,
+                                a,
+                                b,
+                                1.2,
+                                color.linear_multiply(0.85),
+                            );
+                        }
+                    }
+                    // Arc fill while dragging this ring.
+                    if let GizmoDrag::Ring {
+                        axis: a,
+                        start_angle,
+                        start_axis_world,
+                        ..
+                    } = &self.gizmo_drag
+                    {
+                        if *a == axis {
+                            let cur = ui
+                                .input(|i| i.pointer.hover_pos())
+                                .and_then(|pos| {
+                                    let (ro, rd) = self.pointer_ray(rect, pos);
+                                    ray_plane_intersect(
+                                        ro,
+                                        rd,
+                                        self.crop.obb.center,
+                                        *start_axis_world,
+                                    )
+                                    .map(|hit| {
+                                        ring_angle_rad(self.crop.obb.center, *start_axis_world, hit)
+                                    })
+                                })
+                                .unwrap_or_else(|| start_angle + 35.0_f32.to_radians());
+                            let delta = angle_delta_rad(*start_angle, cur);
+                            let steps = ((delta.abs() / std::f32::consts::TAU) * 96.0)
+                                .ceil()
+                                .max(2.0) as usize;
+                            let mut fill: Vec<egui::Pos2> = Vec::new();
+                            if let Some(c) = self.world_to_screen(rect, self.crop.obb.center) {
+                                fill.push(c);
+                            }
+                            for i in 0..=steps {
+                                let t = *start_angle + delta * (i as f32 / steps as f32);
+                                let (c, s) = (t.cos(), t.sin());
+                                let p = [
+                                    self.crop.obb.center[0] + radius * (u[0] * c + v[0] * s),
+                                    self.crop.obb.center[1] + radius * (u[1] * c + v[1] * s),
+                                    self.crop.obb.center[2] + radius * (u[2] * c + v[2] * s),
+                                ];
+                                if let Some(sp) = self.world_to_screen(rect, p) {
+                                    fill.push(sp);
+                                }
+                            }
+                            if fill.len() >= 3 {
+                                painter.add(egui::Shape::convex_polygon(
+                                    fill,
+                                    color.linear_multiply(0.28),
+                                    egui::Stroke::NONE,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            GizmoMode::Move => {
+                if let Some(c) = self.world_to_screen(rect, self.crop.obb.center) {
+                    let center_hover = matches!(self.gizmo_hover_move, Some(None))
+                        || matches!(self.gizmo_drag, GizmoDrag::Move { axis: None, .. });
+                    let r = if center_hover { 8.0 } else { 6.0 };
+                    painter.circle_filled(c, r, egui::Color32::from_rgb(245, 245, 247));
+                    painter.circle_stroke(
+                        c,
+                        r,
+                        egui::Stroke::new(1.5, egui::Color32::from_black_alpha(140)),
+                    );
+                }
+                for axis in 0..3 {
+                    let color = theme::axis_color(axis);
+                    let tip = self.move_arrow_tip(axis);
+                    let hover = matches!(self.gizmo_hover_move, Some(Some(a)) if a == axis)
+                        || matches!(self.gizmo_drag, GizmoDrag::Move { axis: Some(a), .. } if a == axis);
+                    if let (Some(a), Some(b)) = (
+                        self.world_to_screen(rect, self.crop.obb.center),
+                        self.world_to_screen(rect, tip),
+                    ) {
+                        let w = if hover { 3.4 } else { 2.2 };
+                        theme::paint_aa_segment(&painter, a, b, w, color);
+                        // Arrow head.
+                        let dir = (b - a).normalized();
+                        let n = egui::vec2(-dir.y, dir.x);
+                        let head = 10.0;
+                        let p1 = b - dir * head + n * 5.0;
+                        let p2 = b - dir * head - n * 5.0;
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![b, p1, p2],
+                            color,
+                            egui::Stroke::NONE,
+                        ));
                     }
                 }
             }
