@@ -210,20 +210,23 @@ def install_patches(
     *,
     crop: CropBox | None = None,
     apply_image_masks: bool = False,
+    composite_outside_bg: bool = True,
+    bg_rgb: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    feather_px: float = 8.0,
     seed_dilate: float = 3.0,
     clamp_scales: bool = False,
     prune_sheets: bool = False,
 ) -> Callable[[], None]:
-    """Patch ``Runner.train`` (dilated opacity prune). Optionally sheet cull.
+    """Patch ``Runner.train`` (dilated opacity prune + in-box photometric GT).
 
-    Default **does not** inject 2D AABB masks — the old near-plane all-True mask
-    forced sky into the box loss and grew giant streaks. Background absorption
-    relies on dilated seeds + full-image photometric loss instead.
+    Default composites train GT **outside** the projected (normalized) OBB to a
+    fixed background before loss — in-box Gaussians are then not rewarded for
+    stretching into sheets that paint out-of-box curtains. Val split is left
+    untouched so saved eval canvases stay interpretable.
 
-    Scale clamps / mid-train sheet opacity-kills stay **off** by default — both
-    cost ~4 dB and pink fog on Fountain-P11 when applied during densify/settle
-    (PLY is written before any finally-hook). Isolation is export extent-aware
-    (no color cull) plus ``refine_stop_iter`` settle.
+    Does **not** inject the old near-plane all-True raster mask (that forced sky
+    into the box loss). Dilated seeds (~3×) still absorb sky; strict export crop
+    drops them. Scale clamps / mid-train sheet opacity-kills stay off by default.
 
     Returns an uninstall callable for tests.
     """
@@ -244,8 +247,13 @@ def install_patches(
     from datasets.colmap import Dataset  # type: ignore
 
     _orig_getitem = Dataset.__getitem__
-    if apply_image_masks:
-        from box_constrain import aabb_mask_from_corners, project_points_cam
+    patch_getitem = bool(apply_image_masks or composite_outside_bg)
+    if patch_getitem:
+        from box_constrain import (
+            aabb_mask_from_corners,
+            composite_image_outside_mask,
+            project_points_cam,
+        )
 
         corners = crop.corners()
 
@@ -253,6 +261,9 @@ def install_patches(
             import torch
 
             data = _orig_getitem(self, item)
+            # Train-only: keep val GT pristine for side-by-side eval canvases.
+            if getattr(self, "split", "train") != "train":
+                return data
             index = int(self.indices[item])
             c2w = np.asarray(self.parser.camtoworlds[index], dtype=np.float64)
             w2c = np.linalg.inv(c2w)
@@ -265,11 +276,31 @@ def install_patches(
                 h, w = 1, 1
             uv, z = project_points_cam(corners, w2c, k)
             aabb_mask = aabb_mask_from_corners(uv, z, w, h)
-            mask_t = torch.from_numpy(aabb_mask).bool()
-            if "mask" in data:
-                data["mask"] = data["mask"].bool() & mask_t
-            else:
-                data["mask"] = mask_t
+            if composite_outside_bg and bool(aabb_mask.any()) and float(aabb_mask.mean()) > 0.02:
+                # Image is float HxWx3 in 0–255 (colmap Dataset). Match bg scale.
+                img_np = (
+                    image.detach().cpu().numpy()
+                    if hasattr(image, "detach")
+                    else np.asarray(image)
+                )
+                composited = composite_image_outside_mask(
+                    img_np,
+                    aabb_mask,
+                    bg_rgb=bg_rgb,
+                    feather_px=float(feather_px),
+                )
+                data["image"] = torch.from_numpy(composited).to(
+                    dtype=image.dtype if hasattr(image, "dtype") else torch.float32
+                )
+            if apply_image_masks:
+                # Optional hard raster mask (zeros render outside). Prefer
+                # composite_outside_bg alone — zeroing render + full SSIM fought
+                # curtains poorly historically.
+                mask_t = torch.from_numpy(aabb_mask).bool()
+                if "mask" in data:
+                    data["mask"] = data["mask"].bool() & mask_t
+                else:
+                    data["mask"] = mask_t
             return data
 
         Dataset.__getitem__ = _getitem  # type: ignore[method-assign]
@@ -322,7 +353,7 @@ def install_patches(
     st.Runner.train = _train  # type: ignore[method-assign]
 
     def uninstall() -> None:
-        if apply_image_masks:
+        if patch_getitem:
             Dataset.__getitem__ = _orig_getitem  # type: ignore[method-assign]
         st.Runner.train = _orig_train  # type: ignore[method-assign]
 
@@ -566,6 +597,12 @@ def main(argv: list[str] | None = None) -> int:
 
     clamp_scales = _env_flag("ROUND3DSPLAT_BOX_CLAMP_SCALES", False)
     prune_sheets = _env_flag("ROUND3DSPLAT_BOX_PRUNE_SHEETS", False)
+    composite_bg = _env_flag("ROUND3DSPLAT_BOX_COMPOSITE_BG", True)
+    feather_raw = (os.environ.get("ROUND3DSPLAT_BOX_COMPOSITE_FEATHER") or "8").strip()
+    try:
+        feather_px = float(feather_raw)
+    except ValueError:
+        feather_px = 8.0
     uninstallers: list[Callable[[], None]] = []
     uninstallers.append(install_train_speed_patches(st))
     # Install live-preview first (inner train wrap) so crop's outer wrap can
@@ -580,6 +617,8 @@ def main(argv: list[str] | None = None) -> int:
                 st,
                 prune_every=prune_every,
                 crop=crop,
+                composite_outside_bg=composite_bg,
+                feather_px=feather_px,
                 clamp_scales=clamp_scales,
                 prune_sheets=prune_sheets,
             )

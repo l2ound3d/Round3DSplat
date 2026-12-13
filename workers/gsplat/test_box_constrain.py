@@ -119,6 +119,27 @@ class BoxConstrainTests(unittest.TestCase):
         self.assertFalse(bool(mask[0, 0]))
         self.assertFalse(bool(mask.all()))
 
+    def test_soft_inbox_weight_zero_outside_and_feather(self) -> None:
+        mask = np.zeros((32, 32), dtype=bool)
+        mask[8:24, 8:24] = True
+        hard = self.box.soft_inbox_weight(mask, feather_px=0)
+        self.assertTrue(np.allclose(hard, mask.astype(np.float32)))
+        soft = self.box.soft_inbox_weight(mask, feather_px=4)
+        self.assertEqual(soft.shape, mask.shape)
+        self.assertTrue(np.all(soft[~mask] == 0.0))
+        self.assertGreater(float(soft[16, 16]), float(soft[8, 16]))
+        self.assertLessEqual(float(soft.max()), 1.0 + 1e-5)
+
+    def test_composite_image_outside_mask_fills_bg(self) -> None:
+        img = np.full((20, 20, 3), 200.0, dtype=np.float32)
+        mask = np.zeros((20, 20), dtype=bool)
+        mask[5:15, 5:15] = True
+        out = self.box.composite_image_outside_mask(
+            img, mask, bg_rgb=(0.0, 0.0, 0.0), feather_px=0
+        )
+        self.assertTrue(np.allclose(out[~mask], 0.0))
+        self.assertTrue(np.allclose(out[mask], 200.0))
+
     def test_stage_cropped_leaves_source_points3d_byte_identical(self) -> None:
         with d_safe_tempdir() as tmp:
             src = Path(tmp) / "sfm" / "undistorted"

@@ -334,6 +334,62 @@ def aabb_mask_from_corners(
     return mask
 
 
+def soft_inbox_weight(
+    mask: np.ndarray,
+    feather_px: float = 8.0,
+) -> np.ndarray:
+    """Float HxW weight in ``[0, 1]``: 1 deep inside ROI, 0 outside, ramp at edge.
+
+    Outside is hard-zero so out-of-box background pixels never supervise the loss.
+    A small inward feather avoids a harsh crop edge. Pure numpy (no SciPy/cv2).
+    """
+    m = np.asarray(mask, dtype=bool)
+    if m.ndim != 2:
+        raise ValueError(f"soft_inbox_weight expects HxW mask, got shape {m.shape}")
+    if feather_px <= 0:
+        return m.astype(np.float32)
+    # Iterated 3×3 erosion count ≈ Chebyshev distance-to-boundary in pixels.
+    inside = m.copy()
+    dist = np.zeros(m.shape, dtype=np.float32)
+    steps = int(min(max(np.ceil(float(feather_px)), 1.0), 64))
+    h, w = m.shape
+    for i in range(steps):
+        if not inside.any():
+            break
+        dist[inside] = float(i + 1)
+        padded = np.pad(inside, 1, mode="constant", constant_values=False)
+        eroded = np.ones_like(inside)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                eroded &= padded[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+        inside = eroded
+    weight = np.zeros(m.shape, dtype=np.float32)
+    weight[m] = np.clip(dist[m] / float(feather_px), 0.0, 1.0)
+    return weight
+
+
+def composite_image_outside_mask(
+    image: np.ndarray,
+    mask: np.ndarray,
+    *,
+    bg_rgb: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    feather_px: float = 8.0,
+) -> np.ndarray:
+    """Composite ``image`` toward ``bg_rgb`` outside the (soft) ROI mask.
+
+    ``image`` is HxWx3 float (0–255 or 0–1 — bg should match the same scale).
+    Used on train GT so in-box Gaussians are not rewarded for painting
+    out-of-box curtains; render is left untouched so sheets that still spill
+    outside pay L1/SSIM against the fixed background.
+    """
+    img = np.asarray(image, dtype=np.float32)
+    if img.ndim != 3 or img.shape[2] != 3:
+        raise ValueError(f"expected HxWx3 image, got shape {img.shape}")
+    weight = soft_inbox_weight(mask, feather_px=feather_px)[..., None]
+    bg = np.asarray(bg_rgb, dtype=np.float32).reshape(1, 1, 3)
+    return img * weight + bg * (1.0 - weight)
+
+
 def build_aabb_image_masks(
     image_names: list[str],
     w2c_mats: list[np.ndarray],
