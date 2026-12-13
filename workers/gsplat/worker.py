@@ -681,50 +681,103 @@ def prepare_crop_training_dir(
     return source, crop
 
 
+def _set_crop_env(crop_box) -> None:
+    """Publish crop OBB (+ AABB when axis-aligned) for ``box_trainer``."""
+    os.environ["ROUND3DSPLAT_CROP_OBB"] = ",".join(str(x) for x in crop_box.to_flat9())
+    aligned = crop_box.rotation_deg
+    if float(max(abs(float(x)) for x in aligned)) < 1e-6:
+        half = crop_box.size * 0.5
+        amin = (crop_box.center - half).tolist()
+        amax = (crop_box.center + half).tolist()
+        os.environ["ROUND3DSPLAT_CROP_AABB"] = ",".join(str(x) for x in [*amin, *amax])
+    else:
+        os.environ.pop("ROUND3DSPLAT_CROP_AABB", None)
+
+
 def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = None) -> list[str]:
     """Build argv after the Python interpreter for gsplat simple_trainer.py."""
+    from box_constrain import (
+        compute_normalize_transform_for_data_dir,
+        transform_obb,
+    )
+
     settings = config.get("settings") or {}
     data_dir = Path(config["data_dir"]).expanduser().resolve()
     output_dir = Path(config["output_dir"]).expanduser().resolve()
-    cap_max = int(settings.get("cap_max") or 2_000_000)
-    max_steps = _env_int("ROUND3DSPLAT_MAX_STEPS", int(settings.get("max_steps") or 30_000))
+    cap_max = int(settings.get("cap_max") or 1_000_000)
+    max_steps = _env_int("ROUND3DSPLAT_MAX_STEPS", int(settings.get("max_steps") or 20_000))
     data_factor = resolve_data_factor(settings)
     antialiased = bool(settings.get("antialiased", True))
     sub = strategy_subcommand(settings)
     upstream = (trainer if trainer is not None else find_simple_trainer()).expanduser().resolve()
+    test_every = _env_int("ROUND3DSPLAT_TEST_EVERY", 10_000)
 
-    crop_box = None
+    crop_box_world = None
+    crop_box_train = None
+    normalize_t = None
     train_data_dir = data_dir
     staged = prepare_crop_training_dir(config, data_factor=data_factor)
     if staged is not None:
-        train_data_dir, crop_box = staged
+        train_data_dir, crop_box_world = staged
     elif (data_dir / "sparse").exists() or (data_dir / "images").exists():
         # Non-crop train may convert sparse TXT / downsample in place.
         ensure_colmap_txt_sparse(data_dir)
         ensure_downsampled_images(data_dir, data_factor)
 
+    # Keep --normalize-world-space ON even for crop-box trains (Fountain: disabling
+    # it cost ~5.6 dB / +48% wall). Transform the user world-space OBB into the
+    # gsplat normalized frame so prune / export stay consistent.
+    if crop_box_world is not None:
+        try:
+            examples_dir = upstream.parent.resolve()
+            if str(examples_dir) not in sys.path:
+                sys.path.insert(0, str(examples_dir))
+            normalize_t = compute_normalize_transform_for_data_dir(train_data_dir)
+            crop_box_train = transform_obb(crop_box_world, normalize_t)
+            np_path = output_dir / "normalize_transform.npy"
+            output_dir.mkdir(parents=True, exist_ok=True)
+            import numpy as np
+
+            np.save(str(np_path), normalize_t)
+            emit(
+                {
+                    "type": "log",
+                    "level": "info",
+                    "message": (
+                        "normalize-world-space ON; mapped crop OBB into gsplat frame "
+                        f"(saved {np_path.name})"
+                    ),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 — fall back to world-frame crop
+            emit(
+                {
+                    "type": "log",
+                    "level": "warning",
+                    "message": (
+                        f"normalize transform failed ({exc}); "
+                        "training with world-space crop + normalize still enabled"
+                    ),
+                }
+            )
+            crop_box_train = crop_box_world
+            normalize_t = None
+
     # Box-constrained path: run our wrapper (masks + periodic prune) instead of
     # mutating the upstream simple_trainer checkout. Live preview also needs the
     # wrapper so SH-0 snapshots can hook Runner.train without patching upstream.
     live_preview = bool(config.get("live_preview", True))
-    if crop_box is not None or live_preview:
+    if crop_box_train is not None or live_preview:
         script = _box_trainer_script()
         os.environ["GSPLAT_SIMPLE_TRAINER"] = str(upstream)
-        if crop_box is not None:
-            os.environ["ROUND3DSPLAT_CROP_OBB"] = ",".join(
-                str(x) for x in crop_box.to_flat9()
-            )
-            # Keep AABB env for zero-rotation boxes (older tooling / logs).
-            aligned = crop_box.rotation_deg
-            if float(max(abs(float(x)) for x in aligned)) < 1e-6:
-                half = crop_box.size * 0.5
-                amin = (crop_box.center - half).tolist()
-                amax = (crop_box.center + half).tolist()
-                os.environ["ROUND3DSPLAT_CROP_AABB"] = ",".join(
-                    str(x) for x in [*amin, *amax]
-                )
+        if crop_box_train is not None:
+            _set_crop_env(crop_box_train)
     else:
         script = upstream
+
+    # Stash for real_train export (world crop + optional T).
+    config["_r3d_crop_world"] = crop_box_world
+    config["_r3d_normalize_t"] = normalize_t
 
     argv: list[str] = [
         str(script),
@@ -745,7 +798,7 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
         "--eval_steps",
         str(max_steps),
         "--test_every",
-        "8",
+        str(test_every),
     ]
     # cap_max is MCMCStrategy-only (--strategy.cap-max); DefaultStrategy has no cap-max.
     if sub == "mcmc":
@@ -755,26 +808,27 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
         argv.append("--strategy.absgrad")
     if antialiased:
         argv.append("--antialiased")
-    # Crop box is authored in COLMAP/undistorted space (SfM preview). Keep the
-    # trainer in that frame so seed filter / 2D masks / prune / final PLY agree.
-    if crop_box is not None:
-        argv.append("--no-normalize-world-space")
+    # Always leave normalize-world-space at its Config default (True). Never pass
+    # --no-normalize-world-space for crop boxes — map the OBB instead.
     return argv
 
 
 def configure_train_env(env: dict[str, str] | None = None) -> dict[str, str]:
-    """Ensure Windows JIT/temp dirs live under ``D:\\_CursorProjects``."""
+    """Ensure Windows JIT/temp dirs live under Round3DSplat ``.local`` (never C:)."""
     out = dict(os.environ if env is None else env)
     out.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
     out.setdefault("PYTHONUTF8", "1")
     out.setdefault("PYTHONIOENCODING", "utf-8")
     if os.name == "nt":
-        d_root = Path(r"D:\_CursorProjects")
-        d_root.mkdir(parents=True, exist_ok=True)
-        torch_ext = d_root / "torch_extensions"
-        torch_ext.mkdir(parents=True, exist_ok=True)
-        out["TORCH_EXTENSIONS_DIR"] = str(torch_ext)
-        d_tmp = d_root / "tmp"
+        local_root = Path(r"D:\_CursorProjects\Round3DSplat\.local")
+        local_root.mkdir(parents=True, exist_ok=True)
+        torch_ext = local_root / "torch-extensions"
+        # Honor an already-set TORCH_EXTENSIONS_DIR when it is on D: and not C:.
+        cur_ext = (out.get("TORCH_EXTENSIONS_DIR") or "").strip()
+        if not cur_ext or cur_ext.upper().startswith("C:"):
+            torch_ext.mkdir(parents=True, exist_ok=True)
+            out["TORCH_EXTENSIONS_DIR"] = str(torch_ext)
+        d_tmp = local_root / "tmp"
         d_tmp.mkdir(parents=True, exist_ok=True)
         # Force TEMP/TMP onto D: when unset or still pointing at a C: profile temp.
         for key in ("TEMP", "TMP"):
@@ -896,22 +950,98 @@ def real_train(config: dict[str, Any], job_dir: Path | None = None) -> Path:
                 }
             )
         result_ply.parent.mkdir(parents=True, exist_ok=True)
-        from box_constrain import filter_ply_positions_ascii_or_binary, parse_crop_box
+        from box_constrain import (
+            DEFAULT_EXPORT_MIN_OPACITY,
+            filter_ply_positions_ascii_or_binary,
+            parse_crop_box,
+            unnormalize_ply_similarity,
+        )
 
-        crop = parse_crop_box(config)
-        if crop is not None:
-            kept, total = filter_ply_positions_ascii_or_binary(src, result_ply, crop=crop)
+        min_opacity = DEFAULT_EXPORT_MIN_OPACITY
+        raw_min = (os.environ.get("ROUND3DSPLAT_EXPORT_MIN_OPACITY") or "").strip()
+        if raw_min:
+            try:
+                min_opacity = float(raw_min)
+            except ValueError:
+                min_opacity = DEFAULT_EXPORT_MIN_OPACITY
+
+        crop = config.get("_r3d_crop_world") or parse_crop_box(config)
+        normalize_t = config.get("_r3d_normalize_t")
+        if normalize_t is None:
+            np_path = output_dir / "normalize_transform.npy"
+            if np_path.is_file():
+                import numpy as np
+
+                normalize_t = np.load(str(np_path))
+
+        export_src = src
+        tmp_unnorm = None
+        if crop is not None and normalize_t is not None:
+            # Trainer wrote normalized-frame PLY; map back to SfM/world so the
+            # UI crop OBB and hide-crop match the isolated object.
+            tmp_unnorm = output_dir / "point_cloud_unnormalized.ply"
+            unnormalize_ply_similarity(src, tmp_unnorm, normalize_t)
+            export_src = tmp_unnorm
             emit(
                 {
                     "type": "log",
                     "level": "info",
-                    "message": f"crop OBB final PLY kept {kept}/{total}",
+                    "message": "unnormalized train PLY back to SfM/world frame for export",
+                }
+            )
+
+        if crop is not None:
+            kept, total = filter_ply_positions_ascii_or_binary(
+                export_src,
+                result_ply,
+                crop=crop,
+                min_opacity=min_opacity,
+            )
+            emit(
+                {
+                    "type": "log",
+                    "level": "info",
+                    "message": (
+                        f"crop OBB final PLY kept {kept}/{total} "
+                        f"(min_opacity={min_opacity})"
+                    ),
                 }
             )
             if kept == 0:
                 raise RuntimeError("crop OBB final PLY filter kept 0 Gaussians")
         else:
-            result_ply.write_bytes(src.read_bytes())
+            try:
+                kept, total = filter_ply_positions_ascii_or_binary(
+                    export_src,
+                    result_ply,
+                    crop=None,
+                    reject_giant_scales=False,
+                    min_opacity=min_opacity,
+                )
+                emit(
+                    {
+                        "type": "log",
+                        "level": "info",
+                        "message": (
+                            f"export opacity prune kept {kept}/{total} "
+                            f"(min_opacity={min_opacity})"
+                        ),
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 — stub/dry-run PLYs stay byte-copied
+                emit(
+                    {
+                        "type": "log",
+                        "level": "warning",
+                        "message": f"export opacity prune skipped ({exc}); copying PLY",
+                    }
+                )
+                result_ply.write_bytes(export_src.read_bytes())
+        if tmp_unnorm is not None:
+            try:
+                tmp_unnorm.unlink()
+            except OSError:
+                pass
         emit_progress(fraction=1.0, iter_=max_steps, max_iter=max_steps, message="export ply")
         return result_ply
     finally:

@@ -584,7 +584,16 @@ impl Round3DSplatApp {
         if existing.is_file() {
             self.load_ply_path(&existing);
         }
-        self.status = format!("Input {} → output {}", path.display(), root.display());
+        let min_images = splat_core::ObjectScaleCapture::default().image_count_min;
+        let mut status = format!("Input {} → output {}", path.display(), root.display());
+        if let Some(n) = splat_media::count_input_images(&path) {
+            if n > 0 && n < min_images as usize {
+                status = format!(
+                    "{status} — warning: {n} images (<{min_images}). 40+ overlapping views usually look sharper."
+                );
+            }
+        }
+        self.status = status;
     }
 
     fn browse_input_folder(&mut self) {
@@ -1602,7 +1611,7 @@ impl Round3DSplatApp {
                             if ui
                                 .add_enabled(!busy, theme::accent_button("Build Highest Quality"))
                                 .on_hover_text(
-                                    "Quality MCMC · data_factor=1 · 2M cap · crop OBB · reuses SfM",
+                                    "Quality MCMC · data_factor=2 · 1M cap · 20k steps · crop OBB · reuses SfM",
                                 )
                                 .clicked()
                             {
@@ -2996,7 +3005,7 @@ impl Round3DSplatApp {
             return;
         }
         self.project.preset = TrainPreset::Quality;
-        self.data_factor = 1;
+        self.data_factor = TrainPreset::Quality.train_settings().data_factor;
         self.crop.crop_enabled = true;
         self.crop.show_wireframe = true;
         self.launch_pipeline_from_ui(
@@ -3059,7 +3068,7 @@ impl Round3DSplatApp {
             },
             hide_console: true,
             mapper: self.mapper_mode,
-            data_factor: Some(if skip_sfm { 1 } else { self.data_factor }),
+            data_factor: Some(self.data_factor),
             sfm_only,
             skip_sfm,
             crop_aabb: None,

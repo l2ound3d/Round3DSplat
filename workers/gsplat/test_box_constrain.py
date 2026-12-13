@@ -317,6 +317,59 @@ class BoxConstrainTests(unittest.TestCase):
         )
         self.assertAlmostEqual(crop.extent_max_scale(), 0.08 * 4.0)
 
+    def test_transform_obb_uniform_scale_and_translate(self) -> None:
+        crop = self.box.CropBox.from_aabb(
+            np.asarray([-1.0, -2.0, -3.0], dtype=np.float32),
+            np.asarray([1.0, 2.0, 3.0], dtype=np.float32),
+        )
+        # Uniform scale 2 + translate (1,0,0).
+        t = np.eye(4, dtype=np.float64)
+        t[:3, :3] *= 2.0
+        t[:3, 3] = np.asarray([1.0, 0.0, 0.0])
+        out = self.box.transform_obb(crop, t)
+        np.testing.assert_allclose(out.center, [1.0, 0.0, 0.0], atol=1e-5)
+        np.testing.assert_allclose(out.size, [4.0, 8.0, 12.0], atol=1e-5)
+        # Corners map consistently.
+        c0 = crop.corners()
+        c1 = out.corners()
+        mapped = (c0 @ t[:3, :3].T) + t[:3, 3]
+        np.testing.assert_allclose(np.sort(c1, axis=0), np.sort(mapped, axis=0), atol=1e-4)
+
+    def test_ypr_roundtrip_identity(self) -> None:
+        r = self.box.rotation_matrix_ypr(25.0, -12.0, 8.0)
+        ypr = self.box.ypr_degrees_from_rotation(r)
+        r2 = self.box.rotation_matrix_ypr(float(ypr[0]), float(ypr[1]), float(ypr[2]))
+        np.testing.assert_allclose(r2, r, atol=1e-5)
+
+    def test_filter_ply_opacity_prune(self) -> None:
+        with d_safe_tempdir() as tmp:
+            src = Path(tmp) / "in.ply"
+            dst = Path(tmp) / "out.ply"
+            # logit for ~0.5 and ~0.001
+            lines = [
+                "ply",
+                "format ascii 1.0",
+                "element vertex 2",
+                "property float x",
+                "property float y",
+                "property float z",
+                "property float opacity",
+                "end_header",
+                "0 0 0 0.0",
+                "0.1 0 0 -7.0",
+                "",
+            ]
+            src.write_text("\n".join(lines), encoding="utf-8")
+            kept, total = self.box.filter_ply_positions_ascii_or_binary(
+                src,
+                dst,
+                crop=None,
+                reject_giant_scales=False,
+                min_opacity=0.005,
+            )
+            self.assertEqual(total, 2)
+            self.assertEqual(kept, 1)
+
     def test_filter_ply_binary_rejects_giant_scales(self) -> None:
         """Binary little-endian PLY with scale_0..2 drops giants like ASCII."""
         import math

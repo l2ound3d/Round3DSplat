@@ -65,18 +65,18 @@ fn default_data_factor() -> u32 {
 }
 
 impl TrainSettings {
-    /// Quality path: gsplat MCMC + antialiased.
+    /// Quality path: gsplat MCMC + antialiased (M15 faster defaults).
     pub fn quality() -> Self {
         Self {
             strategy: GsplatStrategy::Mcmc,
-            // Mid of the 2e6–3e6 range from the pipeline brief for object-scale.
-            cap_max: 2_000_000,
-            max_steps: 30_000,
+            // 1M cap + half-res + 20k steps ≈ 8–12 min on 5090 vs prior ~57 min / 2M / 30k.
+            cap_max: 1_000_000,
+            max_steps: 20_000,
             antialiased: true,
             sh_degree: 3,
             app_opt: false,
             trainer: TrainerKind::GsplatMcmc,
-            data_factor: 1,
+            data_factor: 2,
         }
     }
 
@@ -113,8 +113,8 @@ impl TrainSettings {
     pub fn documentation(&self) -> &'static str {
         match self.strategy {
             GsplatStrategy::Mcmc => {
-                "Quality: gsplat MCMC + antialiased; cap_max≈2M, 30k steps, data_factor=1. \
-                 Oriented to gsplat eval docs / project brief — not a 5090 bench."
+                "Quality: gsplat MCMC + antialiased; cap_max≈1M, 20k steps, data_factor=2. \
+                 M15 faster defaults (target ~8–12 min on 5090) — see docs/benchmarks-5090.md."
             }
             GsplatStrategy::Absgrad => {
                 "Fast: verified gsplat absgrad (10k steps, antialiased, data_factor=2). \
@@ -145,9 +145,9 @@ mod tests {
         let q = TrainSettings::quality();
         assert_eq!(q.strategy, GsplatStrategy::Mcmc);
         assert!(q.antialiased);
-        assert_eq!(q.max_steps, 30_000);
-        assert_eq!(q.cap_max, 2_000_000);
-        assert_eq!(q.data_factor, 1);
+        assert_eq!(q.max_steps, 20_000);
+        assert_eq!(q.cap_max, 1_000_000);
+        assert_eq!(q.data_factor, 2);
     }
 
     #[test]

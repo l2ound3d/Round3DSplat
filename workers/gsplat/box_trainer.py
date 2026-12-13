@@ -158,12 +158,17 @@ def install_patches(
     crop: CropBox | None = None,
     apply_image_masks: bool = False,
     seed_dilate: float = 3.0,
+    clamp_scales: bool = False,
 ) -> Callable[[], None]:
-    """Patch ``Runner.train`` (scale clamp + dilated prune). Optionally ROI masks.
+    """Patch ``Runner.train`` (dilated opacity prune). Optionally ROI masks.
 
     Default **does not** inject 2D AABB masks — the old near-plane all-True mask
     forced sky into the box loss and grew giant streaks. Background absorption
     relies on dilated seeds + full-image photometric loss instead.
+
+    Scale clamps stay **off** by default — mutating log-scales every N steps
+    fights Adam and hurt in-box sharpness. Isolation comes from dilated prune +
+    tight export filter (world-frame after unnormalize).
 
     Returns an uninstall callable for tests.
     """
@@ -222,9 +227,11 @@ def install_patches(
         strategy = cfg.strategy
 
         def _box_maintenance() -> None:
-            # Drop only far floaters (outside dilated box); clamp in-box giants.
+            # Opacity-kill far floaters outside the dilated box. No Adam-fighting
+            # scale clamps — export does the tight in-box cut.
             prune_outside_obb(self.splats, prune_crop)
-            clamp_inbox_scales(self.splats, crop)
+            if clamp_scales:
+                clamp_inbox_scales(self.splats, crop)
 
         if hasattr(strategy, "step_post_backward"):
             orig_post = strategy.step_post_backward
@@ -245,6 +252,12 @@ def install_patches(
         try:
             return _orig_train(self, *args, **kwargs)
         finally:
+            # Final tight opacity prune so the last PLY is already isolated before
+            # the worker's world-frame export filter.
+            try:
+                prune_outside_obb(self.splats, crop)
+            except Exception:  # noqa: BLE001
+                pass
             if orig_post is not None:
                 strategy.step_post_backward = orig_post  # type: ignore[method-assign]
 
@@ -254,6 +267,60 @@ def install_patches(
         if apply_image_masks:
             Dataset.__getitem__ = _orig_getitem  # type: ignore[method-assign]
         st.Runner.train = _orig_train  # type: ignore[method-assign]
+
+    return uninstall
+
+
+def install_train_speed_patches(st: ModuleType) -> Callable[[], None]:
+    """Preload train images into RAM + throttle ``loss.item()`` GPU syncs."""
+    from datasets.colmap import Dataset  # type: ignore
+
+    preload_on = (os.environ.get("ROUND3DSPLAT_PRELOAD_IMAGES") or "1").strip().lower()
+    do_preload = preload_on not in ("0", "false", "no", "off")
+
+    _orig_getitem = Dataset.__getitem__
+    _orig_runner_init = st.Runner.__init__
+
+    def _cached_getitem(self, item):  # noqa: ANN001
+        import torch
+
+        cache = getattr(self, "_r3d_image_cache", None)
+        if cache is None:
+            self._r3d_image_cache = {}
+            cache = self._r3d_image_cache
+        hit = cache.get(item)
+        if hit is not None:
+            out = {}
+            for k, v in hit.items():
+                out[k] = v.clone() if torch.is_tensor(v) else v
+            return out
+        data = _orig_getitem(self, item)
+        # Cache detached tensors; clone on read so train can mutate safely.
+        stored = {}
+        for k, v in data.items():
+            stored[k] = v.detach().clone() if torch.is_tensor(v) else v
+        cache[item] = stored
+        return data
+
+    Dataset.__getitem__ = _cached_getitem  # type: ignore[method-assign]
+
+    def _runner_init(self, *args, **kwargs):  # noqa: ANN001
+        _orig_runner_init(self, *args, **kwargs)
+        if not do_preload:
+            return
+        try:
+            n = len(self.trainset)
+            for i in range(n):
+                _ = self.trainset[i]
+            print(f"[Round3DSplat] preloaded {n} train images into RAM")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[Round3DSplat] image preload skipped: {exc}")
+
+    st.Runner.__init__ = _runner_init  # type: ignore[method-assign]
+
+    def uninstall() -> None:
+        Dataset.__getitem__ = _orig_getitem  # type: ignore[method-assign]
+        st.Runner.__init__ = _orig_runner_init  # type: ignore[method-assign]
 
     return uninstall
 
@@ -415,6 +482,7 @@ def main(argv: list[str] | None = None) -> int:
     crop = _parse_obb_env()
     prune_every = int(os.environ.get("ROUND3DSPLAT_BOX_PRUNE_EVERY", "500") or "500")
     uninstallers: list[Callable[[], None]] = []
+    uninstallers.append(install_train_speed_patches(st))
     # Install live-preview first (inner train wrap) so crop's outer wrap can
     # chain step_post_backward onto the preview hook rather than replace it.
     preview_path = (os.environ.get("ROUND3DSPLAT_LIVE_PREVIEW_PATH") or "").strip()

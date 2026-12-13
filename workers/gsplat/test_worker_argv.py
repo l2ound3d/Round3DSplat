@@ -186,7 +186,9 @@ class BuildArgvTests(unittest.TestCase):
                 self.assertIn("ROUND3DSPLAT_CROP_OBB", os.environ)
                 self.assertIn("ROUND3DSPLAT_CROP_AABB", os.environ)
             self.assertTrue(argv[0].endswith("box_trainer.py"))
-            self.assertIn("--no-normalize-world-space", argv)
+            # M15: keep normalize-world-space ON; OBB is mapped into gsplat frame.
+            self.assertNotIn("--no-normalize-world-space", argv)
+            self.assertEqual(argv[argv.index("--test_every") + 1], "10000")
             staged = out / "data_cropped"
             train_data = Path(argv[argv.index("--data_dir") + 1])
             self.assertEqual(train_data, staged.resolve())
@@ -291,13 +293,12 @@ class BuildArgvTests(unittest.TestCase):
             if os.name == "nt":
                 self.assertEqual(
                     env.get("TORCH_EXTENSIONS_DIR"),
-                    str(Path(r"D:\_CursorProjects\torch_extensions")),
+                    str(Path(r"D:\_CursorProjects\Round3DSplat\.local\torch-extensions")),
                 )
+                temp = str(env.get("TEMP", "")).replace("/", "\\")
                 self.assertTrue(
-                    str(env.get("TEMP", "")).replace("/", "\\").upper().startswith(
-                        r"D:\_CURSORPROJECTS"
-                    )
-                    or str(env.get("TEMP", "")).startswith(r"D:\_CursorProjects")
+                    temp.upper().startswith(r"D:\_CURSORPROJECTS\ROUND3DSPLAT\.LOCAL")
+                    or temp.startswith(r"D:\_CursorProjects\Round3DSplat\.local")
                 )
 
     def test_configure_train_env_windows_torch_ext(self) -> None:
@@ -308,10 +309,16 @@ class BuildArgvTests(unittest.TestCase):
         )
         self.assertEqual(
             env["TORCH_EXTENSIONS_DIR"],
-            str(Path(r"D:\_CursorProjects\torch_extensions")),
+            str(Path(r"D:\_CursorProjects\Round3DSplat\.local\torch-extensions")),
         )
-        self.assertEqual(env["TEMP"], str(Path(r"D:\_CursorProjects\tmp")))
-        self.assertEqual(env["TMP"], str(Path(r"D:\_CursorProjects\tmp")))
+        self.assertEqual(
+            env["TEMP"],
+            str(Path(r"D:\_CursorProjects\Round3DSplat\.local\tmp")),
+        )
+        self.assertEqual(
+            env["TMP"],
+            str(Path(r"D:\_CursorProjects\Round3DSplat\.local\tmp")),
+        )
 
     def test_real_train_absgrad_argv(self) -> None:
         trainer = Path("/repo/examples/simple_trainer.py")

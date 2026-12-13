@@ -53,41 +53,49 @@ class LivePreviewCadenceTests(unittest.TestCase):
             self.lp.should_write_preview(100, last_step=None, last_wall=None, now=0.0)
         )
         self.assertFalse(
-            self.lp.should_write_preview(299, last_step=None, last_wall=None, now=0.0)
+            self.lp.should_write_preview(799, last_step=None, last_wall=None, now=0.0)
         )
 
     def test_first_snap_in_window(self) -> None:
         self.assertTrue(
-            self.lp.should_write_preview(300, last_step=None, last_wall=None, now=1.0)
+            self.lp.should_write_preview(800, last_step=None, last_wall=None, now=1.0)
         )
         self.assertTrue(
-            self.lp.should_write_preview(420, last_step=None, last_wall=None, now=1.0)
+            self.lp.should_write_preview(1000, last_step=None, last_wall=None, now=1.0)
         )
         self.assertTrue(
-            self.lp.should_write_preview(500, last_step=None, last_wall=None, now=1.0)
+            self.lp.should_write_preview(1200, last_step=None, last_wall=None, now=1.0)
         )
 
     def test_first_snap_after_missed_window(self) -> None:
         self.assertTrue(
-            self.lp.should_write_preview(800, last_step=None, last_wall=None, now=2.0)
+            self.lp.should_write_preview(1500, last_step=None, last_wall=None, now=2.0)
         )
 
     def test_interval_gate_after_first(self) -> None:
         self.assertFalse(
             self.lp.should_write_preview(
-                600, last_step=420, last_wall=10.0, now=15.0, interval_secs=10.0
+                1600,
+                last_step=1000,
+                last_wall=10.0,
+                now=15.0,
+                interval_secs=10.0,
             )
         )
         self.assertTrue(
             self.lp.should_write_preview(
-                600, last_step=420, last_wall=10.0, now=20.0, interval_secs=10.0
+                1600,
+                last_step=1000,
+                last_wall=10.0,
+                now=20.0,
+                interval_secs=10.0,
             )
         )
 
     def test_same_step_not_repeated(self) -> None:
         self.assertFalse(
             self.lp.should_write_preview(
-                420, last_step=420, last_wall=10.0, now=100.0, interval_secs=10.0
+                1000, last_step=1000, last_wall=10.0, now=100.0, interval_secs=10.0
             )
         )
 

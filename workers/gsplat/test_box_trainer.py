@@ -89,8 +89,9 @@ class BoxTrainerTests(unittest.TestCase):
             finally:
                 uninstall()
 
-        # Steps 500, 1000, 1500 → 3 prune calls (100 and 999 skipped).
-        self.assertEqual(len(prune_calls), 3)
+        # Steps 500, 1000, 1500 → 3 periodic prunes (100 and 999 skipped),
+        # plus 1 final tight prune in the train() finally block.
+        self.assertEqual(len(prune_calls), 4)
 
     def test_clamp_inbox_scales_rejects_giants(self) -> None:
         try:

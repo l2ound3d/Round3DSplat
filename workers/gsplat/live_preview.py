@@ -14,11 +14,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Wall-clock interval between SH-0 snapshots after the first snap.
-LIVE_PREVIEW_INTERVAL_SECS = 10.0
-# First snapshot window (trainer step index).
-FIRST_SNAP_STEP_MIN = 300
-FIRST_SNAP_STEP_MAX = 500
+# Wall-clock interval between SH-0 snapshots after the first snap (lightweight).
+LIVE_PREVIEW_INTERVAL_SECS = 20.0
+# First snapshot window (trainer step index) — skip early noisy densify churn.
+FIRST_SNAP_STEP_MIN = 800
+FIRST_SNAP_STEP_MAX = 1200
 
 LIVE_PREVIEW_NAME = "live_preview.ply"
 ENV_PATH = "ROUND3DSPLAT_LIVE_PREVIEW_PATH"
