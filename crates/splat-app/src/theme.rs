@@ -162,6 +162,11 @@ pub fn glass_frame() -> Frame {
         .inner_margin(Margin::same(12))
 }
 
+/// Tighter glass for the Inspector so Build + Export fit at 1280×800.
+pub fn inspector_frame() -> Frame {
+    glass_frame().inner_margin(Margin::symmetric(10, 8))
+}
+
 pub fn pill_frame() -> Frame {
     Frame::new()
         .fill(GLASS_FILL)
@@ -236,46 +241,64 @@ pub fn paint_studio_backdrop(painter: &egui::Painter, rect: egui::Rect) {
     }
 }
 
-/// Ground grid with radial fade from center.
-pub fn paint_ground_grid(painter: &egui::Painter, rect: egui::Rect) {
-    let center = egui::pos2(rect.center().x, rect.bottom() - rect.height() * 0.28);
-    let spacing = 36.0;
-    let half_w = rect.width() * 0.55;
-    let half_h = rect.height() * 0.22;
-    let fade_r = half_w.max(half_h);
-    let mut x = center.x - half_w;
-    while x <= center.x + half_w {
-        let alpha = grid_alpha((x - center.x).abs() / fade_r);
-        if alpha > 0 {
-            painter.line_segment(
-                [
-                    egui::pos2(x, center.y - half_h),
-                    egui::pos2(x, center.y + half_h),
-                ],
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, alpha)),
-            );
-        }
-        x += spacing;
-    }
-    let mut y = center.y - half_h;
-    while y <= center.y + half_h {
-        let alpha = grid_alpha((y - center.y).abs() / fade_r);
-        if alpha > 0 {
-            painter.line_segment(
-                [
-                    egui::pos2(center.x - half_w, y),
-                    egui::pos2(center.x + half_w, y),
-                ],
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, alpha)),
-            );
-        }
-        y += spacing;
-    }
+/// 6×4px vector chevron (no font glyph — avoids tofu □).
+/// `open` points up; closed points down.
+pub fn paint_chevron(painter: &egui::Painter, center: egui::Pos2, open: bool) {
+    let half_w = 3.0;
+    let half_h = 2.0;
+    let (a, b, c) = if open {
+        (
+            egui::pos2(center.x - half_w, center.y + half_h),
+            egui::pos2(center.x, center.y - half_h),
+            egui::pos2(center.x + half_w, center.y + half_h),
+        )
+    } else {
+        (
+            egui::pos2(center.x - half_w, center.y - half_h),
+            egui::pos2(center.x, center.y + half_h),
+            egui::pos2(center.x + half_w, center.y - half_h),
+        )
+    };
+    let stroke = Stroke::new(1.4, TEXT_SECONDARY);
+    painter.line_segment([a, b], stroke);
+    painter.line_segment([b, c], stroke);
 }
 
-fn grid_alpha(t: f32) -> u8 {
-    let fall = (1.0 - t.clamp(0.0, 1.0)).powf(1.6);
-    (38.0 * fall) as u8
+/// iOS-style pill toggle (track + knob).
+pub fn ios_toggle(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(label)
+                .font(body_font())
+                .color(TEXT_PRIMARY),
+        );
+        let size = egui::vec2(42.0, 24.0);
+        let (rect, mut resp) = ui.allocate_exact_size(size, egui::Sense::click());
+        if resp.clicked() {
+            *on = !*on;
+            resp.mark_changed();
+        }
+        let track = if *on {
+            ACCENT
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+        };
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(12), track);
+        let knob_r = 9.0;
+        let knob_x = if *on {
+            rect.right() - 12.0
+        } else {
+            rect.left() + 12.0
+        };
+        ui.painter().circle_filled(
+            egui::pos2(knob_x, rect.center().y),
+            knob_r,
+            Color32::from_rgb(0xF5, 0xF5, 0xF7),
+        );
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    })
+    .inner
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {

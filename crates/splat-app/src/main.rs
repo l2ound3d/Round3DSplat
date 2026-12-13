@@ -53,6 +53,8 @@ enum GizmoDrag {
     Move {
         axis: Option<usize>,
         last_hit: [f32; 3],
+        /// OBB center at drag start — readout shows total delta from this.
+        start_center: [f32; 3],
     },
 }
 
@@ -244,13 +246,15 @@ impl Round3DSplatApp {
                 "move" => {
                     app.gizmo_mode = GizmoMode::Move;
                     app.gizmo_hover_move = Some(Some(0));
-                    let c = app.crop.obb.center;
+                    let start_center = app.crop.obb.center;
+                    let dx = app.crop.obb.size[0] * 0.08;
                     app.gizmo_drag = GizmoDrag::Move {
                         axis: Some(0),
-                        last_hit: c,
+                        last_hit: start_center,
+                        start_center,
                     };
-                    app.crop.obb.center[0] += app.crop.obb.size[0] * 0.08;
-                    app.gizmo_readout = Some(format!("X  {:+.3}", app.crop.obb.size[0] * 0.08));
+                    app.crop.obb.center[0] += dx;
+                    app.gizmo_readout = Some(format!("X  {dx:+.3}"));
                 }
                 _ => {
                     app.gizmo_mode = GizmoMode::Resize;
@@ -694,7 +698,7 @@ impl eframe::App for Round3DSplatApp {
                 }
 
                 theme::paint_studio_backdrop(ui.painter(), rect);
-                theme::paint_ground_grid(ui.painter(), rect);
+                self.paint_ground_grid_3d(ui, rect);
 
                 if let Some(gpu) = &self.viewport {
                     if self.scene.is_some() {
@@ -927,14 +931,21 @@ impl Round3DSplatApp {
                         };
                         let btn = ui.add(
                             egui::Button::new(
-                                egui::RichText::new(format!("{label}  ▾"))
+                                egui::RichText::new(label)
                                     .font(theme::body_font())
                                     .color(theme::TEXT_PRIMARY),
                             )
                             .fill(egui::Color32::TRANSPARENT)
                             .stroke(egui::Stroke::NONE),
                         );
-                        if btn.clicked() {
+                        let (chev_rect, chev_resp) =
+                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::click());
+                        theme::paint_chevron(
+                            ui.painter(),
+                            chev_rect.center(),
+                            self.file_popover_open,
+                        );
+                        if btn.clicked() || chev_resp.clicked() {
                             self.file_popover_open = !self.file_popover_open;
                         }
                     });
@@ -1028,17 +1039,21 @@ impl Round3DSplatApp {
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0 + 52.0))
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
-                theme::glass_frame().show(ui, |ui| {
+                theme::inspector_frame().show(ui, |ui| {
                     ui.set_width(300.0);
+                    let max_h = (ui.ctx().screen_rect().height() - 96.0).max(460.0);
+                    ui.set_max_height(max_h);
                     egui::ScrollArea::vertical()
-                        .max_height(ui.ctx().screen_rect().height() - 140.0)
+                        .max_height(max_h)
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
                             ui.label(
                                 egui::RichText::new("Inspector")
                                     .font(theme::heading_font())
                                     .color(theme::TEXT_PRIMARY),
                             );
-                            ui.add_space(8.0);
+                            ui.add_space(4.0);
                             theme::section_label(ui, "Preview");
                             if ui
                                 .add_enabled(!busy, egui::Button::new("Preview Scene"))
@@ -1048,15 +1063,16 @@ impl Round3DSplatApp {
                                 self.start_sfm_preview_from_ui();
                             }
 
-                            ui.add_space(10.0);
+                            ui.add_space(6.0);
                             theme::section_label(ui, "Crop");
-                            let crop_resp = ui.checkbox(&mut self.crop.crop_enabled, "Crop");
+                            let crop_resp =
+                                theme::ios_toggle(ui, &mut self.crop.crop_enabled, "Crop");
                             if crop_resp.changed() && self.crop.crop_enabled {
                                 self.crop.show_wireframe = true;
                             }
-                            ui.checkbox(&mut self.crop.show_wireframe, "Show wireframe");
+                            theme::ios_toggle(ui, &mut self.crop.show_wireframe, "Show wireframe");
 
-                            ui.add_space(4.0);
+                            ui.add_space(2.0);
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new("Pos")
@@ -1124,7 +1140,7 @@ impl Round3DSplatApp {
                                     .color(theme::TEXT_SECONDARY),
                             );
 
-                            ui.add_space(12.0);
+                            ui.add_space(8.0);
                             if ui
                                 .add_enabled(!busy, theme::accent_button("Build Highest Quality"))
                                 .on_hover_text(
@@ -1135,34 +1151,37 @@ impl Round3DSplatApp {
                                 self.start_quality_in_box_from_ui();
                             }
 
-                            ui.add_space(12.0);
+                            ui.add_space(4.0);
                             theme::section_label(ui, "Export");
                             ui.horizontal(|ui| {
-                                let ply = ui.selectable_label(
-                                    self.export_format == ExportFormat::Ply,
-                                    "PLY",
-                                );
-                                if ply.clicked() {
+                                if ui
+                                    .selectable_label(
+                                        self.export_format == ExportFormat::Ply,
+                                        "PLY",
+                                    )
+                                    .clicked()
+                                {
                                     self.export_format = ExportFormat::Ply;
                                 }
-                                let spz = ui.selectable_label(
-                                    self.export_format == ExportFormat::SpzV3,
-                                    "SPZ",
-                                );
-                                if spz.clicked() {
+                                if ui
+                                    .selectable_label(
+                                        self.export_format == ExportFormat::SpzV3,
+                                        "SPZ",
+                                    )
+                                    .clicked()
+                                {
                                     self.export_format = ExportFormat::SpzV3;
                                 }
-                            });
-                            ui.horizontal(|ui| {
+                                ui.separator();
                                 if ui.add_enabled(!busy, egui::Button::new("Export")).clicked() {
                                     self.start_export_background();
                                 }
-                                if ui.button("Open folder").clicked() {
+                                if ui.small_button("Open").clicked() {
                                     self.open_export_folder();
                                 }
                             });
 
-                            ui.add_space(10.0);
+                            ui.add_space(4.0);
                             egui::CollapsingHeader::new(
                                 egui::RichText::new("Advanced")
                                     .font(theme::section_font())
@@ -1256,28 +1275,26 @@ impl Round3DSplatApp {
                                         ui.label(format!("{} {:?}{prog}", job.id.0, job.state));
                                     }
                                 }
-                            });
-
-                            ui.add_space(8.0);
-                            let drawn = self
-                                .viewport
-                                .as_ref()
-                                .map(|g| drawn_splat_count(g))
-                                .unwrap_or(0);
-                            let scene_count = self.scene.as_ref().map(|s| s.len()).unwrap_or(0);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{:.1} FPS · {drawn} draw · {scene_count} total",
-                                    self.fps
-                                ))
-                                .font(theme::numeric_font())
-                                .color(theme::TEXT_SECONDARY),
-                            );
-                            ui.label(
-                                egui::RichText::new(&self.status)
-                                    .font(theme::section_font())
+                                let drawn = self
+                                    .viewport
+                                    .as_ref()
+                                    .map(|g| drawn_splat_count(g))
+                                    .unwrap_or(0);
+                                let scene_count = self.scene.as_ref().map(|s| s.len()).unwrap_or(0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{:.1} FPS · {drawn} draw · {scene_count} total",
+                                        self.fps
+                                    ))
+                                    .font(theme::numeric_font())
                                     .color(theme::TEXT_SECONDARY),
-                            );
+                                );
+                                ui.label(
+                                    egui::RichText::new(&self.status)
+                                        .font(theme::section_font())
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                            });
                             let _ = &self.frame_policy;
                         });
                 });
@@ -1467,16 +1484,169 @@ impl Round3DSplatApp {
         )
     }
 
+    fn paint_ground_grid_3d(&self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let painter = ui.painter_at(rect);
+        let target = self.camera.target;
+        // Ground plane sits under the subject along world up (flip_up → +Y is down).
+        let below = if self.camera.flip_up { 1.0 } else { -1.0 };
+        let ground_y = if let Some(scene) = &self.scene {
+            scene.center.y + below * scene.radius * 0.92
+        } else {
+            target.y + below * self.camera.distance * 0.35
+        };
+        let cx = target.x;
+        let cz = target.z;
+        let half = if let Some(scene) = &self.scene {
+            (scene.radius * 2.4).max(1.5)
+        } else {
+            self.camera.distance.max(2.0)
+        };
+        let step = (half / 8.0).clamp(0.25, 2.5);
+        let fade_r = half;
+
+        let mut x = cx - half;
+        while x <= cx + half + 1e-4 {
+            let a = [x, ground_y, cz - half];
+            let b = [x, ground_y, cz + half];
+            self.paint_ground_segment(&painter, rect, a, b, [cx, cz, fade_r]);
+            x += step;
+        }
+        let mut z = cz - half;
+        while z <= cz + half + 1e-4 {
+            let a = [cx - half, ground_y, z];
+            let b = [cx + half, ground_y, z];
+            self.paint_ground_segment(&painter, rect, a, b, [cx, cz, fade_r]);
+            z += step;
+        }
+        // Subtle X / Z axes through the grid origin.
+        if let (Some(sa), Some(sb)) = (
+            self.world_to_screen(rect, [cx - half, ground_y, cz]),
+            self.world_to_screen(rect, [cx + half, ground_y, cz]),
+        ) {
+            let c = egui::Color32::from_rgba_unmultiplied(
+                theme::AXIS_X.r(),
+                theme::AXIS_X.g(),
+                theme::AXIS_X.b(),
+                44,
+            );
+            theme::paint_aa_segment(&painter, sa, sb, 1.6, c);
+        }
+        if let (Some(sa), Some(sb)) = (
+            self.world_to_screen(rect, [cx, ground_y, cz - half]),
+            self.world_to_screen(rect, [cx, ground_y, cz + half]),
+        ) {
+            let c = egui::Color32::from_rgba_unmultiplied(
+                theme::AXIS_Z.r(),
+                theme::AXIS_Z.g(),
+                theme::AXIS_Z.b(),
+                44,
+            );
+            theme::paint_aa_segment(&painter, sa, sb, 1.6, c);
+        }
+    }
+
+    /// `origin_fade` = `[cx, cz, fade_r]` in world XZ.
+    fn paint_ground_segment(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        a: [f32; 3],
+        b: [f32; 3],
+        origin_fade: [f32; 3],
+    ) {
+        let Some(sa) = self.world_to_screen(rect, a) else {
+            return;
+        };
+        let Some(sb) = self.world_to_screen(rect, b) else {
+            return;
+        };
+        let mid_x = (a[0] + b[0]) * 0.5;
+        let mid_z = (a[2] + b[2]) * 0.5;
+        let dist = ((mid_x - origin_fade[0]).hypot(mid_z - origin_fade[1]) / origin_fade[2])
+            .clamp(0.0, 1.0);
+        let alpha = (42.0 * (1.0 - dist).powf(1.55)) as u8;
+        if alpha < 4 {
+            return;
+        }
+        let color = egui::Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
+        theme::paint_aa_segment(painter, sa, sb, 1.15, color);
+    }
+
     fn paint_aa_obb_wire(&self, ui: &mut egui::Ui, rect: egui::Rect) {
         let painter = ui.painter_at(rect);
-        let ends = self.crop.obb.edge_endpoints();
-        let color = egui::Color32::from_rgba_unmultiplied(245, 245, 247, 160);
-        for i in (0..ends.len()).step_by(2) {
+        let corners = self.crop.obb.corners();
+        let eye = self.camera.eye().to_array();
+        let dist = |p: [f32; 3]| -> f32 {
+            let dx = p[0] - eye[0];
+            let dy = p[1] - eye[1];
+            let dz = p[2] - eye[2];
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        };
+        // Twelve edges as corner-index pairs.
+        let edges: [[usize; 2]; 12] = [
+            [0, 1],
+            [1, 2],
+            [2, 3],
+            [3, 0],
+            [4, 5],
+            [5, 6],
+            [6, 7],
+            [7, 4],
+            [0, 4],
+            [1, 5],
+            [2, 6],
+            [3, 7],
+        ];
+        let mut depths = [0.0f32; 12];
+        let mut d_min = f32::MAX;
+        let mut d_max = 0.0f32;
+        for (i, e) in edges.iter().enumerate() {
+            let mid = [
+                (corners[e[0]][0] + corners[e[1]][0]) * 0.5,
+                (corners[e[0]][1] + corners[e[1]][1]) * 0.5,
+                (corners[e[0]][2] + corners[e[1]][2]) * 0.5,
+            ];
+            depths[i] = dist(mid);
+            d_min = d_min.min(depths[i]);
+            d_max = d_max.max(depths[i]);
+        }
+        let span = (d_max - d_min).max(1e-4);
+        for (i, e) in edges.iter().enumerate() {
+            // Near → 85% alpha, far → 35%.
+            let t = ((depths[i] - d_min) / span).clamp(0.0, 1.0);
+            let alpha = (0.85 - 0.50 * t) * 255.0;
+            let color = egui::Color32::from_rgba_unmultiplied(245, 245, 247, alpha as u8);
             if let (Some(a), Some(b)) = (
-                self.world_to_screen(rect, ends[i]),
-                self.world_to_screen(rect, ends[i + 1]),
+                self.world_to_screen(rect, corners[e[0]]),
+                self.world_to_screen(rect, corners[e[1]]),
             ) {
-                theme::paint_aa_segment(&painter, a, b, 2.0, color);
+                // Thin mid-edge.
+                theme::paint_aa_segment(&painter, a, b, 1.4, color);
+                // Corner brackets (short caps at each end).
+                let dir = b - a;
+                let len = dir.length().max(1.0);
+                let u = dir / len;
+                let br = (len * 0.18).clamp(6.0, 18.0);
+                theme::paint_aa_segment(&painter, a, a + u * br, 2.4, color);
+                theme::paint_aa_segment(&painter, b, b - u * br, 2.4, color);
+            }
+        }
+
+        // 8% white face hover fill.
+        if let Some(face) = self.gizmo_hover_face {
+            let idxs = splat_core::Obb::face_corner_indices(face);
+            let mut pts = Vec::with_capacity(4);
+            for &i in &idxs {
+                if let Some(p) = self.world_to_screen(rect, corners[i]) {
+                    pts.push(p);
+                }
+            }
+            if pts.len() == 4 {
+                painter.add(egui::Shape::convex_polygon(
+                    pts,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20), // ~8%
+                    egui::Stroke::NONE,
+                ));
             }
         }
     }
@@ -1562,7 +1732,11 @@ impl Round3DSplatApp {
                     }
                     return true;
                 }
-                GizmoDrag::Move { axis, last_hit } => {
+                GizmoDrag::Move {
+                    axis,
+                    last_hit,
+                    start_center,
+                } => {
                     let hit = match axis {
                         Some(ax) => {
                             let dir = self.crop.obb.ring_axis_world(ax);
@@ -1604,9 +1778,22 @@ impl Round3DSplatApp {
                         self.gizmo_drag = GizmoDrag::Move {
                             axis,
                             last_hit: [last_hit[0] + d[0], last_hit[1] + d[1], last_hit[2] + d[2]],
+                            start_center,
                         };
-                        self.gizmo_readout =
-                            Some(format!("Δ  {:+.3}, {:+.3}, {:+.3}", d[0], d[1], d[2]));
+                        let total = [
+                            self.crop.obb.center[0] - start_center[0],
+                            self.crop.obb.center[1] - start_center[1],
+                            self.crop.obb.center[2] - start_center[2],
+                        ];
+                        self.gizmo_readout = match axis {
+                            Some(0) => Some(format!("X  {:+.3}", total[0])),
+                            Some(1) => Some(format!("Y  {:+.3}", total[1])),
+                            Some(2) => Some(format!("Z  {:+.3}", total[2])),
+                            _ => Some(format!(
+                                "Δ  {:+.3}, {:+.3}, {:+.3}",
+                                total[0], total[1], total[2]
+                            )),
+                        };
                     }
                     return true;
                 }
@@ -1780,7 +1967,11 @@ impl Round3DSplatApp {
                                     .unwrap_or(self.crop.obb.center)
                             }
                         };
-                        self.gizmo_drag = GizmoDrag::Move { axis, last_hit };
+                        self.gizmo_drag = GizmoDrag::Move {
+                            axis,
+                            last_hit,
+                            start_center: self.crop.obb.center,
+                        };
                         return true;
                     }
                 }
