@@ -524,6 +524,61 @@ fn mat3_mul(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
     out
 }
 
+/// Rodrigues axis–angle matrix (right-handed, column vectors).
+pub fn rotation_matrix_axis_angle(axis: [f32; 3], angle_rad: f32) -> [[f32; 3]; 3] {
+    let k = normalize3(axis);
+    let (c, s) = (angle_rad.cos(), angle_rad.sin());
+    let t = 1.0 - c;
+    let (x, y, z) = (k[0], k[1], k[2]);
+    [
+        [t * x * x + c, t * x * y - z * s, t * x * z + y * s],
+        [t * x * y + z * s, t * y * y + c, t * y * z - x * s],
+        [t * x * z - y * s, t * y * z + x * s, t * z * z + c],
+    ]
+}
+
+/// Decompose `R = Ry(yaw) * Rx(pitch) * Rz(roll)` into degrees `[yaw, pitch, roll]`.
+pub fn euler_ypr_deg_from_matrix(r: [[f32; 3]; 3]) -> [f32; 3] {
+    // R[1][2] = -sin(pitch)
+    let sp = (-r[1][2]).clamp(-1.0, 1.0);
+    let pitch = sp.asin();
+    let cp = pitch.cos();
+    let (yaw, roll) = if cp.abs() > 1e-6 {
+        (r[0][2].atan2(r[2][2]), r[1][0].atan2(r[1][1]))
+    } else {
+        // Gimbal lock: fold into yaw, zero roll.
+        ((-r[2][0]).atan2(r[0][0]), 0.0)
+    };
+    [yaw.to_degrees(), pitch.to_degrees(), roll.to_degrees()]
+}
+
+/// Rotate an OBB whose start Euler is `start_rotation_deg` by `dtheta_rad` about a
+/// **frozen** world axis: `R_new = R_axis(dθ) * R_start`, then re-decompose to YPR.
+pub fn rotation_deg_after_world_axis_drag(
+    start_rotation_deg: [f32; 3],
+    start_axis_world: [f32; 3],
+    dtheta_rad: f32,
+) -> [f32; 3] {
+    let r_start = rotation_matrix_ypr(
+        start_rotation_deg[0],
+        start_rotation_deg[1],
+        start_rotation_deg[2],
+    );
+    let r_delta = rotation_matrix_axis_angle(start_axis_world, dtheta_rad);
+    let r_new = mat3_mul(r_delta, r_start);
+    euler_ypr_deg_from_matrix(r_new)
+}
+
+/// Apply Rodrigues `R_axis(θ)` to a vector.
+pub fn rotate_vec_axis_angle(v: [f32; 3], axis: [f32; 3], angle_rad: f32) -> [f32; 3] {
+    let r = rotation_matrix_axis_angle(axis, angle_rad);
+    [
+        r[0][0] * v[0] + r[0][1] * v[1] + r[0][2] * v[2],
+        r[1][0] * v[0] + r[1][1] * v[1] + r[1][2] * v[2],
+        r[2][0] * v[0] + r[2][1] * v[1] + r[2][2] * v[2],
+    ]
+}
+
 /// Minimum opacity used by robust percentile auto-fit (matches viewer frame).
 pub const ROBUST_MIN_OPACITY: f32 = 0.05;
 
@@ -954,5 +1009,70 @@ mod tests {
         assert_eq!(z, 0.0);
         assert!(!angle_delta_rad(f32::NAN, 1.0).is_nan());
         assert_eq!(angle_delta_rad(f32::NAN, 1.0), 0.0);
+    }
+
+    #[test]
+    fn euler_ypr_roundtrip_matches_matrix() {
+        for ypr in [
+            [0.0, 0.0, 0.0],
+            [25.0, -12.0, 8.0],
+            [90.0, 0.0, 0.0],
+            [-40.0, 30.0, -15.0],
+        ] {
+            let r = rotation_matrix_ypr(ypr[0], ypr[1], ypr[2]);
+            let back = euler_ypr_deg_from_matrix(r);
+            let r2 = rotation_matrix_ypr(back[0], back[1], back[2]);
+            for i in 0..3 {
+                for j in 0..3 {
+                    assert!(
+                        (r[i][j] - r2[i][j]).abs() < 1e-4,
+                        "ypr={ypr:?} back={back:?} R[{i}][{j}]"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ring_world_axis_drag_at_tilted_obb() {
+        // Must-fix fixture: each ring rotates points about its frozen world axis.
+        let start = [25.0, -12.0, 8.0];
+        let obb = Obb::new([1.0, -0.5, 2.0], [2.0, 3.0, 4.0], start);
+        let dtheta = 35f32.to_radians();
+        for axis in 0..3 {
+            let start_axis = obb.ring_axis_world(axis);
+            let corners_before = obb.corners();
+            let new_rot = rotation_deg_after_world_axis_drag(start, start_axis, dtheta);
+
+            let r_start = rotation_matrix_ypr(start[0], start[1], start[2]);
+            let r_delta = rotation_matrix_axis_angle(start_axis, dtheta);
+            let r_expected = mat3_mul(r_delta, r_start);
+            let r_from_euler = rotation_matrix_ypr(new_rot[0], new_rot[1], new_rot[2]);
+            for i in 0..3 {
+                for j in 0..3 {
+                    assert!(
+                        (r_expected[i][j] - r_from_euler[i][j]).abs() < 1e-4,
+                        "axis={axis} euler round-trip R[{i}][{j}]"
+                    );
+                }
+            }
+
+            let mut after = obb;
+            after.rotation_deg = new_rot;
+            let corners_after = after.corners();
+            for k in 0..8 {
+                let before = sub3(corners_before[k], obb.center);
+                let got = sub3(corners_after[k], obb.center);
+                // Axial component unchanged under rotation about that axis.
+                assert!((dot3(before, start_axis) - dot3(got, start_axis)).abs() < 1e-4);
+                let expected = rotate_vec_axis_angle(before, start_axis, dtheta);
+                for c in 0..3 {
+                    assert!(
+                        (expected[c] - got[c]).abs() < 1e-4,
+                        "axis={axis} corner={k} comp={c}"
+                    );
+                }
+            }
+        }
     }
 }

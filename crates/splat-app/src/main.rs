@@ -8,8 +8,8 @@
 use eframe::egui;
 use splat_app::{spawn_pipeline_thread, PipelineCliArgs, ProgressPanel, RunStage, UiPipelineMsg};
 use splat_core::{
-    angle_delta_rad, closest_ray_axis_params, ray_plane_intersect, ring_angle_rad, CropFilter,
-    ProjectManifest, TrainPreset, FACE_MIN_SIZE,
+    angle_delta_rad, closest_ray_axis_params, ray_plane_intersect, ring_angle_rad,
+    rotation_deg_after_world_axis_drag, CropFilter, ProjectManifest, TrainPreset, FACE_MIN_SIZE,
 };
 use splat_export::{export_cropped, export_ply_and_spz, export_splat, ExportFormat};
 use splat_jobs::{CancelToken, JobSupervisor};
@@ -41,7 +41,9 @@ enum GizmoDrag {
     Ring {
         axis: usize,
         start_angle: f32,
-        base_rotation: [f32; 3],
+        start_rotation: [f32; 3],
+        /// Frozen world axis at drag start (local ring axis in world).
+        start_axis_world: [f32; 3],
     },
 }
 
@@ -954,20 +956,25 @@ impl eframe::App for Round3DSplatApp {
                     ui.allocate_exact_size(full.size(), egui::Sense::click_and_drag());
 
                 let gizmo_active = self.handle_gizmo_interaction(ui, &response, rect);
+                let gizmo_dragging = matches!(
+                    self.gizmo_drag,
+                    GizmoDrag::Face { .. } | GizmoDrag::Ring { .. }
+                );
 
-                // Orbit (LMB) / pan (MMB or RMB) / zoom — suppressed while gizmo-dragging.
+                // Orbit (LMB) / pan (MMB or RMB) / zoom — suppress pan+zoom during active gizmo drag.
                 if !gizmo_active && response.dragged_by(egui::PointerButton::Primary) {
                     let delta = response.drag_delta();
                     self.camera.orbit(delta.x, delta.y);
                 }
-                if response.dragged_by(egui::PointerButton::Middle)
-                    || response.dragged_by(egui::PointerButton::Secondary)
+                if !gizmo_dragging
+                    && (response.dragged_by(egui::PointerButton::Middle)
+                        || response.dragged_by(egui::PointerButton::Secondary))
                 {
                     let delta = response.drag_delta();
                     self.camera.pan(delta.x, delta.y);
                 }
                 let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                if response.hovered() && scroll.abs() > 0.0 {
+                if !gizmo_dragging && response.hovered() && scroll.abs() > 0.0 {
                     self.camera.zoom(scroll * 0.01);
                 }
 
@@ -1369,22 +1376,22 @@ impl Round3DSplatApp {
                     return true;
                 }
                 GizmoDrag::Ring {
-                    axis,
                     start_angle,
-                    base_rotation,
+                    start_rotation,
+                    start_axis_world,
+                    ..
                 } => {
-                    let n = self.crop.obb.ring_axis_world(axis);
-                    if let Some(hit) = ray_plane_intersect(ray_o, ray_d, self.crop.obb.center, n) {
-                        let ang = ring_angle_rad(self.crop.obb.center, n, hit);
-                        let delta_deg = angle_delta_rad(start_angle, ang).to_degrees();
-                        let mut rot = base_rotation;
-                        // axis 0 Pitch→rotation_deg[1], 1 Yaw→[0], 2 Roll→[2]
-                        match axis {
-                            0 => rot[1] = base_rotation[1] + delta_deg,
-                            1 => rot[0] = base_rotation[0] + delta_deg,
-                            _ => rot[2] = base_rotation[2] + delta_deg,
-                        }
-                        self.crop.obb.rotation_deg = rot;
+                    // Angle about the frozen start axis; R_new = R_axis(dθ)·R_start.
+                    if let Some(hit) =
+                        ray_plane_intersect(ray_o, ray_d, self.crop.obb.center, start_axis_world)
+                    {
+                        let ang = ring_angle_rad(self.crop.obb.center, start_axis_world, hit);
+                        let dtheta = angle_delta_rad(start_angle, ang);
+                        self.crop.obb.rotation_deg = rotation_deg_after_world_axis_drag(
+                            start_rotation,
+                            start_axis_world,
+                            dtheta,
+                        );
                     }
                     return true;
                 }
@@ -1485,7 +1492,8 @@ impl Round3DSplatApp {
                         self.gizmo_drag = GizmoDrag::Ring {
                             axis,
                             start_angle,
-                            base_rotation: self.crop.obb.rotation_deg,
+                            start_rotation: self.crop.obb.rotation_deg,
+                            start_axis_world: n,
                         };
                         return true;
                     }
