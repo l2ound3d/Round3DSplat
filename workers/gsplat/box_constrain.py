@@ -325,7 +325,7 @@ def build_obb_image_masks(
 def filter_ply_positions_ascii_or_binary(
     src: Path,
     dst: Path,
-    amin: np.ndarray,
+    amin: np.ndarray | None = None,
     amax: np.ndarray | None = None,
     *,
     crop: CropBox | None = None,
@@ -336,7 +336,7 @@ def filter_ply_positions_ascii_or_binary(
     Pass ``(amin, amax)`` or ``crop=CropBox``.
     """
     if crop is None:
-        if amax is None:
+        if amin is None or amax is None:
             raise TypeError("filter_ply_positions_ascii_or_binary requires amin/amax or crop=")
         crop = CropBox.from_aabb(amin, amax)
     raw = Path(src).read_bytes()
