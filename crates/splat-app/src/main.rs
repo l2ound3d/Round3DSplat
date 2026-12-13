@@ -94,7 +94,7 @@ fn main() -> eframe::Result<()> {
                 label: Some("round3dsplat wgpu device"),
                 required_features: eframe::wgpu::Features::default(),
                 required_limits: eframe::wgpu::Limits {
-                    max_texture_dimension_2d: 8192.max(base.max_texture_dimension_2d),
+                    max_texture_dimension_2d: caps.max_texture_dimension_2d,
                     max_storage_buffer_binding_size: caps.max_storage_buffer_binding_size,
                     max_buffer_size: caps.max_buffer_size,
                     ..base

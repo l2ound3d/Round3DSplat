@@ -42,6 +42,8 @@ struct GpuShRest {
 struct PendingUpload {
     gaussians: Vec<GpuGaussian>,
     sh_rest: Vec<GpuShRest>,
+    /// Epoch captured at queue time — apply this in `prepare`, never re-load the atomic.
+    scene_epoch: u64,
 }
 
 /// Exact size for small buffers; 64 KiB chunks for large ones (no power-of-two blowup).
@@ -183,16 +185,20 @@ impl ViewportGpu {
                 packed: pack_sh_rest_f16(&g.sh_rest),
             });
         }
-        let _ = self.scene_epoch.fetch_add(1, Ordering::AcqRel);
-        *self.pending.lock().expect("viewport pending") =
-            Some(PendingUpload { gaussians, sh_rest });
+        let scene_epoch = self.scene_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        *self.pending.lock().expect("viewport pending") = Some(PendingUpload {
+            gaussians,
+            sh_rest,
+            scene_epoch,
+        });
     }
 
     pub fn clear(&self) {
-        let _ = self.scene_epoch.fetch_add(1, Ordering::AcqRel);
+        let scene_epoch = self.scene_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         *self.pending.lock().expect("viewport pending") = Some(PendingUpload {
             gaussians: Vec::new(),
             sh_rest: Vec::new(),
+            scene_epoch,
         });
     }
 
@@ -247,7 +253,9 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
 
         if let Some(data) = pending {
             upload_splats(device, queue, res, &data);
-            res.scene_epoch = self.gpu.scene_epoch.load(Ordering::Acquire);
+            // Use the epoch attached at queue time — do not re-load the atomic
+            // (a live-preview upload/clear can bump it after we took `pending`).
+            res.scene_epoch = data.scene_epoch;
             res.splats_dirty = true;
             res.last_eye = Vec3::splat(f32::NAN);
             res.last_cull_key = None;
