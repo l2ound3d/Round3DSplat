@@ -30,13 +30,13 @@ _WORKER_DIR = Path(__file__).resolve().parent
 if str(_WORKER_DIR) not in sys.path:
     sys.path.insert(0, str(_WORKER_DIR))
 
-# gsplat examples/simple_trainer.py is NOT shipped in the pip wheel — clone the
-# nerfstudio-project/gsplat repo (or set GSPLAT_SIMPLE_TRAINER) before GPU train.
+# gsplat pip wheel omits examples/; portable builds ship them under
+# workers/gsplat/examples/ (or runtime/gsplat_examples/). Env override still wins.
 _SIMPLE_TRAINER_SETUP = (
     "gsplat examples/simple_trainer.py was not found. "
-    "The pip wheel does not include examples/. Clone "
-    "https://github.com/nerfstudio-project/gsplat and set "
-    "GSPLAT_SIMPLE_TRAINER to <repo>/examples/simple_trainer.py "
+    "Expected workers/gsplat/examples/simple_trainer.py beside this worker "
+    "(portable runtime) or set GSPLAT_SIMPLE_TRAINER to a cloned "
+    "nerfstudio-project/gsplat examples/simple_trainer.py "
     "(see docs/windows-mvp-train.md)."
 )
 
@@ -295,12 +295,31 @@ def strategy_subcommand(settings: dict[str, Any]) -> str:
     )
 
 
-def find_simple_trainer() -> Path:
-    """Locate examples/simple_trainer.py (not included in the gsplat pip wheel)."""
-    env = os.environ.get("GSPLAT_SIMPLE_TRAINER", "").strip()
+def _simple_trainer_candidates() -> list[Path]:
+    """Search order: env → beside worker.py → portable runtime → gsplat checkout."""
     candidates: list[Path] = []
+    env = os.environ.get("GSPLAT_SIMPLE_TRAINER", "").strip()
     if env:
         candidates.append(Path(env))
+
+    # Bundled with Round3DSplat worker (repo + portable dist).
+    candidates.append(_WORKER_DIR / "examples" / "simple_trainer.py")
+
+    # Alternate portable slot: runtime/gsplat_examples/simple_trainer.py
+    # worker lives at <runtime>/workers/gsplat/worker.py
+    runtime_root = _WORKER_DIR.parent.parent
+    candidates.append(runtime_root / "gsplat_examples" / "simple_trainer.py")
+    candidates.append(runtime_root / "workers" / "gsplat" / "examples" / "simple_trainer.py")
+
+    # Beside the Round3DSplat exe when launched from a portable folder.
+    exe = os.environ.get("ROUND3DSPLAT_EXE_DIR", "").strip()
+    if exe:
+        exe_dir = Path(exe)
+        candidates.append(exe_dir / "runtime" / "workers" / "gsplat" / "examples" / "simple_trainer.py")
+        candidates.append(exe_dir / "runtime" / "gsplat_examples" / "simple_trainer.py")
+        candidates.append(exe_dir / "workers" / "gsplat" / "examples" / "simple_trainer.py")
+
+    # Dev: gsplat source checkout next to the installed package.
     try:
         import gsplat
 
@@ -308,8 +327,35 @@ def find_simple_trainer() -> Path:
         candidates.append(gsplat_root.parent / "examples" / "simple_trainer.py")
     except Exception:
         pass
-    for cand in candidates:
-        resolved = cand.expanduser().resolve()
+
+    # Relative to the Python used for training (runtime/python/…).
+    try:
+        py = Path(sys.executable).resolve()
+        for root in (py.parent, py.parent.parent, py.parent.parent.parent):
+            candidates.append(root / "workers" / "gsplat" / "examples" / "simple_trainer.py")
+            candidates.append(root / "gsplat_examples" / "simple_trainer.py")
+            candidates.append(
+                root / "runtime" / "workers" / "gsplat" / "examples" / "simple_trainer.py"
+            )
+            candidates.append(root / "runtime" / "gsplat_examples" / "simple_trainer.py")
+    except Exception:
+        pass
+
+    return candidates
+
+
+def find_simple_trainer() -> Path:
+    """Locate examples/simple_trainer.py (wheel omits it; portable bundle includes it)."""
+    seen: set[str] = set()
+    for cand in _simple_trainer_candidates():
+        try:
+            resolved = cand.expanduser().resolve()
+        except OSError:
+            continue
+        key = str(resolved).lower()
+        if key in seen:
+            continue
+        seen.add(key)
         if resolved.is_file():
             return resolved
     raise RuntimeError(_SIMPLE_TRAINER_SETUP)

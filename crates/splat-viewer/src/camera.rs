@@ -95,6 +95,43 @@ impl OrbitCamera {
         self.pitch = 0.35;
         self.yaw = 0.6;
     }
+
+    /// World → NDC (`x,y` in `[-1,1]`, `z` depth). `None` if behind / non-finite.
+    pub fn world_to_ndc(&self, world: [f32; 3], aspect: f32) -> Option<[f32; 3]> {
+        let clip = self.view_proj(aspect) * glam::Vec4::new(world[0], world[1], world[2], 1.0);
+        if clip.w.abs() < 1e-8 || !clip.w.is_finite() {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if !ndc.x.is_finite() || !ndc.y.is_finite() || !ndc.z.is_finite() {
+            return None;
+        }
+        Some([ndc.x, ndc.y, ndc.z])
+    }
+
+    /// Primary-button picking ray in world space from egui-style pixel coords
+    /// (`origin` at the camera eye, `dir` unit).
+    pub fn screen_ray(
+        &self,
+        screen: [f32; 2],
+        viewport_min: [f32; 2],
+        viewport_size: [f32; 2],
+    ) -> ([f32; 3], [f32; 3]) {
+        let w = viewport_size[0].max(1.0);
+        let h = viewport_size[1].max(1.0);
+        let aspect = w / h;
+        let ndc_x = ((screen[0] - viewport_min[0]) / w) * 2.0 - 1.0;
+        // egui y grows downward; NDC y grows upward.
+        let ndc_y = 1.0 - ((screen[1] - viewport_min[1]) / h) * 2.0;
+        let inv = self.view_proj(aspect).inverse();
+        let near_h = inv * glam::Vec4::new(ndc_x, ndc_y, -1.0, 1.0);
+        let far_h = inv * glam::Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        let near = near_h.truncate() / near_h.w.max(1e-8);
+        let far = far_h.truncate() / far_h.w.max(1e-8);
+        let dir = (far - near).normalize_or_zero();
+        let eye = self.eye();
+        ([eye.x, eye.y, eye.z], [dir.x, dir.y, dir.z])
+    }
 }
 
 #[cfg(test)]

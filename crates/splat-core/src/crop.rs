@@ -261,6 +261,238 @@ impl Obb {
             c[0], c[4], c[1], c[5], c[2], c[6], c[3], c[7], // verticals
         ]
     }
+
+    /// Face index → local axis (`0=X, 1=Y, 2=Z`) and outward sign (`+1` / `-1`).
+    pub fn face_axis_sign(face: usize) -> (usize, f32) {
+        let axis = face / 2;
+        let sign = if face % 2 == 0 { 1.0 } else { -1.0 };
+        (axis, sign)
+    }
+
+    /// World-space center of face `0=+X … 5=-Z`.
+    pub fn face_center(&self, face: usize) -> [f32; 3] {
+        let (axis, sign) = Self::face_axis_sign(face);
+        let h = self.half_size();
+        let mut local = [0.0f32; 3];
+        local[axis] = sign * h[axis];
+        let r = self.rotation_matrix();
+        [
+            r[0][0] * local[0] + r[0][1] * local[1] + r[0][2] * local[2] + self.center[0],
+            r[1][0] * local[0] + r[1][1] * local[1] + r[1][2] * local[2] + self.center[1],
+            r[2][0] * local[0] + r[2][1] * local[1] + r[2][2] * local[2] + self.center[2],
+        ]
+    }
+
+    /// Unit outward face normal in world space (`0=+X … 5=-Z`).
+    pub fn face_normal(&self, face: usize) -> [f32; 3] {
+        let (axis, sign) = Self::face_axis_sign(face);
+        let r = self.rotation_matrix();
+        // Column `axis` of R is the local-axis direction in world.
+        let n = [r[0][axis] * sign, r[1][axis] * sign, r[2][axis] * sign];
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-8);
+        [n[0] / len, n[1] / len, n[2] / len]
+    }
+
+    /// RGB for face handles: X red, Y green, Z blue.
+    pub fn face_rgb(face: usize) -> [f32; 3] {
+        match face / 2 {
+            0 => [0.95, 0.25, 0.25],
+            1 => [0.25, 0.90, 0.35],
+            _ => [0.30, 0.45, 0.98],
+        }
+    }
+
+    /// Four corner indices (into [`Self::corners`]) for face `0=+X … 5=-Z`.
+    pub fn face_corner_indices(face: usize) -> [usize; 4] {
+        // corners: 0(--),1(+-),2(++),3(-+) on z-, 4..7 on z+
+        match face {
+            0 => [1, 2, 6, 5], // +X
+            1 => [0, 3, 7, 4], // -X
+            2 => [3, 2, 6, 7], // +Y
+            3 => [0, 1, 5, 4], // -Y
+            4 => [4, 5, 6, 7], // +Z
+            _ => [0, 1, 2, 3], // -Z
+        }
+    }
+
+    /// Drag a face along its outward normal; opposite face stays fixed.
+    ///
+    /// `delta_along_normal` is world displacement along [`Self::face_normal`].
+    /// Size is clamped to at least [`FACE_MIN_SIZE`] per axis.
+    pub fn drag_face(&mut self, face: usize, delta_along_normal: f32) {
+        let (axis, _) = Self::face_axis_sign(face);
+        let new_size = (self.size[axis] + delta_along_normal).max(FACE_MIN_SIZE);
+        let applied = new_size - self.size[axis];
+        if applied.abs() < 1e-12 {
+            return;
+        }
+        self.size[axis] = new_size;
+        let n = self.face_normal(face);
+        self.center[0] += n[0] * applied * 0.5;
+        self.center[1] += n[1] * applied * 0.5;
+        self.center[2] += n[2] * applied * 0.5;
+    }
+
+    /// Ring radius for rotate gizmos: `0.6 * max(size)`.
+    pub fn ring_radius(&self) -> f32 {
+        0.6 * self.size[0].max(self.size[1]).max(self.size[2])
+    }
+
+    /// World unit axis for ring `0=Pitch/X, 1=Yaw/Y, 2=Roll/Z`.
+    pub fn ring_axis_world(&self, axis: usize) -> [f32; 3] {
+        let r = self.rotation_matrix();
+        let a = axis.min(2);
+        let n = [r[0][a], r[1][a], r[2][a]];
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-8);
+        [n[0] / len, n[1] / len, n[2] / len]
+    }
+
+    /// Sample a closed ring polyline in the plane of `axis` (Pitch/Yaw/Roll).
+    pub fn ring_polyline(&self, axis: usize, segments: usize) -> Vec<[f32; 3]> {
+        let segments = segments.max(8);
+        let n = self.ring_axis_world(axis);
+        let (u, v) = orthonormal_basis(n);
+        let radius = self.ring_radius();
+        let mut pts = Vec::with_capacity(segments + 1);
+        for i in 0..=segments {
+            let t = std::f32::consts::TAU * (i as f32) / (segments as f32);
+            let (c, s) = (t.cos(), t.sin());
+            pts.push([
+                self.center[0] + radius * (u[0] * c + v[0] * s),
+                self.center[1] + radius * (u[1] * c + v[1] * s),
+                self.center[2] + radius * (u[2] * c + v[2] * s),
+            ]);
+        }
+        pts
+    }
+}
+
+/// Minimum OBB size along any axis when resizing faces.
+pub const FACE_MIN_SIZE: f32 = 0.05;
+
+/// Build an orthonormal pair `(u, v)` spanning the plane with normal `n`.
+pub fn orthonormal_basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let abs_x = n[0].abs();
+    let abs_y = n[1].abs();
+    let abs_z = n[2].abs();
+    let helper = if abs_x <= abs_y && abs_x <= abs_z {
+        [1.0, 0.0, 0.0]
+    } else if abs_y <= abs_z {
+        [0.0, 1.0, 0.0]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let u = normalize3(cross3(n, helper));
+    let v = normalize3(cross3(n, u));
+    (u, v)
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-8);
+    [v[0] / len, v[1] / len, v[2] / len]
+}
+
+/// Ray–plane intersection. Returns world point when the ray hits the plane.
+pub fn ray_plane_intersect(
+    ray_o: [f32; 3],
+    ray_d: [f32; 3],
+    plane_p: [f32; 3],
+    plane_n: [f32; 3],
+) -> Option<[f32; 3]> {
+    let denom = dot3(plane_n, ray_d);
+    if denom.abs() < 1e-8 {
+        return None;
+    }
+    let t = dot3(plane_n, sub3(plane_p, ray_o)) / denom;
+    if !t.is_finite() {
+        return None;
+    }
+    Some([
+        ray_o[0] + ray_d[0] * t,
+        ray_o[1] + ray_d[1] * t,
+        ray_o[2] + ray_d[2] * t,
+    ])
+}
+
+/// Closest points between two skew lines; returns `(t_ray, t_axis)` parameters.
+///
+/// `axis_d` / `ray_d` should be unit-length. Returns `None` when parallel.
+pub fn closest_ray_axis_params(
+    ray_o: [f32; 3],
+    ray_d: [f32; 3],
+    axis_o: [f32; 3],
+    axis_d: [f32; 3],
+) -> Option<(f32, f32)> {
+    let w0 = sub3(ray_o, axis_o);
+    let a = dot3(ray_d, ray_d);
+    let b = dot3(ray_d, axis_d);
+    let c = dot3(axis_d, axis_d);
+    let d = dot3(ray_d, w0);
+    let e = dot3(axis_d, w0);
+    let denom = a * c - b * b;
+    if denom.abs() < 1e-10 {
+        return None;
+    }
+    let t_ray = (b * e - c * d) / denom;
+    let t_axis = (a * e - b * d) / denom;
+    if !t_ray.is_finite() || !t_axis.is_finite() {
+        return None;
+    }
+    Some((t_ray, t_axis))
+}
+
+/// Signed angle (radians) of `point` around `axis_n` in the plane through `center`.
+///
+/// Returns `0.0` (never NaN) when the projected vector is degenerate.
+pub fn ring_angle_rad(center: [f32; 3], axis_n: [f32; 3], point: [f32; 3]) -> f32 {
+    let (u, v) = orthonormal_basis(axis_n);
+    let d = sub3(point, center);
+    let x = dot3(d, u);
+    let y = dot3(d, v);
+    if !x.is_finite() || !y.is_finite() || (x * x + y * y) < 1e-16 {
+        return 0.0;
+    }
+    let a = y.atan2(x);
+    if a.is_finite() {
+        a
+    } else {
+        0.0
+    }
+}
+
+/// Shortest signed delta from `from` to `to` in radians (no NaN).
+pub fn angle_delta_rad(from: f32, to: f32) -> f32 {
+    if !from.is_finite() || !to.is_finite() {
+        return 0.0;
+    }
+    let mut d = to - from;
+    while d > std::f32::consts::PI {
+        d -= std::f32::consts::TAU;
+    }
+    while d < -std::f32::consts::PI {
+        d += std::f32::consts::TAU;
+    }
+    if d.is_finite() {
+        d
+    } else {
+        0.0
+    }
 }
 
 /// Shared Rust/Python matrix: `R = Ry(yaw) * Rx(pitch) * Rz(roll)` (degrees).
@@ -290,6 +522,61 @@ fn mat3_mul(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
         }
     }
     out
+}
+
+/// Rodrigues axis–angle matrix (right-handed, column vectors).
+pub fn rotation_matrix_axis_angle(axis: [f32; 3], angle_rad: f32) -> [[f32; 3]; 3] {
+    let k = normalize3(axis);
+    let (c, s) = (angle_rad.cos(), angle_rad.sin());
+    let t = 1.0 - c;
+    let (x, y, z) = (k[0], k[1], k[2]);
+    [
+        [t * x * x + c, t * x * y - z * s, t * x * z + y * s],
+        [t * x * y + z * s, t * y * y + c, t * y * z - x * s],
+        [t * x * z - y * s, t * y * z + x * s, t * z * z + c],
+    ]
+}
+
+/// Decompose `R = Ry(yaw) * Rx(pitch) * Rz(roll)` into degrees `[yaw, pitch, roll]`.
+pub fn euler_ypr_deg_from_matrix(r: [[f32; 3]; 3]) -> [f32; 3] {
+    // R[1][2] = -sin(pitch)
+    let sp = (-r[1][2]).clamp(-1.0, 1.0);
+    let pitch = sp.asin();
+    let cp = pitch.cos();
+    let (yaw, roll) = if cp.abs() > 1e-6 {
+        (r[0][2].atan2(r[2][2]), r[1][0].atan2(r[1][1]))
+    } else {
+        // Gimbal lock: fold into yaw, zero roll.
+        ((-r[2][0]).atan2(r[0][0]), 0.0)
+    };
+    [yaw.to_degrees(), pitch.to_degrees(), roll.to_degrees()]
+}
+
+/// Rotate an OBB whose start Euler is `start_rotation_deg` by `dtheta_rad` about a
+/// **frozen** world axis: `R_new = R_axis(dθ) * R_start`, then re-decompose to YPR.
+pub fn rotation_deg_after_world_axis_drag(
+    start_rotation_deg: [f32; 3],
+    start_axis_world: [f32; 3],
+    dtheta_rad: f32,
+) -> [f32; 3] {
+    let r_start = rotation_matrix_ypr(
+        start_rotation_deg[0],
+        start_rotation_deg[1],
+        start_rotation_deg[2],
+    );
+    let r_delta = rotation_matrix_axis_angle(start_axis_world, dtheta_rad);
+    let r_new = mat3_mul(r_delta, r_start);
+    euler_ypr_deg_from_matrix(r_new)
+}
+
+/// Apply Rodrigues `R_axis(θ)` to a vector.
+pub fn rotate_vec_axis_angle(v: [f32; 3], axis: [f32; 3], angle_rad: f32) -> [f32; 3] {
+    let r = rotation_matrix_axis_angle(axis, angle_rad);
+    [
+        r[0][0] * v[0] + r[0][1] * v[1] + r[0][2] * v[2],
+        r[1][0] * v[0] + r[1][1] * v[1] + r[1][2] * v[2],
+        r[2][0] * v[0] + r[2][1] * v[1] + r[2][2] * v[2],
+    ]
 }
 
 /// Minimum opacity used by robust percentile auto-fit (matches viewer frame).
@@ -634,5 +921,158 @@ mod tests {
         assert!(is_project_output_dir_name("Round3DSplat"));
         assert!(is_project_output_dir_name("clip_Round3DSplat"));
         assert!(!is_project_output_dir_name("frames"));
+    }
+
+    #[test]
+    fn drag_face_aabb_anchors_opposite() {
+        let mut obb = Obb::from_aabb(Aabb::from_center_size([0.0, 0.0, 0.0], [2.0, 2.0, 2.0]));
+        // +X face outward by 1 → size.x=3, center.x=0.5; -X face stays at x=-1.
+        obb.drag_face(0, 1.0);
+        assert!((obb.size[0] - 3.0).abs() < 1e-5);
+        assert!((obb.center[0] - 0.5).abs() < 1e-5);
+        let left = obb.face_center(1);
+        assert!((left[0] + 1.0).abs() < 1e-4);
+
+        // Inward past min_size clamps.
+        let mut tiny = Obb::from_aabb(Aabb::from_center_size([0.0, 0.0, 0.0], [0.1, 0.1, 0.1]));
+        tiny.drag_face(0, -10.0);
+        assert!((tiny.size[0] - FACE_MIN_SIZE).abs() < 1e-6);
+    }
+
+    #[test]
+    fn drag_face_rotated_moves_along_local_axis() {
+        // Ry(90): local +X → world −Z (R col0 = [0,0,-1]).
+        let mut obb = Obb::new([0.0, 0.0, 0.0], [2.0, 2.0, 2.0], [90.0, 0.0, 0.0]);
+        let n = obb.face_normal(0);
+        assert!((n[0]).abs() < 1e-4);
+        assert!((n[2] + 1.0).abs() < 1e-4);
+        let opposite_before = obb.face_center(1);
+        obb.drag_face(0, 2.0);
+        assert!((obb.size[0] - 4.0).abs() < 1e-5);
+        let opposite_after = obb.face_center(1);
+        assert!((opposite_before[0] - opposite_after[0]).abs() < 1e-3);
+        assert!((opposite_before[1] - opposite_after[1]).abs() < 1e-3);
+        assert!((opposite_before[2] - opposite_after[2]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ray_plane_and_axis_helpers_finite() {
+        let hit = ray_plane_intersect(
+            [0.0, 0.0, -2.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        )
+        .expect("hit");
+        assert!((hit[2]).abs() < 1e-5);
+        assert!(ray_plane_intersect(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+        )
+        .is_none());
+
+        let (t_ray, t_axis) = closest_ray_axis_params(
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        )
+        .expect("skew");
+        assert!(t_ray.is_finite() && t_axis.is_finite());
+        assert!(closest_ray_axis_params(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn ring_angle_plane_no_nan() {
+        let obb = Obb::new([1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [25.0, -12.0, 8.0]);
+        for axis in 0..3 {
+            let n = obb.ring_axis_world(axis);
+            let pts = obb.ring_polyline(axis, 32);
+            assert_eq!(pts.len(), 33);
+            let a0 = ring_angle_rad(obb.center, n, pts[0]);
+            let a1 = ring_angle_rad(obb.center, n, pts[8]);
+            assert!(a0.is_finite() && a1.is_finite());
+            let d = angle_delta_rad(a0, a1);
+            assert!(d.is_finite());
+            assert!(!d.is_nan());
+        }
+        // Degenerate point at center → 0, not NaN.
+        let z = ring_angle_rad([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]);
+        assert_eq!(z, 0.0);
+        assert!(!angle_delta_rad(f32::NAN, 1.0).is_nan());
+        assert_eq!(angle_delta_rad(f32::NAN, 1.0), 0.0);
+    }
+
+    #[test]
+    fn euler_ypr_roundtrip_matches_matrix() {
+        for ypr in [
+            [0.0, 0.0, 0.0],
+            [25.0, -12.0, 8.0],
+            [90.0, 0.0, 0.0],
+            [-40.0, 30.0, -15.0],
+        ] {
+            let r = rotation_matrix_ypr(ypr[0], ypr[1], ypr[2]);
+            let back = euler_ypr_deg_from_matrix(r);
+            let r2 = rotation_matrix_ypr(back[0], back[1], back[2]);
+            for i in 0..3 {
+                for j in 0..3 {
+                    assert!(
+                        (r[i][j] - r2[i][j]).abs() < 1e-4,
+                        "ypr={ypr:?} back={back:?} R[{i}][{j}]"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ring_world_axis_drag_at_tilted_obb() {
+        // Must-fix fixture: each ring rotates points about its frozen world axis.
+        let start = [25.0, -12.0, 8.0];
+        let obb = Obb::new([1.0, -0.5, 2.0], [2.0, 3.0, 4.0], start);
+        let dtheta = 35f32.to_radians();
+        for axis in 0..3 {
+            let start_axis = obb.ring_axis_world(axis);
+            let corners_before = obb.corners();
+            let new_rot = rotation_deg_after_world_axis_drag(start, start_axis, dtheta);
+
+            let r_start = rotation_matrix_ypr(start[0], start[1], start[2]);
+            let r_delta = rotation_matrix_axis_angle(start_axis, dtheta);
+            let r_expected = mat3_mul(r_delta, r_start);
+            let r_from_euler = rotation_matrix_ypr(new_rot[0], new_rot[1], new_rot[2]);
+            for i in 0..3 {
+                for j in 0..3 {
+                    assert!(
+                        (r_expected[i][j] - r_from_euler[i][j]).abs() < 1e-4,
+                        "axis={axis} euler round-trip R[{i}][{j}]"
+                    );
+                }
+            }
+
+            let mut after = obb;
+            after.rotation_deg = new_rot;
+            let corners_after = after.corners();
+            for k in 0..8 {
+                let before = sub3(corners_before[k], obb.center);
+                let got = sub3(corners_after[k], obb.center);
+                // Axial component unchanged under rotation about that axis.
+                assert!((dot3(before, start_axis) - dot3(got, start_axis)).abs() < 1e-4);
+                let expected = rotate_vec_axis_angle(before, start_axis, dtheta);
+                for c in 0..3 {
+                    assert!(
+                        (expected[c] - got[c]).abs() < 1e-4,
+                        "axis={axis} corner={k} comp={c}"
+                    );
+                }
+            }
+        }
     }
 }

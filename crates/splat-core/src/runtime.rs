@@ -272,31 +272,67 @@ if (major, minor) != (12, 0):
 
 /// Verify `examples/simple_trainer.py` + tyro (and friends) before COLMAP/GPU train.
 ///
-/// The gsplat pip wheel does **not** ship examples/; set `GSPLAT_SIMPLE_TRAINER`.
-pub fn preflight_gsplat_trainer(python: &Path) -> Result<(), RuntimeError> {
-    let script = r#"
+/// The gsplat pip wheel omits examples/. Portable builds ship them under
+/// `workers/gsplat/examples/`; `GSPLAT_SIMPLE_TRAINER` remains an override.
+pub fn preflight_gsplat_trainer(
+    python: &Path,
+    worker_dir: Option<&Path>,
+) -> Result<(), RuntimeError> {
+    let worker = worker_dir
+        .map(|p| p.display().to_string())
+        .unwrap_or_default()
+        // Escape for embedding in a Python string literal.
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'");
+    let script = format!(
+        r#"
 import os, sys
 from pathlib import Path
 
+WORKER_DIR = Path(r'{worker}') if r'{worker}' else None
+
 def find_trainer():
-    env = os.environ.get("GSPLAT_SIMPLE_TRAINER", "").strip()
     cands = []
+    env = os.environ.get("GSPLAT_SIMPLE_TRAINER", "").strip()
     if env:
         cands.append(Path(env))
+    if WORKER_DIR is not None:
+        cands.append(WORKER_DIR / "examples" / "simple_trainer.py")
+        runtime = WORKER_DIR.parent.parent
+        cands.append(runtime / "gsplat_examples" / "simple_trainer.py")
+    try:
+        py = Path(sys.executable).resolve()
+        for root in (py.parent, py.parent.parent, py.parent.parent.parent):
+            cands.append(root / "workers" / "gsplat" / "examples" / "simple_trainer.py")
+            cands.append(root / "gsplat_examples" / "simple_trainer.py")
+            cands.append(root / "runtime" / "workers" / "gsplat" / "examples" / "simple_trainer.py")
+            cands.append(root / "runtime" / "gsplat_examples" / "simple_trainer.py")
+    except Exception:
+        pass
     try:
         import gsplat
         cands.append(Path(gsplat.__file__).resolve().parent.parent / "examples" / "simple_trainer.py")
     except Exception:
         pass
+    seen = set()
     for c in cands:
-        if c.is_file():
-            return c
+        try:
+            resolved = c.expanduser().resolve()
+        except OSError:
+            continue
+        key = str(resolved).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if resolved.is_file():
+            return resolved
     return None
 
 trainer = find_trainer()
 if trainer is None:
     print(
-        "simple_trainer_missing: clone nerfstudio-project/gsplat and set GSPLAT_SIMPLE_TRAINER",
+        "simple_trainer_missing: expected workers/gsplat/examples/simple_trainer.py "
+        "(portable bundle) or set GSPLAT_SIMPLE_TRAINER",
         file=sys.stderr,
     )
     sys.exit(2)
@@ -306,13 +342,14 @@ for mod in ("tyro", "tqdm", "yaml", "PIL"):
     try:
         __import__(mod if mod != "PIL" else "PIL.Image")
     except Exception as exc:
-        missing.append(f"{mod}:{exc}")
+        missing.append(f"{{mod}}:{{exc}}")
 if missing:
     print("deps_missing:" + ",".join(missing), file=sys.stderr)
     sys.exit(3)
 print(str(trainer))
-"#;
-    run_python_preflight(python, script, "simple_trainer+tyro")
+"#
+    );
+    run_python_preflight(python, &script, "simple_trainer+tyro")
 }
 
 fn apply_create_no_window(cmd: &mut Command) {

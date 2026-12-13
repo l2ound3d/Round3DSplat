@@ -308,13 +308,16 @@ def invoke_simple_trainer_cli(st: ModuleType, argv: list[str]) -> None:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     trainer = os.environ.get("GSPLAT_SIMPLE_TRAINER", "").strip()
-    if not trainer:
-        raise SystemExit(
-            "box_trainer requires GSPLAT_SIMPLE_TRAINER pointing at simple_trainer.py"
-        )
-    trainer_path = Path(trainer).expanduser().resolve()
+    if trainer:
+        trainer_path = Path(trainer).expanduser().resolve()
+    else:
+        # Bundled portable layout: workers/gsplat/examples/simple_trainer.py
+        trainer_path = Path(__file__).resolve().parent / "examples" / "simple_trainer.py"
     if not trainer_path.is_file():
-        raise SystemExit(f"simple_trainer not found: {trainer_path}")
+        raise SystemExit(
+            "simple_trainer not found — expected workers/gsplat/examples/simple_trainer.py "
+            f"or GSPLAT_SIMPLE_TRAINER (tried {trainer_path})"
+        )
 
     st = load_simple_trainer(trainer_path)
     crop = _parse_obb_env()

@@ -42,7 +42,7 @@ pub struct WorkerHello {
 }
 
 /// Training / pipeline progress for the UI.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkerProgress {
     /// 0.0–1.0 when known; omit or null if unknown.
     #[serde(default)]
