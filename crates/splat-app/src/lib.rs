@@ -1,8 +1,13 @@
 //! Shared Round3DSplat app helpers (GUI + CLI).
 
 mod progress;
+pub mod status;
 
 pub use progress::{ProgressPanel, RunStage};
+pub use status::{
+    spawn_status_http, stamp_now, write_live_status_json, CropObbStatus, LiveStatusSnapshot,
+    StatusHub, DEFAULT_STATUS_PORT, STATUS_PORT_ENV,
+};
 
 use anyhow::Context;
 use splat_core::{discover_gsplat_worker_dir, resolve_python, Aabb, Obb, RuntimePaths};
@@ -36,6 +41,8 @@ pub struct PipelineCliArgs {
     pub skip_sfm: bool,
     pub crop_aabb: Option<Aabb>,
     pub crop_obb: Option<Obb>,
+    /// Shared with GUI `JobSupervisor` so status / job.log use the same folder.
+    pub job_id: Option<splat_jobs::JobId>,
 }
 
 impl PipelineCliArgs {
@@ -56,6 +63,7 @@ impl PipelineCliArgs {
             skip_sfm: self.skip_sfm,
             crop_aabb: self.crop_aabb,
             crop_obb: self.crop_obb,
+            job_id: self.job_id.clone(),
         }
     }
 }
@@ -95,6 +103,7 @@ pub enum UiPipelineMsg {
 #[derive(Debug, Clone)]
 pub struct PipelineUiResult {
     pub summary: String,
+    pub job_id: String,
     pub sfm_only: bool,
     pub undistorted_dir: Option<PathBuf>,
     pub ply: Option<PathBuf>,
@@ -152,6 +161,7 @@ pub fn spawn_pipeline_thread(
                 );
                 Ok(PipelineUiResult {
                     summary,
+                    job_id: r.job_id.0,
                     sfm_only: r.sfm_only,
                     undistorted_dir: r.undistorted_dir,
                     ply: r.ply,

@@ -51,6 +51,8 @@ pub struct PipelineRequest {
     pub crop_aabb: Option<Aabb>,
     /// Optional oriented box (`--crop-obb`); preferred over [`Self::crop_aabb`].
     pub crop_obb: Option<Obb>,
+    /// When set, reuse this id for the job record + `jobs/<id>/` (GUI/MCP unify).
+    pub job_id: Option<JobId>,
 }
 
 impl PipelineRequest {
@@ -178,14 +180,33 @@ pub fn run_mvp_pipeline_with_hooks(
     cancel: Option<&CancelToken>,
     on_progress: Option<&dyn Fn(WorkerProgress)>,
 ) -> Result<PipelineResult, PipelineError> {
-    let job_id = supervisor.alloc_pipeline_id();
-    supervisor.jobs.push(JobStatus {
-        id: job_id.clone(),
-        kind: JobKind::Train,
-        state: JobState::Running,
-        progress: None,
-        child_pid: None,
-    });
+    let job_id = match req.job_id.clone() {
+        Some(id) => {
+            if let Some(existing) = supervisor.jobs.iter_mut().find(|j| j.id == id) {
+                existing.state = JobState::Running;
+            } else {
+                supervisor.jobs.push(JobStatus {
+                    id: id.clone(),
+                    kind: JobKind::Train,
+                    state: JobState::Running,
+                    progress: None,
+                    child_pid: None,
+                });
+            }
+            id
+        }
+        None => {
+            let id = supervisor.alloc_pipeline_id();
+            supervisor.jobs.push(JobStatus {
+                id: id.clone(),
+                kind: JobKind::Train,
+                state: JobState::Running,
+                progress: None,
+                child_pid: None,
+            });
+            id
+        }
+    };
 
     let outcome = (|| {
         check_cancelled(cancel)?;
@@ -850,14 +871,21 @@ fn spawn_gsplat_worker(
         .stderr
         .take()
         .ok_or_else(|| PipelineError::Worker("worker stderr missing".into()))?;
+    // Dual-write worker.log (legacy) + job.log (M11 live-status / MCP contract).
     let log_path = job_dir.join("worker.log");
+    let job_log_path = job_dir.join("job.log");
     let log_path_thread = log_path.clone();
+    let job_log_path_thread = job_log_path.clone();
     let stderr_thread = thread::spawn(move || {
         let mut log = fs::File::create(log_path_thread).ok();
+        let mut job_log = fs::File::create(job_log_path_thread).ok();
         let reader = BufReader::new(stderr);
         for line in reader.lines() {
             let Ok(line) = line else { break };
             if let Some(file) = log.as_mut() {
+                let _ = writeln!(file, "{line}");
+            }
+            if let Some(file) = job_log.as_mut() {
                 let _ = writeln!(file, "{line}");
             }
         }
@@ -1050,9 +1078,34 @@ mod tests {
     use super::*;
     use splat_core::{resolve_python, RuntimePaths};
 
+    fn test_tmp_root() -> PathBuf {
+        if let Ok(cargo) = std::env::var("CARGO_TARGET_DIR") {
+            let p = PathBuf::from(cargo).join("test-tmp");
+            #[cfg(windows)]
+            {
+                let s = p.to_string_lossy();
+                if !(s.starts_with("C:") || s.starts_with("c:")) {
+                    return p;
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                return p;
+            }
+        }
+        #[cfg(windows)]
+        {
+            PathBuf::from(r"D:\_CursorProjects\tmp").join("test-tmp")
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/tmp").join("r3d-test-tmp")
+        }
+    }
+
     #[test]
     fn dry_run_pipeline_writes_ply_without_gpu() {
-        let root = std::env::temp_dir().join(format!("r3d-pipe-{}", std::process::id()));
+        let root = test_tmp_root().join(format!("r3d-pipe-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
 
@@ -1076,6 +1129,7 @@ mod tests {
             skip_sfm: false,
             crop_aabb: None,
             crop_obb: None,
+            job_id: None,
             trust_gpu_without_env: false,
         };
         let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("dry-run pipeline");
@@ -1094,6 +1148,55 @@ mod tests {
             .unwrap();
         assert_eq!(job.state, JobState::Succeeded);
         assert!(job.progress.is_some(), "expected worker progress on job");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_job_id_uses_same_jobs_folder_and_job_log() {
+        let root = test_tmp_root().join(format!("r3d-shared-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let python = resolve_python(None).unwrap_or_else(|_| which_python());
+        let paths = RuntimePaths::from_paths("ffmpeg", "colmap", &python);
+        let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workers/gsplat");
+
+        let mut gui = JobSupervisor::new();
+        let id = gui.enqueue_train(TrainerKind::GsplatMcmc);
+        let mut pipeline_supervisor = JobSupervisor::new();
+        let req = PipelineRequest {
+            project_root: root.clone(),
+            input: root.join("dummy.mp4"),
+            preset: TrainPreset::Quality,
+            dry_run: true,
+            allow_gpu: false,
+            frame_policy: FramePolicy::FixedFps { fps: 3 },
+            colmap_plan: ColmapPlan::default(),
+            worker_dir: Some(worker_dir),
+            hide_console: true,
+            data_factor: None,
+            sfm_only: false,
+            skip_sfm: false,
+            crop_aabb: None,
+            crop_obb: None,
+            job_id: Some(id.clone()),
+            trust_gpu_without_env: false,
+        };
+        let result =
+            run_mvp_pipeline(&mut pipeline_supervisor, &paths, &req).expect("shared-id dry-run");
+        assert_eq!(result.job_id, id);
+        assert_eq!(result.job_id.0, "train-1");
+        let job_dir = JobSupervisor::job_dir_hint(&root, &id);
+        let job_log = JobSupervisor::job_log_path(&root, &id);
+        assert!(job_dir.is_dir(), "missing {}", job_dir.display());
+        assert!(
+            job_log.is_file() || job_dir.join("worker.log").is_file(),
+            "expected job.log or worker.log under {}",
+            job_dir.display()
+        );
+        assert!(
+            pipeline_supervisor.jobs.iter().any(|j| j.id == id),
+            "pipeline supervisor missing shared id"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1120,6 +1223,7 @@ mod tests {
             skip_sfm: false,
             crop_aabb: None,
             crop_obb: None,
+            job_id: None,
             trust_gpu_without_env: false,
         };
         let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("sfm-only");
@@ -1153,6 +1257,7 @@ mod tests {
             skip_sfm: true,
             crop_aabb: None,
             crop_obb: None,
+            job_id: None,
             trust_gpu_without_env: false,
         };
         let err = run_mvp_pipeline(&mut supervisor, &paths, &req).unwrap_err();
@@ -1185,6 +1290,7 @@ mod tests {
             skip_sfm: false,
             crop_aabb: Some(aabb),
             crop_obb: None,
+            job_id: None,
             trust_gpu_without_env: false,
         };
         let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("crop dry-run");
@@ -1221,6 +1327,7 @@ mod tests {
             skip_sfm: false,
             crop_aabb: None,
             crop_obb: Some(obb),
+            job_id: None,
             trust_gpu_without_env: false,
         };
         let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("obb dry-run");
@@ -1257,6 +1364,7 @@ mod tests {
             skip_sfm: false,
             crop_aabb: None,
             crop_obb: None,
+            job_id: None,
             trust_gpu_without_env: false,
         };
         let err = run_mvp_pipeline(&mut supervisor, &paths, &req).unwrap_err();
@@ -1287,6 +1395,7 @@ mod tests {
             skip_sfm: false,
             crop_aabb: None,
             crop_obb: None,
+            job_id: None,
             trust_gpu_without_env: false,
         };
         let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("sfm-only no gpu");
@@ -1329,6 +1438,7 @@ mod tests {
             skip_sfm: false,
             crop_aabb: None,
             crop_obb: None,
+            job_id: None,
             trust_gpu_without_env: false,
         };
         std::env::remove_var(splat_core::env_keys::ALLOW_GPU);

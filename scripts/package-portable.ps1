@@ -180,6 +180,22 @@ if (-not (Test-Path $WorkerSrc)) {
 Copy-Item -Recurse $WorkerSrc $WorkerDst
 Write-Host "Staged workers/gsplat -> $WorkerDst"
 
+# Stage live-status MCP server (stdlib; talks to loopback HTTP / live_status.json).
+$McpSrc = Join-Path $RepoRoot "workers\mcp"
+$McpDst = Join-Path $Runtime "mcp"
+if (Test-Path -LiteralPath $McpSrc) {
+    if (Test-Path -LiteralPath $McpDst) {
+        Remove-Item -LiteralPath $McpDst -Recurse -Force
+    }
+    New-Item -ItemType Directory -Force -Path $McpDst | Out-Null
+    Get-ChildItem -LiteralPath $McpSrc -File -Filter "*.py" | ForEach-Object {
+        Copy-Item -Force $_.FullName (Join-Path $McpDst $_.Name)
+    }
+    Write-Host "Staged workers/mcp -> $McpDst"
+} else {
+    Write-Warning "Missing workers/mcp at $McpSrc — skipping MCP stage"
+}
+
 # Ensure gsplat examples/ (simple_trainer.py + datasets/) are bundled.
 # The pip wheel omits examples/; GPU train needs them beside the worker.
 function Copy-GsplatExamples {
@@ -354,8 +370,13 @@ Binaries:
 Runtime discovery order:
   1) CLI overrides (--python, …)
   2) ROUND3DSPLAT_* env vars
-  3) runtime/ beside this exe (ffmpeg.exe, bin/colmap.exe + DLLs, python/, workers/gsplat/)
+  3) runtime/ beside this exe (ffmpeg.exe, bin/colmap.exe + DLLs, python/, workers/gsplat/, mcp/)
   4) PATH (ffmpeg / COLMAP only)
+
+Live status (GUI):
+  HTTP 127.0.0.1:47321 (ROUND3DSPLAT_STATUS_PORT; fail-soft if busy)
+  <exe_dir>/runtime_state/live_status.json
+  MCP: runtime/mcp/round3dsplat_mcp.py (stdio)
 
 Populate missing tools from your host install, then run Round3DSplat.exe.
 See docs/portable-build.md in the source repo for full instructions.
