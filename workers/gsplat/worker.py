@@ -569,17 +569,17 @@ def prepare_crop_training_dir(
     config: dict[str, Any],
     *,
     data_factor: int,
-) -> tuple[Path, list[float], list[float]] | None:
+):
     """Stage ``train/data_cropped`` for box train; never mutate ``sfm/undistorted``.
 
-    Returns ``(train_data_dir, amin, amax)`` when ``crop_aabb`` is set, else None.
+    Returns ``(train_data_dir, CropBox)`` when ``crop_obb`` / ``crop_aabb`` is set,
+    else None.
     """
-    from box_constrain import parse_crop_aabb, stage_cropped_training_data
+    from box_constrain import parse_crop_box, stage_cropped_training_data
 
-    crop = parse_crop_aabb(config)
+    crop = parse_crop_box(config)
     if crop is None:
         return None
-    amin, amax = crop
     source = Path(config["data_dir"]).expanduser().resolve()
     output_dir = Path(config["output_dir"]).expanduser().resolve()
     staged = output_dir / "data_cropped"
@@ -588,8 +588,7 @@ def prepare_crop_training_dir(
         _, kept, total = stage_cropped_training_data(
             source,
             staged,
-            amin,
-            amax,
+            crop=crop,
             ensure_txt_sparse=ensure_colmap_txt_sparse,
         )
         ensure_downsampled_images(staged, data_factor)
@@ -603,10 +602,10 @@ def prepare_crop_training_dir(
                 ),
             }
         )
-        return staged, amin.tolist(), amax.tolist()
+        return staged, crop
 
     # Stub paths (unit tests / dry-run without materialized SfM): keep source dir.
-    return source, amin.tolist(), amax.tolist()
+    return source, crop
 
 
 def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = None) -> list[str]:
@@ -621,12 +620,11 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
     sub = strategy_subcommand(settings)
     upstream = (trainer if trainer is not None else find_simple_trainer()).expanduser().resolve()
 
-    crop_mm: tuple[list[float], list[float]] | None = None
+    crop_box = None
     train_data_dir = data_dir
     staged = prepare_crop_training_dir(config, data_factor=data_factor)
     if staged is not None:
-        train_data_dir, amin, amax = staged
-        crop_mm = (amin, amax)
+        train_data_dir, crop_box = staged
     elif (data_dir / "sparse").exists() or (data_dir / "images").exists():
         # Non-crop train may convert sparse TXT / downsample in place.
         ensure_colmap_txt_sparse(data_dir)
@@ -634,13 +632,21 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
 
     # Box-constrained path: run our wrapper (masks + periodic prune) instead of
     # mutating the upstream simple_trainer checkout.
-    if crop_mm is not None:
+    if crop_box is not None:
         script = _box_trainer_script()
         os.environ["GSPLAT_SIMPLE_TRAINER"] = str(upstream)
-        amin, amax = crop_mm
-        os.environ["ROUND3DSPLAT_CROP_AABB"] = ",".join(
-            str(x) for x in [*amin, *amax]
+        os.environ["ROUND3DSPLAT_CROP_OBB"] = ",".join(
+            str(x) for x in crop_box.to_flat9()
         )
+        # Keep AABB env for zero-rotation boxes (older tooling / logs).
+        aligned = crop_box.rotation_deg
+        if float(max(abs(float(x)) for x in aligned)) < 1e-6:
+            half = crop_box.size * 0.5
+            amin = (crop_box.center - half).tolist()
+            amax = (crop_box.center + half).tolist()
+            os.environ["ROUND3DSPLAT_CROP_AABB"] = ",".join(
+                str(x) for x in [*amin, *amax]
+            )
     else:
         script = upstream
 
@@ -673,9 +679,9 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
         argv.append("--strategy.absgrad")
     if antialiased:
         argv.append("--antialiased")
-    # Crop AABB is authored in COLMAP/undistorted space (SfM preview). Keep the
+    # Crop box is authored in COLMAP/undistorted space (SfM preview). Keep the
     # trainer in that frame so seed filter / 2D masks / prune / final PLY agree.
-    if crop_mm is not None:
+    if crop_box is not None:
         argv.append("--no-normalize-world-space")
     return argv
 
@@ -786,21 +792,20 @@ def real_train(config: dict[str, Any]) -> Path:
             }
         )
     result_ply.parent.mkdir(parents=True, exist_ok=True)
-    from box_constrain import filter_ply_positions_ascii_or_binary, parse_crop_aabb
+    from box_constrain import filter_ply_positions_ascii_or_binary, parse_crop_box
 
-    crop = parse_crop_aabb(config)
+    crop = parse_crop_box(config)
     if crop is not None:
-        amin, amax = crop
-        kept, total = filter_ply_positions_ascii_or_binary(src, result_ply, amin, amax)
+        kept, total = filter_ply_positions_ascii_or_binary(src, result_ply, crop=crop)
         emit(
             {
                 "type": "log",
                 "level": "info",
-                "message": f"crop AABB final PLY kept {kept}/{total}",
+                "message": f"crop OBB final PLY kept {kept}/{total}",
             }
         )
         if kept == 0:
-            raise RuntimeError("crop AABB final PLY filter kept 0 Gaussians")
+            raise RuntimeError("crop OBB final PLY filter kept 0 Gaussians")
     else:
         result_ply.write_bytes(src.read_bytes())
     emit_progress(fraction=1.0, iter_=max_steps, max_iter=max_steps, message="export ply")

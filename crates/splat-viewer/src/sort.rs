@@ -83,8 +83,8 @@ mod tests {
         let filter = CropFilter {
             crop_enabled: true,
             show_wireframe: false,
-            aabb: Aabb::new([-1.0, -1.0, -10.0], [1.0, 1.0, 1.0]),
-            aabb_reset: Aabb::default(),
+            obb: splat_core::Obb::from_aabb(Aabb::new([-1.0, -1.0, -10.0], [1.0, 1.0, 1.0])),
+            obb_reset: splat_core::Obb::default(),
             max_scale_enabled: false,
             max_scale: 1.0,
         };

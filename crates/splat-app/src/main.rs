@@ -66,9 +66,9 @@ struct Round3DSplatApp {
     project_root: String,
     python_path: String,
     ply_path: String,
+    /// Advanced / CLI dry-run; desktop GPU train leaves this false.
     dry_run: bool,
-    allow_gpu: bool,
-    /// gsplat image downsample (1 / 2 / 4); resets to preset default when preset changes.
+    /// gsplat image downsample (1 / 2 / 4); Advanced only (Step 3 forces 1).
     data_factor: u32,
     view_quality: ViewQuality,
     scene: Option<SplatScene>,
@@ -89,8 +89,6 @@ struct Round3DSplatApp {
     smoke_shot_requested: bool,
     smoke_exit: bool,
     crop: CropFilter,
-    /// Edit AABB as center+size instead of min/max.
-    crop_center_size: bool,
 }
 
 impl Round3DSplatApp {
@@ -132,8 +130,7 @@ impl Round3DSplatApp {
             project_root: String::new(),
             python_path: String::new(),
             ply_path: String::new(),
-            dry_run: true,
-            allow_gpu: false,
+            dry_run: false,
             data_factor: TrainPreset::Quality.train_settings().data_factor,
             view_quality: ViewQuality::Quality,
             scene: None,
@@ -153,13 +150,24 @@ impl Round3DSplatApp {
             smoke_shot_requested: false,
             smoke_exit,
             crop: CropFilter::default(),
-            crop_center_size: false,
         };
         if let Some(path) = load_ply {
             app.load_ply_path(&path);
         } else if let Some(path) = load_points {
             if let Err(err) = app.load_sfm_preview_path(&path) {
                 app.status = format!("SfM preview load failed: {err}");
+            }
+        }
+        // Optional smoke OBB rotation: ROUND3DSPLAT_SMOKE_OBB_YPR=yaw,pitch,roll
+        if let Ok(raw) = std::env::var("ROUND3DSPLAT_SMOKE_OBB_YPR") {
+            let parts: Vec<f32> = raw
+                .split(',')
+                .filter_map(|p| p.trim().parse().ok())
+                .collect();
+            if parts.len() == 3 {
+                app.crop.crop_enabled = true;
+                app.crop.show_wireframe = true;
+                app.crop.obb.rotation_deg = [parts[0], parts[1], parts[2]];
             }
         }
         app
@@ -280,22 +288,49 @@ impl Round3DSplatApp {
                 return;
             }
         }
+        if splat_media::is_skipped_output_dir(&path) {
+            self.status = format!(
+                "Skipped output folder {} — pick the source media instead.",
+                path.display()
+            );
+            return;
+        }
         if splat_media::is_video_path(&path) || splat_media::is_image_path(&path) || path.is_dir() {
-            self.input_path = path.display().to_string();
-            if self.project_root.trim().is_empty() {
-                if let Some(parent) = path.parent() {
-                    let root = parent.join("r3d-project");
-                    self.project_root = root.display().to_string();
-                    let existing = root.join("export").join("point_cloud.ply");
-                    if existing.is_file() {
-                        self.load_ply_path(&existing);
-                    }
-                }
-            }
-            self.status = format!("Queued media {}", path.display());
+            self.set_input_path(path);
             return;
         }
         self.status = format!("Ignored drop: {}", path.display());
+    }
+
+    fn set_input_path(&mut self, path: PathBuf) {
+        self.input_path = path.display().to_string();
+        let root = splat_core::default_project_root_for_input(&path);
+        self.project_root = root.display().to_string();
+        let existing = root.join("export").join("point_cloud.ply");
+        if existing.is_file() {
+            self.load_ply_path(&existing);
+        }
+        self.status = format!("Input {} → output {}", path.display(), root.display());
+    }
+
+    fn browse_input_folder(&mut self) {
+        if let Some(path) = rfd::FileDialog::new().pick_folder() {
+            if splat_media::is_skipped_output_dir(&path) {
+                self.status =
+                    "That folder is a Round3DSplat output — pick the source folder.".into();
+                return;
+            }
+            self.set_input_path(path);
+        }
+    }
+
+    fn browse_input_video(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Video", &["mp4", "mov", "mkv", "avi", "webm", "m4v"])
+            .pick_file()
+        {
+            self.set_input_path(path);
+        }
     }
 
     fn refresh_view_quality(&mut self) {
@@ -546,91 +581,138 @@ impl eframe::App for Round3DSplatApp {
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("Project");
-                    ui.label(format!("Name: {}", self.project.name));
-                    ui.label(format!("Trainer: {:?}", self.project.trainer));
-                    ui.add_space(6.0);
-
-                    ui.heading("Train preset");
+                    // —— Input ——
+                    ui.heading("Input");
                     ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(
-                                self.project.preset == TrainPreset::Quality,
-                                "Quality",
-                            )
-                            .clicked()
-                        {
-                            self.project.preset = TrainPreset::Quality;
-                            self.project.trainer = self.project.preset.default_trainer();
-                            self.data_factor = self.project.preset.train_settings().data_factor;
+                        if ui.button("Browse folder").clicked() {
+                            self.browse_input_folder();
                         }
-                        if ui
-                            .selectable_label(self.project.preset == TrainPreset::Fast, "Fast")
-                            .clicked()
-                        {
-                            self.project.preset = TrainPreset::Fast;
-                            self.project.trainer = self.project.preset.default_trainer();
-                            self.data_factor = self.project.preset.train_settings().data_factor;
+                        if ui.button("Browse video").clicked() {
+                            self.browse_input_video();
                         }
                     });
                     ui.label(
-                        egui::RichText::new(self.project.preset.train_settings().documentation())
+                        egui::RichText::new("Or drop a folder / video here")
                             .small()
                             .weak(),
                     );
-
-                    ui.add_space(6.0);
-                    ui.heading("Data factor");
-                    ui.horizontal(|ui| {
-                        for factor in splat_core::DATA_FACTORS {
-                            if ui
-                                .selectable_label(self.data_factor == factor, factor.to_string())
-                                .clicked()
-                            {
-                                self.data_factor = factor;
-                            }
-                        }
-                    });
+                    ui.text_edit_singleline(&mut self.input_path);
+                    ui.label("Output");
+                    let root_edit = ui.text_edit_singleline(&mut self.project_root);
+                    if root_edit.lost_focus() {
+                        self.try_autoload_project_ply();
+                    }
                     ui.label(
                         egui::RichText::new(
-                            "gsplat image downsample (1 = full, 2/4 = images_N). Fast defaults to 2.",
+                            "Auto: <dir>\\Round3DSplat or <stem>_Round3DSplat (ingest skips those).",
                         )
                         .small()
                         .weak(),
                     );
 
                     ui.add_space(10.0);
-                    ui.heading("SfM mapper");
+                    // —— Step 1 ——
+                    ui.heading("1. Preview Scene");
+                    let busy = self.pipeline_rx.is_some();
                     ui.horizontal(|ui| {
                         if ui
-                            .selectable_label(self.mapper_mode == MapperMode::Auto, "Auto")
+                            .add_enabled(!busy, egui::Button::new("Preview Scene"))
+                            .on_hover_text("SfM only → sparse cloud + autofit crop box")
                             .clicked()
                         {
-                            self.mapper_mode = MapperMode::Auto;
+                            self.start_sfm_preview_from_ui();
                         }
-                        if ui
-                            .selectable_label(self.mapper_mode == MapperMode::Global, "Global")
-                            .clicked()
-                        {
-                            self.mapper_mode = MapperMode::Global;
-                        }
-                        if ui
-                            .selectable_label(
-                                self.mapper_mode == MapperMode::Incremental,
-                                "Incremental",
-                            )
-                            .clicked()
-                        {
-                            self.mapper_mode = MapperMode::Incremental;
+                        if busy && ui.button("Cancel").clicked() {
+                            if let Some(token) = &self.cancel {
+                                token.cancel();
+                            }
+                            self.status = "Cancel requested…".into();
                         }
                     });
-                    ui.label(
-                        egui::RichText::new(
-                            "Auto prefers COLMAP global_mapper (GLOMAP) with incremental fallback.",
+
+                    ui.add_space(8.0);
+                    // —— Step 2: Position / Size / Rotate ——
+                    ui.heading("Position / Size / Rotate");
+                    ui.checkbox(&mut self.crop.crop_enabled, "Crop");
+                    ui.checkbox(&mut self.crop.show_wireframe, "Show wireframe");
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(self.scene.is_some(), egui::Button::new("Autofit"))
+                            .on_hover_text("Robust 10–90% AABB (rotation reset to 0)")
+                            .clicked()
+                        {
+                            if let Some(scene) = self.scene.clone() {
+                                self.auto_fit_crop_from_scene(&scene);
+                                self.status = "Crop autofit (10–90% opaque).".into();
+                            }
+                        }
+                        if ui
+                            .button("Reset")
+                            .on_hover_text("Restore last autofit / load bounds")
+                            .clicked()
+                        {
+                            self.crop.reset_bounds();
+                            self.status = "Crop bounds reset.".into();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Pos");
+                        ui.add(egui::DragValue::new(&mut self.crop.obb.center[0]).speed(0.01));
+                        ui.add(egui::DragValue::new(&mut self.crop.obb.center[1]).speed(0.01));
+                        ui.add(egui::DragValue::new(&mut self.crop.obb.center[2]).speed(0.01));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Size");
+                        for i in 0..3 {
+                            ui.add(
+                                egui::DragValue::new(&mut self.crop.obb.size[i])
+                                    .speed(0.01)
+                                    .range(0.001..=1.0e6),
+                            );
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Yaw");
+                        ui.add(
+                            egui::DragValue::new(&mut self.crop.obb.rotation_deg[0])
+                                .speed(0.5)
+                                .suffix("°"),
                         )
-                        .small()
-                        .weak(),
+                        .on_hover_text("Yaw about +Y (degrees). 0 = AABB.");
+                        ui.label("Pitch");
+                        ui.add(
+                            egui::DragValue::new(&mut self.crop.obb.rotation_deg[1])
+                                .speed(0.5)
+                                .suffix("°"),
+                        )
+                        .on_hover_text("Pitch about +X after yaw.");
+                        ui.label("Roll");
+                        ui.add(
+                            egui::DragValue::new(&mut self.crop.obb.rotation_deg[2])
+                                .speed(0.5)
+                                .suffix("°"),
+                        )
+                        .on_hover_text("Roll about +Z after yaw+pitch. R=Ry·Rx·Rz.");
+                    });
+                    let (kept, total) = self.crop_kept_total();
+                    ui.label(
+                        egui::RichText::new(format!("Kept {kept} / {total}"))
+                            .small()
+                            .monospace(),
                     );
+
+                    ui.add_space(8.0);
+                    // —— Step 3 ——
+                    ui.heading("2. Build Highest Quality");
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Build Highest Quality"))
+                        .on_hover_text(
+                            "Quality MCMC · data_factor=1 · 2M cap · crop OBB · reuses SfM",
+                        )
+                        .clicked()
+                    {
+                        self.start_quality_in_box_from_ui();
+                    }
 
                     ui.add_space(10.0);
                     ui.heading("Export");
@@ -642,19 +724,12 @@ impl eframe::App for Round3DSplatApp {
                             self.export_format = ExportFormat::Ply;
                         }
                         if ui
-                            .selectable_label(self.export_format == ExportFormat::SpzV3, "SPZ v3")
+                            .selectable_label(self.export_format == ExportFormat::SpzV3, "SPZ")
                             .clicked()
                         {
                             self.export_format = ExportFormat::SpzV3;
                         }
                     });
-                    ui.label(
-                        egui::RichText::new(
-                            "Pipeline always writes PLY + SPZ v3. Export runs in the background.",
-                        )
-                        .small()
-                        .weak(),
-                    );
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(!self.export_busy, egui::Button::new("Export"))
@@ -662,266 +737,137 @@ impl eframe::App for Round3DSplatApp {
                         {
                             self.start_export_background();
                         }
-                        if ui.button("Open folder").clicked() {
+                        if ui.button("Open Output Folder").clicked() {
                             self.open_export_folder();
                         }
                     });
                     if self.export_busy {
                         ui.label(egui::RichText::new("Exporting…").small().weak());
                     }
-
-                    ui.add_space(10.0);
-                    ui.heading("Viewport");
                     ui.horizontal(|ui| {
                         if ui
-                            .selectable_label(self.view_quality == ViewQuality::Quality, "Quality")
-                            .clicked()
-                        {
-                            self.view_quality = ViewQuality::Quality;
-                            self.refresh_view_quality();
-                        }
-                        if ui
-                            .selectable_label(self.view_quality == ViewQuality::Fast, "Fast")
-                            .clicked()
-                        {
-                            self.view_quality = ViewQuality::Fast;
-                            self.refresh_view_quality();
-                        }
-                    });
-                    ui.label("PLY path");
-                    ui.text_edit_singleline(&mut self.ply_path);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(!self.ply_loading, egui::Button::new("Load PLY"))
-                            .clicked()
-                        {
-                            let p = PathBuf::from(self.ply_path.trim());
-                            if p.as_os_str().is_empty() {
-                                self.status = "Set a PLY path first.".into();
-                            } else {
-                                self.load_ply_path(&p);
-                            }
-                        }
-                        if ui
-                            .add_enabled(self.scene.is_some(), egui::Button::new("Reset camera"))
+                            .add_enabled(self.scene.is_some(), egui::Button::new("Reset Camera"))
                             .clicked()
                         {
                             self.reset_camera();
                         }
+                        ui.checkbox(&mut self.camera.flip_up, "Flip Up");
                     });
-                    ui.checkbox(&mut self.camera.flip_up, "Flip up axis (−Y)");
-                    if self.ply_loading {
-                        ui.label(egui::RichText::new("Loading PLY…").small().weak());
-                    } else if let Some(scene) = &self.scene {
-                        ui.label(
-                            egui::RichText::new(format!("{} Gaussians", scene.len()))
-                                .small()
-                                .weak(),
-                        );
-                    }
 
                     ui.add_space(10.0);
-                    ui.heading("Crop box");
-                    ui.checkbox(&mut self.crop.crop_enabled, "Enable crop");
-                    ui.checkbox(&mut self.crop.show_wireframe, "Show wireframe");
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(self.scene.is_some(), egui::Button::new("Auto-fit"))
-                            .clicked()
-                        {
-                            if let Some(scene) = self.scene.clone() {
-                                self.auto_fit_crop_from_scene(&scene);
-                                self.status = "Crop AABB auto-fit (10–90% opaque).".into();
-                            }
-                        }
-                        if ui.button("Reset bounds").clicked() {
-                            self.crop.reset_bounds();
-                            self.status = "Crop AABB reset.".into();
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(!self.crop_center_size, "Min / Max")
-                            .clicked()
-                        {
-                            self.crop_center_size = false;
-                        }
-                        if ui
-                            .selectable_label(self.crop_center_size, "Center + Size")
-                            .clicked()
-                        {
-                            self.crop_center_size = true;
-                        }
-                    });
-                    if self.crop_center_size {
-                        let mut center = self.crop.aabb.center();
-                        let mut size = self.crop.aabb.size();
-                        ui.horizontal(|ui| {
-                            ui.label("Cx");
-                            ui.add(egui::DragValue::new(&mut center[0]).speed(0.01));
-                            ui.label("Cy");
-                            ui.add(egui::DragValue::new(&mut center[1]).speed(0.01));
-                            ui.label("Cz");
-                            ui.add(egui::DragValue::new(&mut center[2]).speed(0.01));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Sx");
-                            ui.add(
-                                egui::DragValue::new(&mut size[0])
-                                    .speed(0.01)
-                                    .range(0.001..=1.0e6),
-                            );
-                            ui.label("Sy");
-                            ui.add(
-                                egui::DragValue::new(&mut size[1])
-                                    .speed(0.01)
-                                    .range(0.001..=1.0e6),
-                            );
-                            ui.label("Sz");
-                            ui.add(
-                                egui::DragValue::new(&mut size[2])
-                                    .speed(0.01)
-                                    .range(0.001..=1.0e6),
-                            );
-                        });
-                        self.crop.aabb =
-                            splat_core::Aabb::from_center_size(center, size);
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.label("X");
-                            ui.add(egui::DragValue::new(&mut self.crop.aabb.min[0]).speed(0.01));
-                            ui.label("…");
-                            ui.add(egui::DragValue::new(&mut self.crop.aabb.max[0]).speed(0.01));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Y");
-                            ui.add(egui::DragValue::new(&mut self.crop.aabb.min[1]).speed(0.01));
-                            ui.label("…");
-                            ui.add(egui::DragValue::new(&mut self.crop.aabb.max[1]).speed(0.01));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Z");
-                            ui.add(egui::DragValue::new(&mut self.crop.aabb.min[2]).speed(0.01));
-                            ui.label("…");
-                            ui.add(egui::DragValue::new(&mut self.crop.aabb.max[2]).speed(0.01));
-                        });
-                        // Keep min <= max after edits.
-                        for i in 0..3 {
-                            if self.crop.aabb.min[i] > self.crop.aabb.max[i] {
-                                std::mem::swap(
-                                    &mut self.crop.aabb.min[i],
-                                    &mut self.crop.aabb.max[i],
+                    egui::CollapsingHeader::new("Advanced")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.label("SfM mapper");
+                            ui.horizontal(|ui| {
+                                for (mode, label) in [
+                                    (MapperMode::Auto, "Auto"),
+                                    (MapperMode::Global, "Global"),
+                                    (MapperMode::Incremental, "Incremental"),
+                                ] {
+                                    if ui
+                                        .selectable_label(self.mapper_mode == mode, label)
+                                        .on_hover_text(
+                                            "Auto prefers COLMAP global_mapper with incremental fallback",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.mapper_mode = mode;
+                                    }
+                                }
+                            });
+                            ui.label("Viewport quality");
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(
+                                        self.view_quality == ViewQuality::Quality,
+                                        "Quality",
+                                    )
+                                    .clicked()
+                                {
+                                    self.view_quality = ViewQuality::Quality;
+                                    self.refresh_view_quality();
+                                }
+                                if ui
+                                    .selectable_label(self.view_quality == ViewQuality::Fast, "Fast")
+                                    .clicked()
+                                {
+                                    self.view_quality = ViewQuality::Fast;
+                                    self.refresh_view_quality();
+                                }
+                            });
+                            ui.label("Data factor (full pipeline)");
+                            ui.horizontal(|ui| {
+                                for factor in splat_core::DATA_FACTORS {
+                                    if ui
+                                        .selectable_label(
+                                            self.data_factor == factor,
+                                            factor.to_string(),
+                                        )
+                                        .on_hover_text(
+                                            "gsplat downsample; Step 3 Build forces 1",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.data_factor = factor;
+                                    }
+                                }
+                            });
+                            ui.checkbox(&mut self.crop.max_scale_enabled, "Max-scale cull")
+                                .on_hover_text(
+                                    "Cull Gaussians whose linear max(sx,sy,sz) exceeds the slider",
                                 );
+                            ui.add_enabled_ui(self.crop.max_scale_enabled, |ui| {
+                                ui.add(
+                                    egui::Slider::new(&mut self.crop.max_scale, 0.01..=10.0)
+                                        .logarithmic(true)
+                                        .text("max scale"),
+                                );
+                            });
+                            ui.checkbox(&mut self.dry_run, "Dry-run (no GPU)")
+                                .on_hover_text(
+                                    "CLI/tests keep ROUND3DSPLAT_ALLOW_GPU; desktop GPU is default",
+                                );
+                            ui.label("Python (optional)");
+                            ui.text_edit_singleline(&mut self.python_path);
+                            ui.label("PLY path");
+                            ui.text_edit_singleline(&mut self.ply_path);
+                            if ui
+                                .add_enabled(!self.ply_loading, egui::Button::new("Load PLY"))
+                                .clicked()
+                            {
+                                let p = PathBuf::from(self.ply_path.trim());
+                                if p.as_os_str().is_empty() {
+                                    self.status = "Set a PLY path first.".into();
+                                } else {
+                                    self.load_ply_path(&p);
+                                }
                             }
-                        }
-                    }
-                    let (kept, total) = self.crop_kept_total();
-                    ui.label(
-                        egui::RichText::new(format!("Kept {kept} / {total}"))
-                            .small()
-                            .monospace(),
-                    );
-
-                    ui.add_space(8.0);
-                    ui.heading("Floater filter");
-                    ui.checkbox(&mut self.crop.max_scale_enabled, "Max-scale cull");
-                    ui.add_enabled_ui(self.crop.max_scale_enabled, |ui| {
-                        ui.add(
-                            egui::Slider::new(&mut self.crop.max_scale, 0.01..=10.0)
-                                .logarithmic(true)
-                                .text("max scale"),
-                        );
-                    });
-                    ui.label(
-                        egui::RichText::new(
-                            "Cull Gaussians whose linear max(sx,sy,sz) exceeds the slider. Applies live + on export.",
-                        )
-                        .small()
-                        .weak(),
-                    );
-
-                    ui.add_space(10.0);
-                    ui.heading("MVP pipeline");
-                    ui.label("Input (video / image / dir)");
-                    ui.text_edit_singleline(&mut self.input_path);
-                    ui.label("Project root");
-                    let root_edit = ui.text_edit_singleline(&mut self.project_root);
-                    if root_edit.lost_focus() {
-                        self.try_autoload_project_ply();
-                    }
-                    if ui.small_button("Auto-load project PLY").clicked() {
-                        self.try_autoload_project_ply();
-                    }
-                    ui.label("Python (optional)");
-                    ui.text_edit_singleline(&mut self.python_path);
-                    ui.checkbox(&mut self.dry_run, "Dry-run (no GPU)");
-                    ui.add_enabled_ui(!self.dry_run, |ui| {
-                        ui.checkbox(
-                            &mut self.allow_gpu,
-                            "Allow GPU (also needs ROUND3DSPLAT_ALLOW_GPU=1)",
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        let busy = self.pipeline_rx.is_some();
-                        if ui
-                            .add_enabled(!busy, egui::Button::new("Run SfM Preview"))
-                            .clicked()
-                        {
-                            self.start_sfm_preview_from_ui();
-                        }
-                        if ui
-                            .add_enabled(!busy, egui::Button::new("Train Quality in Box"))
-                            .clicked()
-                        {
-                            self.start_quality_in_box_from_ui();
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        let busy = self.pipeline_rx.is_some();
-                        if ui
-                            .add_enabled(!busy, egui::Button::new("Run pipeline"))
-                            .clicked()
-                        {
-                            self.start_pipeline_from_ui();
-                        }
-                        if busy && ui.button("Cancel").clicked() {
-                            if let Some(token) = &self.cancel {
-                                token.cancel();
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("Run full pipeline"))
+                                .on_hover_text("Ingest → SfM → train (uses Advanced data factor)")
+                                .clicked()
+                            {
+                                self.start_pipeline_from_ui();
                             }
-                            self.status = "Cancel requested…".into();
-                        }
-                    });
-                    ui.label(
-                        egui::RichText::new(
-                            "Step 1: SfM Preview → sparse cloud + crop. Step 2: Train Quality in Box (MCMC, data_factor=1, 2M) reuses SfM.",
-                        )
-                        .small()
-                        .weak(),
-                    );
-
-                    ui.add_space(10.0);
-                    ui.heading("Jobs");
-                    if self.jobs.jobs.is_empty() {
-                        ui.label(egui::RichText::new("No jobs yet").weak().small());
-                    }
-                    for job in &self.jobs.jobs {
-                        let prog = job
-                            .progress
-                            .as_ref()
-                            .map(|p| {
-                                let pct = p.fraction.unwrap_or(0.0) * 100.0;
-                                let iter = p.iter.unwrap_or(0);
-                                let max = p.max_iter.unwrap_or(0);
-                                format!(" {pct:.0}% {iter}/{max}")
-                            })
-                            .unwrap_or_default();
-                        ui.label(format!("{} {:?}{prog}", job.id.0, job.state));
-                    }
-                    if ui.button("Enqueue train (record only)").clicked() {
-                        let id = self.jobs.enqueue_train(self.project.trainer);
-                        self.status =
-                            format!("Enqueued job {} ({:?}).", id.0, self.project.trainer);
-                    }
+                            if !self.jobs.jobs.is_empty() {
+                                ui.separator();
+                                ui.label("Jobs");
+                                for job in &self.jobs.jobs {
+                                    let prog = job
+                                        .progress
+                                        .as_ref()
+                                        .map(|p| {
+                                            let pct = p.fraction.unwrap_or(0.0) * 100.0;
+                                            let iter = p.iter.unwrap_or(0);
+                                            let max = p.max_iter.unwrap_or(0);
+                                            format!(" {pct:.0}% {iter}/{max}")
+                                        })
+                                        .unwrap_or_default();
+                                    ui.label(format!("{} {:?}{prog}", job.id.0, job.state));
+                                }
+                            }
+                        });
 
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new(&self.status).small());
@@ -1379,13 +1325,7 @@ impl Round3DSplatApp {
         let undistorted = root.join("sfm").join("undistorted");
         if !(undistorted.join("images").is_dir() && undistorted.join("sparse").is_dir()) {
             self.status =
-                "Train Quality in Box needs sfm/undistorted — run SfM Preview first.".into();
-            return;
-        }
-        if self.dry_run {
-            // dry-run still exercises the worker path with crop_aabb in config.
-        } else if !self.allow_gpu {
-            self.status = "Enable Allow GPU (and ROUND3DSPLAT_ALLOW_GPU=1) for box train.".into();
+                "Build Highest Quality needs sfm/undistorted — run Preview Scene first.".into();
             return;
         }
         self.project.preset = TrainPreset::Quality;
@@ -1396,8 +1336,8 @@ impl Round3DSplatApp {
             TrainPreset::Quality,
             false,
             true,
-            Some(self.crop.aabb),
-            "Starting Quality train in crop box…",
+            Some(self.crop.obb),
+            "Starting Quality train in crop OBB…",
         );
     }
 
@@ -1406,15 +1346,15 @@ impl Round3DSplatApp {
         preset: TrainPreset,
         sfm_only: bool,
         skip_sfm: bool,
-        crop_aabb: Option<splat_core::Aabb>,
+        crop_obb: Option<splat_core::Obb>,
         status: &str,
     ) {
         if self.project_root.trim().is_empty() {
-            self.status = "Set project root first.".into();
+            self.status = "Set output / project root first.".into();
             return;
         }
         if !skip_sfm && self.input_path.trim().is_empty() {
-            self.status = "Set input and project root first.".into();
+            self.status = "Set input and output first.".into();
             return;
         }
         let python = {
@@ -1435,7 +1375,9 @@ impl Round3DSplatApp {
             input,
             preset,
             dry_run: self.dry_run,
-            allow_gpu: self.allow_gpu && !self.dry_run,
+            // Desktop app: GPU is the default; no ROUND3DSPLAT_ALLOW_GPU gate.
+            allow_gpu: !self.dry_run,
+            trust_gpu_without_env: !self.dry_run,
             worker_dir: None,
             python,
             fps: match self.frame_policy {
@@ -1447,7 +1389,8 @@ impl Round3DSplatApp {
             data_factor: Some(if skip_sfm { 1 } else { self.data_factor }),
             sfm_only,
             skip_sfm,
-            crop_aabb,
+            crop_aabb: None,
+            crop_obb,
         };
         let _id = self.jobs.enqueue_train(self.project.trainer);
         if let Some(job) = self.jobs.jobs.last_mut() {

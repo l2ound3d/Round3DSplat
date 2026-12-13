@@ -31,6 +31,7 @@ clap = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = { workspace = true }
 splat-core = { workspace = true }
 splat-export = { workspace = true }
 splat-jobs = { workspace = true }

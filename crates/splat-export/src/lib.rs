@@ -316,8 +316,8 @@ end_header
         let filter = CropFilter {
             crop_enabled: true,
             show_wireframe: false,
-            aabb: Aabb::new([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]),
-            aabb_reset: Aabb::default(),
+            obb: splat_core::Obb::from_aabb(Aabb::new([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0])),
+            obb_reset: splat_core::Obb::default(),
             max_scale_enabled: false,
             max_scale: 1.0,
         };
@@ -347,8 +347,8 @@ end_header
         let filter = CropFilter {
             crop_enabled: true,
             show_wireframe: false,
-            aabb: Aabb::new([10.0, 10.0, 10.0], [11.0, 11.0, 11.0]),
-            aabb_reset: Aabb::default(),
+            obb: splat_core::Obb::from_aabb(Aabb::new([10.0, 10.0, 10.0], [11.0, 11.0, 11.0])),
+            obb_reset: splat_core::Obb::default(),
             max_scale_enabled: false,
             max_scale: 1.0,
         };
@@ -394,8 +394,8 @@ end_header
         let filter = CropFilter {
             crop_enabled: false,
             show_wireframe: false,
-            aabb: Default::default(),
-            aabb_reset: Default::default(),
+            obb: Default::default(),
+            obb_reset: Default::default(),
             max_scale_enabled: true,
             max_scale: 2.0,
         };

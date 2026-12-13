@@ -9,7 +9,7 @@ use crate::{OrbitCamera, SplatScene, ViewQuality};
 use eframe::egui_wgpu::{self, wgpu};
 use egui::{PaintCallbackInfo, Rect};
 use glam::{Mat4, Vec3};
-use splat_core::{Aabb, CropFilter};
+use splat_core::{CropFilter, Obb};
 use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt;
 
@@ -197,9 +197,9 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
         };
         queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        // Wireframe AABB uses the same view_proj (flip_up lives in the camera matrices).
+        // Wireframe OBB uses the same view_proj (flip_up lives in the camera matrices).
         if self.filter.show_wireframe {
-            let verts = wire_vertices_for_aabb(&self.filter.aabb);
+            let verts = wire_vertices_for_obb(&self.filter.obb);
             queue.write_buffer(&res.wire_vertex_buf, 0, bytemuck::cast_slice(&verts));
             res.wire_vertex_count = verts.len() as u32;
             let wire_u = WireUniforms {
@@ -469,8 +469,8 @@ fn make_bind_group(
     })
 }
 
-fn wire_vertices_for_aabb(aabb: &Aabb) -> Vec<WireVertex> {
-    aabb.edge_endpoints()
+fn wire_vertices_for_obb(obb: &Obb) -> Vec<WireVertex> {
+    obb.edge_endpoints()
         .into_iter()
         .map(|p| WireVertex { position: p })
         .collect()

@@ -1,11 +1,18 @@
-"""Box-constrained gsplat helpers (seed filter, AABB→2D masks, PLY prune).
+"""Box-constrained gsplat helpers (seed filter, OBB/AABB→2D masks, PLY prune).
 
 Lives under workers/gsplat so we never mutate the upstream gsplat venv/examples.
+
+Euler convention (matches Rust ``splat_core::crop``):
+  rotation_deg = [yaw, pitch, roll] in degrees
+  R = Ry(yaw) @ Rx(pitch) @ Rz(roll)   # column vectors: p_world = R @ p_local + c
+  containment: abs(R.T @ (p - c)) <= size/2
+  rotation [0,0,0] == AABB from center ± size/2
 """
 
 from __future__ import annotations
 
 import struct
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -15,11 +22,56 @@ MIN_SEED_POINTS = 10
 
 
 class BoxConstrainError(RuntimeError):
-    """Raised when crop AABB filtering cannot proceed."""
+    """Raised when crop box filtering cannot proceed."""
+
+
+@dataclass(frozen=True)
+class CropBox:
+    """Oriented crop box (center, full size, yaw/pitch/roll degrees)."""
+
+    center: np.ndarray
+    size: np.ndarray
+    rotation_deg: np.ndarray
+
+    @staticmethod
+    def from_aabb(amin: np.ndarray, amax: np.ndarray) -> "CropBox":
+        lo = np.minimum(np.asarray(amin, dtype=np.float32), np.asarray(amax, dtype=np.float32))
+        hi = np.maximum(np.asarray(amin, dtype=np.float32), np.asarray(amax, dtype=np.float32))
+        return CropBox(
+            center=((lo + hi) * 0.5).astype(np.float32),
+            size=(hi - lo).astype(np.float32),
+            rotation_deg=np.zeros(3, dtype=np.float32),
+        )
+
+    def to_flat9(self) -> list[float]:
+        c, s, r = self.center, self.size, self.rotation_deg
+        return [
+            float(c[0]),
+            float(c[1]),
+            float(c[2]),
+            float(s[0]),
+            float(s[1]),
+            float(s[2]),
+            float(r[0]),
+            float(r[1]),
+            float(r[2]),
+        ]
+
+
+def rotation_matrix_ypr(yaw_deg: float, pitch_deg: float, roll_deg: float) -> np.ndarray:
+    """R = Ry(yaw) @ Rx(pitch) @ Rz(roll); identical to Rust ``rotation_matrix_ypr``."""
+    y, p, r = map(np.deg2rad, (float(yaw_deg), float(pitch_deg), float(roll_deg)))
+    cy, sy = np.cos(y), np.sin(y)
+    cp, sp = np.cos(p), np.sin(p)
+    cr, sr = np.cos(r), np.sin(r)
+    ry = np.asarray([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float64)
+    rx = np.asarray([[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]], dtype=np.float64)
+    rz = np.asarray([[cr, -sr, 0.0], [sr, cr, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return ry @ rx @ rz
 
 
 def parse_crop_aabb(config: dict[str, Any] | None) -> tuple[np.ndarray, np.ndarray] | None:
-    """Return (min3, max3) float32 arrays, or None when crop is unset."""
+    """Return (min3, max3) float32 arrays, or None when crop AABB is unset."""
     if not config:
         return None
     raw = config.get("crop_aabb")
@@ -38,44 +90,114 @@ def parse_crop_aabb(config: dict[str, Any] | None) -> tuple[np.ndarray, np.ndarr
     return lo, hi
 
 
+def parse_crop_obb(config: dict[str, Any] | None) -> CropBox | None:
+    """Parse ``crop_obb`` dict or 9-float list; None when unset."""
+    if not config:
+        return None
+    raw = config.get("crop_obb")
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        center = np.asarray(raw.get("center"), dtype=np.float32).reshape(3)
+        size = np.abs(np.asarray(raw.get("size"), dtype=np.float32).reshape(3))
+        rot = np.asarray(raw.get("rotation_deg", [0.0, 0.0, 0.0]), dtype=np.float32).reshape(3)
+        return CropBox(center=center, size=size, rotation_deg=rot)
+    if isinstance(raw, (list, tuple)) and len(raw) == 9:
+        flat = np.asarray(raw, dtype=np.float32)
+        return CropBox(
+            center=flat[:3].copy(),
+            size=np.abs(flat[3:6]),
+            rotation_deg=flat[6:9].copy(),
+        )
+    raise BoxConstrainError(f"invalid crop_obb: {raw!r}")
+
+
+def parse_crop_box(config: dict[str, Any] | None) -> CropBox | None:
+    """Prefer ``crop_obb``; fall back to zero-rotation box from ``crop_aabb``."""
+    obb = parse_crop_obb(config)
+    if obb is not None:
+        return obb
+    aabb = parse_crop_aabb(config)
+    if aabb is None:
+        return None
+    return CropBox.from_aabb(aabb[0], aabb[1])
+
+
 def aabb_corners(amin: np.ndarray, amax: np.ndarray) -> np.ndarray:
     """Eight AABB corners as (8, 3)."""
-    x0, y0, z0 = amin.tolist()
-    x1, y1, z1 = amax.tolist()
-    return np.asarray(
+    return CropBox.from_aabb(amin, amax).corners()
+
+
+def obb_corners(box: CropBox) -> np.ndarray:
+    """Eight OBB corners as (8, 3) float64."""
+    return box.corners()
+
+
+# Attach corners helper on CropBox without a circular import.
+def _crop_box_corners(self: CropBox) -> np.ndarray:
+    r = rotation_matrix_ypr(
+        float(self.rotation_deg[0]),
+        float(self.rotation_deg[1]),
+        float(self.rotation_deg[2]),
+    )
+    h = np.abs(self.size.astype(np.float64)) * 0.5
+    locals_ = np.asarray(
         [
-            [x0, y0, z0],
-            [x1, y0, z0],
-            [x1, y1, z0],
-            [x0, y1, z0],
-            [x0, y0, z1],
-            [x1, y0, z1],
-            [x1, y1, z1],
-            [x0, y1, z1],
+            [-h[0], -h[1], -h[2]],
+            [h[0], -h[1], -h[2]],
+            [h[0], h[1], -h[2]],
+            [-h[0], h[1], -h[2]],
+            [-h[0], -h[1], h[2]],
+            [h[0], -h[1], h[2]],
+            [h[0], h[1], h[2]],
+            [-h[0], h[1], h[2]],
         ],
         dtype=np.float64,
     )
+    return (locals_ @ r.T) + self.center.astype(np.float64)
+
+
+CropBox.corners = _crop_box_corners  # type: ignore[attr-defined]
 
 
 def point_in_aabb(points: np.ndarray, amin: np.ndarray, amax: np.ndarray) -> np.ndarray:
     """Boolean mask for points inside inclusive AABB."""
-    pts = np.asarray(points, dtype=np.float32)
+    return point_in_obb(points, CropBox.from_aabb(amin, amax))
+
+
+def point_in_obb(points: np.ndarray, box: CropBox) -> np.ndarray:
+    """Boolean mask: ``abs(R^T (p - c)) <= size/2`` (inclusive)."""
+    pts = np.asarray(points, dtype=np.float64)
     if pts.ndim == 1:
         pts = pts.reshape(1, 3)
-    return np.all((pts >= amin) & (pts <= amax), axis=1)
+    r = rotation_matrix_ypr(
+        float(box.rotation_deg[0]),
+        float(box.rotation_deg[1]),
+        float(box.rotation_deg[2]),
+    )
+    d = pts - box.center.astype(np.float64)
+    local = d @ r  # (R^T d)^T == d^T R  → rows are R^T d
+    half = np.abs(box.size.astype(np.float64)) * 0.5
+    return np.all(np.abs(local) <= half + 1e-7, axis=1)
 
 
 def filter_points3d_txt(
     path: Path,
     amin: np.ndarray,
-    amax: np.ndarray,
+    amax: np.ndarray | None = None,
     *,
+    crop: CropBox | None = None,
     min_kept: int = MIN_SEED_POINTS,
 ) -> tuple[int, int]:
-    """Rewrite ``points3D.txt`` keeping only points inside AABB.
+    """Rewrite ``points3D.txt`` keeping only points inside the crop box.
 
+    Pass either ``(amin, amax)`` AABB args or ``crop=CropBox``.
     Returns ``(kept, total)``. Raises if ``kept < min_kept``.
     """
+    if crop is None:
+        if amax is None:
+            raise TypeError("filter_points3d_txt requires amin/amax or crop=")
+        crop = CropBox.from_aabb(amin, amax)
     path = Path(path)
     text = path.read_text(encoding="utf-8", errors="replace")
     header: list[str] = []
@@ -91,12 +213,12 @@ def filter_points3d_txt(
             continue
         total += 1
         xyz = np.asarray([float(parts[1]), float(parts[2]), float(parts[3])], dtype=np.float32)
-        if point_in_aabb(xyz, amin, amax)[0]:
+        if point_in_obb(xyz, crop)[0]:
             kept_lines.append(line)
     kept = len(kept_lines)
     if kept < min_kept:
         raise BoxConstrainError(
-            f"crop AABB kept {kept} seed points (< {min_kept}) from {path}"
+            f"crop box kept {kept} seed points (< {min_kept}) from {path}"
         )
     out = "\n".join(header + kept_lines)
     if out and not out.endswith("\n"):
@@ -179,7 +301,20 @@ def build_aabb_image_masks(
     amax: np.ndarray,
 ) -> dict[str, np.ndarray]:
     """Map image name → HxW bool mask from projected AABB corners."""
-    corners = aabb_corners(amin, amax)
+    return build_obb_image_masks(
+        image_names, w2c_mats, Ks, sizes, CropBox.from_aabb(amin, amax)
+    )
+
+
+def build_obb_image_masks(
+    image_names: list[str],
+    w2c_mats: list[np.ndarray],
+    Ks: list[np.ndarray],
+    sizes: list[tuple[int, int]],
+    crop: CropBox,
+) -> dict[str, np.ndarray]:
+    """Map image name → HxW bool mask from projected OBB corners."""
+    corners = crop.corners()
     out: dict[str, np.ndarray] = {}
     for name, w2c, k, (width, height) in zip(image_names, w2c_mats, Ks, sizes):
         uv, z = project_points_cam(corners, w2c, k)
@@ -191,12 +326,19 @@ def filter_ply_positions_ascii_or_binary(
     src: Path,
     dst: Path,
     amin: np.ndarray,
-    amax: np.ndarray,
+    amax: np.ndarray | None = None,
+    *,
+    crop: CropBox | None = None,
 ) -> tuple[int, int]:
     """Filter a 3DGS PLY by XYZ, writing ``dst``. Returns ``(kept, total)``.
 
     Minimal ASCII/binary_little_endian vertex filter keyed on ``x,y,z`` properties.
+    Pass ``(amin, amax)`` or ``crop=CropBox``.
     """
+    if crop is None:
+        if amax is None:
+            raise TypeError("filter_ply_positions_ascii_or_binary requires amin/amax or crop=")
+        crop = CropBox.from_aabb(amin, amax)
     raw = Path(src).read_bytes()
     header_end = raw.find(b"end_header\n")
     if header_end < 0:
@@ -244,7 +386,7 @@ def filter_ply_positions_ascii_or_binary(
                 [float(parts[ix]), float(parts[iy]), float(parts[iz])],
                 dtype=np.float32,
             )
-            if point_in_aabb(xyz, amin, amax)[0]:
+            if point_in_obb(xyz, crop)[0]:
                 kept_records.append((line + "\n").encode("utf-8"))
         new_header = []
         for line in lines:
@@ -297,7 +439,7 @@ def filter_ply_positions_ascii_or_binary(
             [read_f32(rec, ix), read_f32(rec, iy), read_f32(rec, iz)],
             dtype=np.float32,
         )
-        if point_in_aabb(xyz, amin, amax)[0]:
+        if point_in_obb(xyz, crop)[0]:
             kept_records.append(rec)
 
     new_header = []
@@ -312,8 +454,18 @@ def filter_ply_positions_ascii_or_binary(
     return len(kept_records), total
 
 
-def apply_seed_filter(data_dir: Path, amin: np.ndarray, amax: np.ndarray) -> tuple[int, int]:
-    """Filter ``sparse/0/points3D.txt`` (or under ``sparse/``) by AABB."""
+def apply_seed_filter(
+    data_dir: Path,
+    amin: np.ndarray | None = None,
+    amax: np.ndarray | None = None,
+    *,
+    crop: CropBox | None = None,
+) -> tuple[int, int]:
+    """Filter ``sparse/0/points3D.txt`` (or under ``sparse/``) by crop box."""
+    if crop is None:
+        if amin is None or amax is None:
+            raise TypeError("apply_seed_filter requires amin/amax or crop=")
+        crop = CropBox.from_aabb(amin, amax)
     data_dir = Path(data_dir)
     candidates = [
         data_dir / "sparse" / "0" / "points3D.txt",
@@ -322,7 +474,7 @@ def apply_seed_filter(data_dir: Path, amin: np.ndarray, amax: np.ndarray) -> tup
     path = next((p for p in candidates if p.is_file()), None)
     if path is None:
         raise BoxConstrainError(f"points3D.txt not found under {data_dir}/sparse")
-    return filter_points3d_txt(path, amin, amax)
+    return filter_points3d_txt(path, amin=np.zeros(3), crop=crop)
 
 
 def _link_or_copy_dir(src: Path, dst: Path) -> None:
@@ -362,9 +514,10 @@ def _link_or_copy_dir(src: Path, dst: Path) -> None:
 def stage_cropped_training_data(
     source_data_dir: Path,
     staged_dir: Path,
-    amin: np.ndarray,
-    amax: np.ndarray,
+    amin: np.ndarray | None = None,
+    amax: np.ndarray | None = None,
     *,
+    crop: CropBox | None = None,
     ensure_txt_sparse=None,
 ) -> tuple[Path, int, int]:
     """Stage ``train/data_cropped`` without mutating ``sfm/undistorted``.
@@ -375,6 +528,11 @@ def stage_cropped_training_data(
     Returns ``(staged_dir, kept, total)``.
     """
     import shutil
+
+    if crop is None:
+        if amin is None or amax is None:
+            raise TypeError("stage_cropped_training_data requires amin/amax or crop=")
+        crop = CropBox.from_aabb(amin, amax)
 
     source_data_dir = Path(source_data_dir).resolve()
     staged_dir = Path(staged_dir)
@@ -399,5 +557,5 @@ def stage_cropped_training_data(
     if ensure_txt_sparse is not None:
         ensure_txt_sparse(staged_dir)
 
-    kept, total = apply_seed_filter(staged_dir, amin, amax)
+    kept, total = apply_seed_filter(staged_dir, crop=crop)
     return staged_dir, kept, total

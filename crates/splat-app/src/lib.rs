@@ -1,7 +1,7 @@
 //! Shared Round3DSplat app helpers (GUI + CLI).
 
 use anyhow::Context;
-use splat_core::{discover_gsplat_worker_dir, resolve_python, Aabb, RuntimePaths};
+use splat_core::{discover_gsplat_worker_dir, resolve_python, Aabb, Obb, RuntimePaths};
 use splat_jobs::{
     run_mvp_pipeline_with_cancel, CancelToken, JobSupervisor, PipelineRequest, PipelineResult,
     WorkerProgress,
@@ -18,6 +18,8 @@ pub struct PipelineCliArgs {
     pub preset: splat_core::TrainPreset,
     pub dry_run: bool,
     pub allow_gpu: bool,
+    /// Desktop GUI: trust `--allow-gpu` without `ROUND3DSPLAT_ALLOW_GPU=1`.
+    pub trust_gpu_without_env: bool,
     pub worker_dir: Option<PathBuf>,
     pub python: Option<PathBuf>,
     pub fps: u32,
@@ -29,6 +31,7 @@ pub struct PipelineCliArgs {
     pub sfm_only: bool,
     pub skip_sfm: bool,
     pub crop_aabb: Option<Aabb>,
+    pub crop_obb: Option<Obb>,
 }
 
 impl PipelineCliArgs {
@@ -39,6 +42,7 @@ impl PipelineCliArgs {
             preset: self.preset,
             dry_run: self.dry_run,
             allow_gpu: self.allow_gpu || cfg!(feature = "gpu-train"),
+            trust_gpu_without_env: self.trust_gpu_without_env,
             frame_policy: FramePolicy::FixedFps { fps: self.fps },
             colmap_plan: ColmapPlan::from_mode(self.mapper),
             worker_dir: self.worker_dir.clone(),
@@ -47,6 +51,7 @@ impl PipelineCliArgs {
             sfm_only: self.sfm_only,
             skip_sfm: self.skip_sfm,
             crop_aabb: self.crop_aabb,
+            crop_obb: self.crop_obb,
         }
     }
 }
@@ -194,4 +199,26 @@ pub fn parse_crop_aabb_arg(s: &str) -> Result<Aabb, String> {
             .map_err(|_| format!("invalid crop-aabb float '{p}'"))?;
     }
     Ok(Aabb::from_flat6(vals))
+}
+
+/// Parse `--crop-obb cx,cy,cz,sx,sy,sz,yaw,pitch,roll`.
+pub fn parse_crop_obb_arg(s: &str) -> Result<Obb, String> {
+    let parts: Vec<&str> = s
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() != 9 {
+        return Err(format!(
+            "expected 9 comma-separated floats (cx,cy,cz,sx,sy,sz,yaw,pitch,roll), got {}",
+            parts.len()
+        ));
+    }
+    let mut vals = [0.0f32; 9];
+    for (i, p) in parts.iter().enumerate() {
+        vals[i] = p
+            .parse()
+            .map_err(|_| format!("invalid crop-obb float '{p}'"))?;
+    }
+    Ok(Obb::from_flat9(vals))
 }

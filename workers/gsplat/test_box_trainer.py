@@ -83,7 +83,7 @@ class BoxTrainerTests(unittest.TestCase):
                     prune_calls.append(1)
                     return 0
 
-                with mock.patch.object(self.bt, "prune_outside_aabb", side_effect=counting_prune):
+                with mock.patch.object(self.bt, "prune_outside_obb", side_effect=counting_prune):
                     result = st.Runner.train(FakeRunner())
                     self.assertEqual(result, "ok")
             finally:

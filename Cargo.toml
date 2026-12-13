@@ -31,6 +31,9 @@ eframe = { version = "0.31", default-features = false, features = [
     "wayland",
     "x11",
 ] }
+# File dialogs (egui browse). Linux path pulls ashpd→zbus→uuid; uuid≥1.29
+# needs rustc 1.89, so Cargo.lock pins uuid 1.16 while toolchain stays 1.88.
+rfd = "0.15"
 splat-core = { path = "crates/splat-core" }
 splat-jobs = { path = "crates/splat-jobs" }
 splat-viewer = { path = "crates/splat-viewer" }

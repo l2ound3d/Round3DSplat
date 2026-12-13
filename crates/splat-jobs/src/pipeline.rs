@@ -7,7 +7,7 @@ use crate::protocol::{
 use crate::{JobId, JobKind, JobState, JobStatus, JobSupervisor};
 use serde::Serialize;
 use splat_core::{
-    preflight_gpu_python, Aabb, RuntimePaths, TrainPreset, TrainSettings, TrainerKind,
+    preflight_gpu_python, Aabb, Obb, RuntimePaths, TrainPreset, TrainSettings, TrainerKind,
 };
 use splat_media::{ingest_media, FramePolicy};
 use splat_sfm::{
@@ -30,8 +30,11 @@ pub struct PipelineRequest {
     pub preset: TrainPreset,
     /// When true, skip real ffmpeg/COLMAP/GPU and emit a dry-run PLY via the worker.
     pub dry_run: bool,
-    /// Opt-in real GPU train (also requires `ROUND3DSPLAT_ALLOW_GPU=1`).
+    /// Opt-in real GPU train (CLI also requires `ROUND3DSPLAT_ALLOW_GPU=1` unless
+    /// [`Self::trust_gpu_without_env`] is set — desktop GUI sets that).
     pub allow_gpu: bool,
+    /// When true, `allow_gpu` alone enables GPU (desktop app). CLI/tests leave false.
+    pub trust_gpu_without_env: bool,
     pub frame_policy: FramePolicy,
     pub colmap_plan: ColmapPlan,
     /// Path to `workers/gsplat` (or env override).
@@ -44,14 +47,27 @@ pub struct PipelineRequest {
     pub sfm_only: bool,
     /// Reuse an existing `project_root/sfm/undistorted` (skip ingest + COLMAP).
     pub skip_sfm: bool,
-    /// Optional AABB passed to the gsplat worker for box-constrained train.
+    /// Optional AABB passed to the gsplat worker (legacy `--crop-aabb`).
     pub crop_aabb: Option<Aabb>,
+    /// Optional oriented box (`--crop-obb`); preferred over [`Self::crop_aabb`].
+    pub crop_obb: Option<Obb>,
 }
 
 impl PipelineRequest {
-    /// Real GPU train requires **both** `--allow-gpu` and `ROUND3DSPLAT_ALLOW_GPU=1`.
+    /// Real GPU train: `allow_gpu`, plus env gate unless desktop trusts GPU.
     pub fn gpu_enabled(&self) -> bool {
-        self.allow_gpu && RuntimePaths::allow_gpu_from_env()
+        if !self.allow_gpu {
+            return false;
+        }
+        if self.trust_gpu_without_env {
+            return true;
+        }
+        RuntimePaths::allow_gpu_from_env()
+    }
+
+    /// Effective OBB for the worker (explicit OBB, else AABB→zero-rotation OBB).
+    pub fn effective_crop_obb(&self) -> Option<Obb> {
+        self.crop_obb.or_else(|| self.crop_aabb.map(Obb::from_aabb))
     }
 }
 
@@ -132,6 +148,9 @@ pub struct WorkerTrainConfig {
     /// Optional crop AABB (`min`/`max`) for box-constrained training.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crop_aabb: Option<Aabb>,
+    /// Oriented crop box (center/size/rotation_deg); preferred by workers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crop_obb: Option<Obb>,
 }
 
 pub fn run_mvp_pipeline(
@@ -301,6 +320,10 @@ pub fn run_mvp_pipeline_with_hooks(
         };
 
         let result_ply = export_dir.join("point_cloud.ply");
+        let crop_obb = req.effective_crop_obb();
+        let crop_aabb = req
+            .crop_aabb
+            .or_else(|| crop_obb.as_ref().and_then(|o| o.as_aabb_aligned()));
         let config = WorkerTrainConfig {
             protocol_version: PROTOCOL_VERSION,
             data_dir,
@@ -309,7 +332,8 @@ pub fn run_mvp_pipeline_with_hooks(
             settings,
             dry_run: req.dry_run,
             allow_gpu: req.gpu_enabled(),
-            crop_aabb: req.crop_aabb,
+            crop_aabb,
+            crop_obb,
         };
 
         let config_path = job_dir.join("config.json");
@@ -1004,6 +1028,8 @@ mod tests {
             sfm_only: false,
             skip_sfm: false,
             crop_aabb: None,
+            crop_obb: None,
+            trust_gpu_without_env: false,
         };
         let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("dry-run pipeline");
         assert!(result.dry_run);
@@ -1046,6 +1072,8 @@ mod tests {
             sfm_only: true,
             skip_sfm: false,
             crop_aabb: None,
+            crop_obb: None,
+            trust_gpu_without_env: false,
         };
         let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("sfm-only");
         assert!(result.sfm_only);
@@ -1077,6 +1105,8 @@ mod tests {
             sfm_only: false,
             skip_sfm: true,
             crop_aabb: None,
+            crop_obb: None,
+            trust_gpu_without_env: false,
         };
         let err = run_mvp_pipeline(&mut supervisor, &paths, &req).unwrap_err();
         assert!(matches!(err, PipelineError::MissingUndistorted(_)));
@@ -1107,12 +1137,54 @@ mod tests {
             sfm_only: false,
             skip_sfm: false,
             crop_aabb: Some(aabb),
+            crop_obb: None,
+            trust_gpu_without_env: false,
         };
         let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("crop dry-run");
         let cfg_path = JobSupervisor::job_dir_hint(&root, &result.job_id).join("config.json");
         let raw = fs::read_to_string(&cfg_path).unwrap();
         assert!(raw.contains("crop_aabb"), "config missing crop_aabb: {raw}");
+        assert!(raw.contains("crop_obb"), "config missing crop_obb: {raw}");
         assert!(raw.contains("-1.0") || raw.contains("-1"), "{raw}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn crop_obb_serialized_into_worker_config() {
+        let root = std::env::temp_dir().join(format!("r3d-obb-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let python = resolve_python(None).unwrap_or_else(|_| which_python());
+        let paths = RuntimePaths::from_paths("ffmpeg", "colmap", &python);
+        let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workers/gsplat");
+        let obb = Obb::new([0.0, 1.0, 2.0], [3.0, 4.0, 5.0], [15.0, -10.0, 5.0]);
+        let mut supervisor = JobSupervisor::new();
+        let req = PipelineRequest {
+            project_root: root.clone(),
+            input: root.join("dummy.mp4"),
+            preset: TrainPreset::Quality,
+            dry_run: true,
+            allow_gpu: false,
+            frame_policy: FramePolicy::FixedFps { fps: 3 },
+            colmap_plan: ColmapPlan::default(),
+            worker_dir: Some(worker_dir),
+            hide_console: true,
+            data_factor: None,
+            sfm_only: false,
+            skip_sfm: false,
+            crop_aabb: None,
+            crop_obb: Some(obb),
+            trust_gpu_without_env: false,
+        };
+        let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("obb dry-run");
+        let cfg_path = JobSupervisor::job_dir_hint(&root, &result.job_id).join("config.json");
+        let raw = fs::read_to_string(&cfg_path).unwrap();
+        assert!(raw.contains("crop_obb"), "config missing crop_obb: {raw}");
+        assert!(raw.contains("rotation_deg"), "{raw}");
+        assert!(
+            !raw.contains("crop_aabb"),
+            "rotated OBB must not emit AABB: {raw}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1137,6 +1209,8 @@ mod tests {
             sfm_only: false,
             skip_sfm: false,
             crop_aabb: None,
+            crop_obb: None,
+            trust_gpu_without_env: false,
         };
         let err = run_mvp_pipeline(&mut supervisor, &paths, &req).unwrap_err();
         assert!(matches!(err, PipelineError::GpuDisabled));
@@ -1165,6 +1239,8 @@ mod tests {
             sfm_only: true,
             skip_sfm: false,
             crop_aabb: None,
+            crop_obb: None,
+            trust_gpu_without_env: false,
         };
         let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("sfm-only no gpu");
         assert!(result.sfm_only);
@@ -1205,6 +1281,8 @@ mod tests {
             sfm_only: false,
             skip_sfm: false,
             crop_aabb: None,
+            crop_obb: None,
+            trust_gpu_without_env: false,
         };
         std::env::remove_var(splat_core::env_keys::ALLOW_GPU);
         assert!(!req.gpu_enabled());
@@ -1213,6 +1291,9 @@ mod tests {
         req.allow_gpu = false;
         assert!(!req.gpu_enabled());
         std::env::remove_var(splat_core::env_keys::ALLOW_GPU);
+        req.allow_gpu = true;
+        req.trust_gpu_without_env = true;
+        assert!(req.gpu_enabled(), "desktop trust bypasses env gate");
     }
 
     fn which_python() -> PathBuf {

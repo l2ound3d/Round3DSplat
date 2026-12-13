@@ -151,6 +151,7 @@ class BuildArgvTests(unittest.TestCase):
                     os.environ.get("GSPLAT_SIMPLE_TRAINER"),
                     str(trainer.resolve()),
                 )
+                self.assertIn("ROUND3DSPLAT_CROP_OBB", os.environ)
                 self.assertIn("ROUND3DSPLAT_CROP_AABB", os.environ)
             self.assertTrue(argv[0].endswith("box_trainer.py"))
             self.assertIn("--no-normalize-world-space", argv)
