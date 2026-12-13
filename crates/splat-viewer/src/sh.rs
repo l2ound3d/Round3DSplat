@@ -1,7 +1,9 @@
 //! Degree-0..3 spherical-harmonic evaluation matching Inria 3DGS / gsplat.
 //!
 //! Coefficient layout per channel: `[f_dc, f_rest_0..14]` (16 bands for deg 3).
-//! PLY stores rest as channel-major `f_rest_0..44` = `[R×15 | G×15 | B×15]`.
+//! PLY stores rest as channel-major with degree-dependent stride
+//! (`3` / `8` / `15` for deg 1 / 2 / 3). Call [`reindex_sh_rest_to_15`] so CPU
+//! and GPU always use a fixed 15-per-channel layout.
 
 #![allow(clippy::excessive_precision)] // Match published 3DGS double literals as f32.
 
@@ -77,17 +79,42 @@ pub fn eval_sh_channel(degree: u8, sh: &[f32], dir: [f32; 3]) -> f32 {
     result
 }
 
-/// Evaluate RGB from DC + channel-major rest (45 floats for deg 3) at `dir`.
+/// Rest coeffs per channel for a given SH degree (`(deg+1)^2 - 1`).
+pub fn sh_rest_stride(degree: u8) -> usize {
+    match degree {
+        0 => 0,
+        1 => 3,
+        2 => 8,
+        _ => 15,
+    }
+}
+
+/// Re-index PLY channel-major rest (stride 3/8/15) into fixed 15-per-channel.
 ///
+/// PLY `f_rest_0..` is `[R×stride | G×stride | B×stride]`. GPU / [`eval_sh_rgb`]
+/// always address `[R×15 | G×15 | B×15]`.
+pub fn reindex_sh_rest_to_15(degree: u8, ply_rest: &[f32]) -> [f32; 45] {
+    let stride = sh_rest_stride(degree);
+    let mut out = [0.0f32; 45];
+    if stride == 0 {
+        return out;
+    }
+    for c in 0..3 {
+        for k in 0..stride {
+            let src = c * stride + k;
+            let dst = c * 15 + k;
+            out[dst] = ply_rest.get(src).copied().unwrap_or(0.0);
+        }
+    }
+    out
+}
+
+/// Evaluate RGB from DC + **15-per-channel** rest at `dir`.
+///
+/// `sh_rest` must already be reindexed via [`reindex_sh_rest_to_15`].
 /// Applies `+0.5` then clamps each channel to `>= 0` (3DGS display convention).
 pub fn eval_sh_rgb(degree: u8, f_dc: [f32; 3], sh_rest: &[f32], dir: [f32; 3]) -> [f32; 3] {
-    let bands = match degree {
-        0 => 1usize,
-        1 => 4,
-        2 => 9,
-        _ => 16,
-    };
-    let rest_per = bands.saturating_sub(1);
+    let rest_per = sh_rest_stride(degree.min(3));
     let mut out = [0.0f32; 3];
     for c in 0..3 {
         let mut sh = [0.0f32; 16];
@@ -106,7 +133,7 @@ pub fn pack_f16_pair(a: f32, b: f32) -> u32 {
     (f32_to_f16_bits(a) as u32) | ((f32_to_f16_bits(b) as u32) << 16)
 }
 
-/// Pack up to 45 SH rest coeffs into 24 `u32` words (48 halfs; trailing zeros).
+/// Pack 45 SH rest coeffs (15-per-channel) into 24 `u32` words (48 halfs).
 pub fn pack_sh_rest_f16(sh_rest: &[f32]) -> [u32; 24] {
     let mut out = [0u32; 24];
     for (i, slot) in out.iter_mut().enumerate() {
@@ -184,11 +211,60 @@ mod tests {
     }
 
     #[test]
+    fn reindex_deg1_places_channels_at_stride_15() {
+        // PLY deg1: 9 floats = R0..2 | G0..2 | B0..2
+        let ply = [
+            1.0, 2.0, 3.0, // R
+            4.0, 5.0, 6.0, // G
+            7.0, 8.0, 9.0, // B
+        ];
+        let out = reindex_sh_rest_to_15(1, &ply);
+        assert_eq!(out[0], 1.0);
+        assert_eq!(out[1], 2.0);
+        assert_eq!(out[2], 3.0);
+        assert_eq!(out[15], 4.0);
+        assert_eq!(out[16], 5.0);
+        assert_eq!(out[17], 6.0);
+        assert_eq!(out[30], 7.0);
+        assert_eq!(out[31], 8.0);
+        assert_eq!(out[32], 9.0);
+        // Unused slots stay zero.
+        assert_eq!(out[3], 0.0);
+        assert_eq!(out[18], 0.0);
+        assert_eq!(out[33], 0.0);
+    }
+
+    #[test]
+    fn reindex_deg2_places_eight_per_channel() {
+        let mut ply = [0.0f32; 24];
+        for (i, v) in ply.iter_mut().enumerate() {
+            *v = (i + 1) as f32;
+        }
+        let out = reindex_sh_rest_to_15(2, &ply);
+        for k in 0..8 {
+            assert_eq!(out[k], ply[k]);
+            assert_eq!(out[15 + k], ply[8 + k]);
+            assert_eq!(out[30 + k], ply[16 + k]);
+        }
+        assert_eq!(out[8], 0.0);
+        assert_eq!(out[23], 0.0);
+        assert_eq!(out[38], 0.0);
+    }
+
+    #[test]
+    fn reindex_deg3_is_identity_45() {
+        let mut ply = [0.0f32; 45];
+        for (i, v) in ply.iter_mut().enumerate() {
+            *v = (i as f32) * 0.1;
+        }
+        let out = reindex_sh_rest_to_15(3, &ply);
+        assert_eq!(out, ply);
+    }
+
+    #[test]
     fn sh3_matches_reference_3dgs_math() {
-        // Hand-rolled coeffs; direction on +X.
         let f_dc = [0.1, -0.2, 0.05];
         let mut rest = [0.0f32; 45];
-        // Put energy in band-1 (indices 0,15,30 for R,G,B of sh[1]) and band-3.
         rest[0] = 0.3; // R sh[1]
         rest[15] = -0.1; // G sh[1]
         rest[30] = 0.2; // B sh[1]
@@ -200,7 +276,6 @@ mod tests {
             [v[0] / n, v[1] / n, v[2] / n]
         };
         let rgb = eval_sh_rgb(3, f_dc, &rest, dir);
-        // Independent channel evaluation matching Inria eval_sh.
         for c in 0..3 {
             let mut sh = [0.0f32; 16];
             sh[0] = f_dc[c];
@@ -214,9 +289,24 @@ mod tests {
                 rgb[c]
             );
         }
-        // Deg-1 term must change color vs SH0 for this dir / coeffs.
         let rgb0 = eval_sh_rgb(0, f_dc, &rest, dir);
         assert!((rgb[0] - rgb0[0]).abs() > 1e-3);
+    }
+
+    #[test]
+    fn eval_sh_deg1_uses_reindexed_layout() {
+        let f_dc = [0.0, 0.0, 0.0];
+        // PLY-native deg1 packing then reindex.
+        let ply = [0.5, 0.0, 0.0, -0.25, 0.0, 0.0, 0.1, 0.0, 0.0];
+        let rest = reindex_sh_rest_to_15(1, &ply);
+        let dir = [0.0, 1.0, 0.0]; // +Y → band-1 uses -C1*y*sh[1]
+        let rgb = eval_sh_rgb(1, f_dc, &rest, dir);
+        let expect_r = (SH_C0 * 0.0 - SH_C1 * 1.0 * 0.5 + 0.5).max(0.0);
+        let expect_g = (SH_C0 * 0.0 - SH_C1 * 1.0 * (-0.25) + 0.5).max(0.0);
+        let expect_b = (SH_C0 * 0.0 - SH_C1 * 1.0 * 0.1 + 0.5).max(0.0);
+        assert!((rgb[0] - expect_r).abs() < 1e-5);
+        assert!((rgb[1] - expect_g).abs() < 1e-5);
+        assert!((rgb[2] - expect_b).abs() < 1e-5);
     }
 
     #[test]

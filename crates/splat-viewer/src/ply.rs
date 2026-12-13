@@ -3,6 +3,7 @@
 //! Parses `x/y/z`, `scale_0..2`, `rot_0..3`, `opacity`, `f_dc_0..2`, and optional
 //! `f_rest_0..44` (degree-3). Missing rest → SH-0 fallback (live_preview / SPZ).
 
+use crate::sh::reindex_sh_rest_to_15;
 use crate::{Gaussian, SplatScene, ViewerError};
 use glam::Vec3;
 use std::fs::File;
@@ -307,10 +308,12 @@ struct RawVertex {
 
 fn gaussian_from_raw(raw: RawVertex) -> Gaussian {
     let opacity = (1.0 / (1.0 + (-raw.opacity_logit).exp())).clamp(0.0, 1.0);
+    // PLY rest uses degree stride (3/8/15); store fixed 15-per-channel for GPU.
+    let sh_rest = reindex_sh_rest_to_15(raw.sh_degree, &raw.sh_rest);
     Gaussian {
         position: Vec3::from_array(raw.position),
         f_dc: raw.f_dc,
-        sh_rest: raw.sh_rest,
+        sh_rest,
         sh_degree: raw.sh_degree,
         opacity,
         scale: Vec3::new(
@@ -548,6 +551,32 @@ mod tests {
         assert!((g.f_dc[0] - 0.1).abs() < 1e-5);
         assert!((g.sh_rest[0] - 0.0).abs() < 1e-5);
         assert!((g.sh_rest[44] - 0.44).abs() < 1e-5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_deg1_rest_reindexed_to_15() {
+        let dir = test_temp_dir("sh1");
+        let path = dir.join("sh1.ply");
+        let mut header = String::from(
+            "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nproperty float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n",
+        );
+        for i in 0..9 {
+            header.push_str(&format!("property float f_rest_{i}\n"));
+        }
+        header.push_str(
+            "property float opacity\nproperty float scale_0\nproperty float scale_1\nproperty float scale_2\nproperty float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\nend_header\n",
+        );
+        // R=1,2,3 G=4,5,6 B=7,8,9
+        let body = "0 0 0 0 0 0 1 2 3 4 5 6 7 8 9 0 -4 -4 -4 1 0 0 0\n";
+        let mut f = File::create(&path).unwrap();
+        write!(f, "{header}{body}").unwrap();
+        let g = load_ply(&path).unwrap().gaussians[0];
+        assert_eq!(g.sh_degree, 1);
+        assert!((g.sh_rest[0] - 1.0).abs() < 1e-5);
+        assert!((g.sh_rest[15] - 4.0).abs() < 1e-5);
+        assert!((g.sh_rest[30] - 7.0).abs() < 1e-5);
+        assert!((g.sh_rest[3]).abs() < 1e-5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

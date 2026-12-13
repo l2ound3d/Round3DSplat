@@ -7,7 +7,7 @@
 use glam::{Mat4, Vec3};
 use rayon::prelude::*;
 use splat_core::CropFilter;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 
@@ -130,6 +130,8 @@ pub fn parallel_radix_sort_pairs(items: &mut [(u32, u32)]) {
 #[derive(Clone)]
 pub struct SortRequest {
     pub generation: u64,
+    /// Scene upload epoch — reject results from a superseded scene.
+    pub scene_epoch: u64,
     pub view: Mat4,
     pub positions: Arc<Vec<[f32; 3]>>,
     pub kept: Arc<Vec<u32>>,
@@ -138,6 +140,7 @@ pub struct SortRequest {
 #[derive(Clone)]
 pub struct SortResult {
     pub generation: u64,
+    pub scene_epoch: u64,
     pub indices: Vec<u32>,
 }
 
@@ -147,27 +150,39 @@ pub struct AsyncDepthSorter {
     /// Latest completed result (may lag the camera by a frame).
     ready: Arc<Mutex<Option<SortResult>>>,
     next_generation: AtomicU64,
+    /// Set when a new result is published (app should `request_repaint`).
+    pub needs_repaint: Arc<AtomicBool>,
 }
 
 impl AsyncDepthSorter {
     pub fn spawn() -> Self {
         let (req_tx, req_rx) = mpsc::channel::<SortRequest>();
         let ready = Arc::new(Mutex::new(None));
+        let needs_repaint = Arc::new(AtomicBool::new(false));
         let ready_bg = Arc::clone(&ready);
+        let repaint_bg = Arc::clone(&needs_repaint);
         let _ = std::thread::Builder::new()
             .name("splat-depth-sort".into())
-            .spawn(move || sort_worker_loop(req_rx, ready_bg));
+            .spawn(move || sort_worker_loop(req_rx, ready_bg, repaint_bg));
         Self {
             req_tx,
             ready,
             next_generation: AtomicU64::new(1),
+            needs_repaint,
         }
     }
 
-    pub fn submit(&self, view: Mat4, positions: Arc<Vec<[f32; 3]>>, kept: Arc<Vec<u32>>) -> u64 {
+    pub fn submit(
+        &self,
+        scene_epoch: u64,
+        view: Mat4,
+        positions: Arc<Vec<[f32; 3]>>,
+        kept: Arc<Vec<u32>>,
+    ) -> u64 {
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let _ = self.req_tx.send(SortRequest {
             generation,
+            scene_epoch,
             view,
             positions,
             kept,
@@ -183,9 +198,17 @@ impl AsyncDepthSorter {
             _ => None,
         }
     }
+
+    pub fn take_needs_repaint(&self) -> bool {
+        self.needs_repaint.swap(false, Ordering::AcqRel)
+    }
 }
 
-fn sort_worker_loop(rx: Receiver<SortRequest>, ready: Arc<Mutex<Option<SortResult>>>) {
+fn sort_worker_loop(
+    rx: Receiver<SortRequest>,
+    ready: Arc<Mutex<Option<SortResult>>>,
+    needs_repaint: Arc<AtomicBool>,
+) {
     while let Ok(first) = rx.recv() {
         let mut latest = first;
         loop {
@@ -198,8 +221,10 @@ fn sort_worker_loop(rx: Receiver<SortRequest>, ready: Arc<Mutex<Option<SortResul
         let indices = sort_kept_indices_back_to_front(latest.view, &latest.positions, &latest.kept);
         *ready.lock().expect("sort ready") = Some(SortResult {
             generation: latest.generation,
+            scene_epoch: latest.scene_epoch,
             indices,
         });
+        needs_repaint.store(true, Ordering::Release);
     }
 }
 
