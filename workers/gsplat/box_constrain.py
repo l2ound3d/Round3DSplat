@@ -20,6 +20,12 @@ import numpy as np
 
 MIN_SEED_POINTS = 10
 
+# Match Rust ``splat_core::crop::EXTENT_MAX_SCALE_FRAC``.
+EXTENT_MAX_SCALE_FRAC = 0.08
+EXTENT_SIGMA_PAST_OBB = 3.0
+# Dilate seed / background prune box so sky can be absorbed outside the tight crop.
+SEED_DILATE_FACTOR = 3.0
+
 
 class BoxConstrainError(RuntimeError):
     """Raised when crop box filtering cannot proceed."""
@@ -56,6 +62,22 @@ class CropBox:
             float(r[1]),
             float(r[2]),
         ]
+
+    def min_extent(self) -> float:
+        return float(max(np.min(np.abs(self.size.astype(np.float64))), 1e-6))
+
+    def extent_max_scale(self) -> float:
+        """Linear scale ceiling: ``0.08 * min(sx,sy,sz)``."""
+        return float(EXTENT_MAX_SCALE_FRAC * self.min_extent())
+
+    def dilated(self, factor: float = SEED_DILATE_FACTOR) -> "CropBox":
+        """Uniformly scale full extents about the same center / rotation."""
+        f = float(factor)
+        return CropBox(
+            center=self.center.astype(np.float32).copy(),
+            size=(np.abs(self.size.astype(np.float32)) * f).astype(np.float32),
+            rotation_deg=self.rotation_deg.astype(np.float32).copy(),
+        )
 
 
 def rotation_matrix_ypr(yaw_deg: float, pitch_deg: float, roll_deg: float) -> np.ndarray:
@@ -255,24 +277,20 @@ def aabb_mask_from_corners(
     width: int,
     height: int,
 ) -> np.ndarray:
-    """Fill a boolean HxW mask from projected AABB corners.
+    """Fill a boolean HxW mask from projected AABB/OBB corners.
 
     - All corners behind the camera (look-away): all-False mask.
-    - Near-plane straddle (some in front, some behind): all-True mask so the
-      loss still covers the image when the box crosses the camera plane.
+    - Near-plane straddle: ROI from **in-front** corners only (never all-True —
+      a full-image True mask forced sky into the box loss and grew giant streaks).
     - Otherwise: axis-aligned ROI from in-front projected corners.
     """
     h, w = int(height), int(width)
     front = np.asarray(depths) > 1e-4
     n_front = int(np.count_nonzero(front))
-    n_behind = int(front.size - n_front)
     if n_front == 0:
         return np.zeros((h, w), dtype=bool)
-    if n_behind > 0:
-        # Box straddles the near plane — ROI from front corners alone is wrong.
-        return np.ones((h, w), dtype=bool)
     pts = np.asarray(corners_uv)[front]
-    if pts.shape[0] < 3:
+    if pts.shape[0] < 1:
         return np.zeros((h, w), dtype=bool)
     # Clip to a generous margin so partial visibility still yields a usable ROI.
     xs = np.clip(pts[:, 0], -w, 2 * w)
@@ -322,6 +340,41 @@ def build_obb_image_masks(
     return out
 
 
+def gaussian_passes_extent_crop(
+    xyz: np.ndarray,
+    crop: CropBox,
+    *,
+    scale_linear: np.ndarray | None = None,
+    max_scale: float | None = None,
+) -> bool:
+    """Keep Gaussian if inside ``crop`` and not a giant / 3σ-past floater."""
+    if not bool(point_in_obb(xyz, crop)[0]):
+        return False
+    limit = float(crop.extent_max_scale() if max_scale is None else max_scale)
+    if scale_linear is None:
+        return True
+    s = np.asarray(scale_linear, dtype=np.float64).reshape(-1)
+    m = float(np.max(s)) if s.size else 0.0
+    if m > limit:
+        return False
+    # 3σ past OBB (mean outside by more than 3*m) — redundant when inside, but
+    # guards callers that skip the contains check.
+    if m > 1e-12:
+        r = rotation_matrix_ypr(
+            float(crop.rotation_deg[0]),
+            float(crop.rotation_deg[1]),
+            float(crop.rotation_deg[2]),
+        )
+        d = np.asarray(xyz, dtype=np.float64).reshape(3) - crop.center.astype(np.float64)
+        local = d @ r
+        half = np.abs(crop.size.astype(np.float64)) * 0.5
+        excess = np.maximum(np.abs(local) - half, 0.0)
+        dist = float(np.linalg.norm(excess))
+        if dist > EXTENT_SIGMA_PAST_OBB * m:
+            return False
+    return True
+
+
 def filter_ply_positions_ascii_or_binary(
     src: Path,
     dst: Path,
@@ -329,16 +382,24 @@ def filter_ply_positions_ascii_or_binary(
     amax: np.ndarray | None = None,
     *,
     crop: CropBox | None = None,
+    max_scale: float | None = None,
+    reject_giant_scales: bool = True,
 ) -> tuple[int, int]:
-    """Filter a 3DGS PLY by XYZ, writing ``dst``. Returns ``(kept, total)``.
+    """Filter a 3DGS PLY by XYZ (+ optional extent max-scale), writing ``dst``.
 
-    Minimal ASCII/binary_little_endian vertex filter keyed on ``x,y,z`` properties.
-    Pass ``(amin, amax)`` or ``crop=CropBox``.
+    Returns ``(kept, total)``. Pass ``(amin, amax)`` or ``crop=CropBox``.
+    When ``scale_0..2`` (log) properties exist and ``reject_giant_scales``,
+    Gaussians with ``max(exp(scale)) > 0.08 * min_box_dim`` are dropped.
     """
     if crop is None:
         if amin is None or amax is None:
             raise TypeError("filter_ply_positions_ascii_or_binary requires amin/amax or crop=")
         crop = CropBox.from_aabb(amin, amax)
+    scale_limit = (
+        None
+        if not reject_giant_scales
+        else float(crop.extent_max_scale() if max_scale is None else max_scale)
+    )
     raw = Path(src).read_bytes()
     header_end = raw.find(b"end_header\n")
     if header_end < 0:
@@ -362,17 +423,31 @@ def filter_ply_positions_ascii_or_binary(
             parts = line.split()
             props.append((parts[1], parts[2]))
 
-    def prop_index(name: str) -> int:
+    def prop_index(name: str) -> int | None:
         for i, (_t, n) in enumerate(props):
             if n == name:
                 return i
-        raise BoxConstrainError(f"PLY missing property {name}")
+        return None
 
-    ix, iy, iz = prop_index("x"), prop_index("y"), prop_index("z")
+    def require_prop(name: str) -> int:
+        idx = prop_index(name)
+        if idx is None:
+            raise BoxConstrainError(f"PLY missing property {name}")
+        return idx
+
+    ix, iy, iz = require_prop("x"), require_prop("y"), require_prop("z")
+    is0, is1, is2 = prop_index("scale_0"), prop_index("scale_1"), prop_index("scale_2")
+    has_scales = None not in (is0, is1, is2) and scale_limit is not None
     body = raw[len(header_bytes) :]
 
     kept_records: list[bytes] = []
     total = n_vertex
+
+    def keep_xyz_scales(xyz: np.ndarray, scales_log: np.ndarray | None) -> bool:
+        if scales_log is None or scale_limit is None:
+            return bool(point_in_obb(xyz, crop)[0])
+        lin = np.exp(scales_log.astype(np.float64))
+        return gaussian_passes_extent_crop(xyz, crop, scale_linear=lin, max_scale=scale_limit)
 
     if fmt == "ascii":
         text = body.decode("utf-8", errors="replace")
@@ -386,7 +461,13 @@ def filter_ply_positions_ascii_or_binary(
                 [float(parts[ix]), float(parts[iy]), float(parts[iz])],
                 dtype=np.float32,
             )
-            if point_in_obb(xyz, crop)[0]:
+            scales_log = None
+            if has_scales:
+                scales_log = np.asarray(
+                    [float(parts[is0]), float(parts[is1]), float(parts[is2])],
+                    dtype=np.float32,
+                )
+            if keep_xyz_scales(xyz, scales_log):
                 kept_records.append((line + "\n").encode("utf-8"))
         new_header = []
         for line in lines:
@@ -439,7 +520,13 @@ def filter_ply_positions_ascii_or_binary(
             [read_f32(rec, ix), read_f32(rec, iy), read_f32(rec, iz)],
             dtype=np.float32,
         )
-        if point_in_obb(xyz, crop)[0]:
+        scales_log = None
+        if has_scales:
+            scales_log = np.asarray(
+                [read_f32(rec, is0), read_f32(rec, is1), read_f32(rec, is2)],
+                dtype=np.float32,
+            )
+        if keep_xyz_scales(xyz, scales_log):
             kept_records.append(rec)
 
     new_header = []
@@ -460,12 +547,18 @@ def apply_seed_filter(
     amax: np.ndarray | None = None,
     *,
     crop: CropBox | None = None,
+    dilate: float = SEED_DILATE_FACTOR,
 ) -> tuple[int, int]:
-    """Filter ``sparse/0/points3D.txt`` (or under ``sparse/``) by crop box."""
+    """Filter ``sparse/0/points3D.txt`` by a **dilated** crop box (sky seeds).
+
+    ``dilate=1`` keeps the tight box; default ``3`` expands full extents ~3× so
+    background Gaussians can absorb sky during train-in-box.
+    """
     if crop is None:
         if amin is None or amax is None:
             raise TypeError("apply_seed_filter requires amin/amax or crop=")
         crop = CropBox.from_aabb(amin, amax)
+    seed_crop = crop.dilated(dilate) if dilate and float(dilate) != 1.0 else crop
     data_dir = Path(data_dir)
     candidates = [
         data_dir / "sparse" / "0" / "points3D.txt",
@@ -474,7 +567,7 @@ def apply_seed_filter(
     path = next((p for p in candidates if p.is_file()), None)
     if path is None:
         raise BoxConstrainError(f"points3D.txt not found under {data_dir}/sparse")
-    return filter_points3d_txt(path, amin=np.zeros(3), crop=crop)
+    return filter_points3d_txt(path, amin=np.zeros(3), crop=seed_crop)
 
 
 def _link_or_copy_dir(src: Path, dst: Path) -> None:

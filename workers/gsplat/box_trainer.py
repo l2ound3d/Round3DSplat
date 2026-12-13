@@ -109,6 +109,46 @@ def prune_outside_obb(
     return n
 
 
+def clamp_inbox_scales(
+    splats: Any,
+    crop: CropBox,
+    *,
+    frac: float | None = None,
+) -> int:
+    """Clamp log-scales of Gaussians **inside** ``crop`` to ``log(frac * min_dim)``.
+
+    Prevents in-box streaks while leaving dilated background seeds free to absorb sky.
+    Returns how many Gaussians were clamped.
+    """
+    import math
+
+    from box_constrain import EXTENT_MAX_SCALE_FRAC, point_in_obb
+
+    means = splats.get("means")
+    scales = splats.get("scales")
+    # Allow unit tests without torch when Parameters are absent.
+    if means is None or scales is None:
+        return 0
+    import numpy as np
+    import torch
+
+    if means.numel() == 0:
+        return 0
+    limit_lin = float((frac if frac is not None else EXTENT_MAX_SCALE_FRAC) * crop.min_extent())
+    limit_log = math.log(max(limit_lin, 1e-8))
+    pts = means.detach().cpu().numpy()
+    inside = point_in_obb(pts, crop)
+    n = int(inside.sum())
+    if n == 0:
+        return 0
+    with torch.no_grad():
+        mask = torch.from_numpy(np.asarray(inside)).to(device=scales.device)
+        # scales are log-space in gsplat ParameterDict
+        changed = int(torch.count_nonzero(scales.data[mask] > limit_log).item())
+        scales.data[mask] = scales.data[mask].clamp(max=limit_log)
+    return changed
+
+
 def install_patches(
     st: ModuleType,
     amin: list[float] | None = None,
@@ -116,17 +156,20 @@ def install_patches(
     prune_every: int = 500,
     *,
     crop: CropBox | None = None,
+    apply_image_masks: bool = False,
+    seed_dilate: float = 3.0,
 ) -> Callable[[], None]:
-    """Patch ``Dataset.__getitem__`` + ``Runner.train`` on the loaded modules.
+    """Patch ``Runner.train`` (scale clamp + dilated prune). Optionally ROI masks.
+
+    Default **does not** inject 2D AABB masks — the old near-plane all-True mask
+    forced sky into the box loss and grew giant streaks. Background absorption
+    relies on dilated seeds + full-image photometric loss instead.
 
     Returns an uninstall callable for tests.
     """
     import numpy as np
 
-    from box_constrain import (  # noqa: WPS433 — same workers/gsplat dir
-        aabb_mask_from_corners,
-        project_points_cam,
-    )
+    from box_constrain import SEED_DILATE_FACTOR  # noqa: WPS433
 
     if crop is None:
         if amin is None or amax is None:
@@ -135,36 +178,41 @@ def install_patches(
             np.asarray(amin, dtype=np.float32),
             np.asarray(amax, dtype=np.float32),
         )
-    corners = crop.corners()
+    dilate = float(seed_dilate if seed_dilate is not None else SEED_DILATE_FACTOR)
+    prune_crop = crop.dilated(dilate) if dilate != 1.0 else crop
 
     from datasets.colmap import Dataset  # type: ignore
 
     _orig_getitem = Dataset.__getitem__
+    if apply_image_masks:
+        from box_constrain import aabb_mask_from_corners, project_points_cam
 
-    def _getitem(self, item):  # noqa: ANN001
-        import torch
+        corners = crop.corners()
 
-        data = _orig_getitem(self, item)
-        index = int(self.indices[item])
-        c2w = np.asarray(self.parser.camtoworlds[index], dtype=np.float64)
-        w2c = np.linalg.inv(c2w)
-        camera_id = self.parser.camera_ids[index]
-        k = np.asarray(self.parser.Ks_dict[camera_id], dtype=np.float64)
-        image = data["image"]
-        if hasattr(image, "shape"):
-            h, w = int(image.shape[0]), int(image.shape[1])
-        else:
-            h, w = 1, 1
-        uv, z = project_points_cam(corners, w2c, k)
-        aabb_mask = aabb_mask_from_corners(uv, z, w, h)
-        mask_t = torch.from_numpy(aabb_mask).bool()
-        if "mask" in data:
-            data["mask"] = data["mask"].bool() & mask_t
-        else:
-            data["mask"] = mask_t
-        return data
+        def _getitem(self, item):  # noqa: ANN001
+            import torch
 
-    Dataset.__getitem__ = _getitem  # type: ignore[method-assign]
+            data = _orig_getitem(self, item)
+            index = int(self.indices[item])
+            c2w = np.asarray(self.parser.camtoworlds[index], dtype=np.float64)
+            w2c = np.linalg.inv(c2w)
+            camera_id = self.parser.camera_ids[index]
+            k = np.asarray(self.parser.Ks_dict[camera_id], dtype=np.float64)
+            image = data["image"]
+            if hasattr(image, "shape"):
+                h, w = int(image.shape[0]), int(image.shape[1])
+            else:
+                h, w = 1, 1
+            uv, z = project_points_cam(corners, w2c, k)
+            aabb_mask = aabb_mask_from_corners(uv, z, w, h)
+            mask_t = torch.from_numpy(aabb_mask).bool()
+            if "mask" in data:
+                data["mask"] = data["mask"].bool() & mask_t
+            else:
+                data["mask"] = mask_t
+            return data
+
+        Dataset.__getitem__ = _getitem  # type: ignore[method-assign]
 
     _orig_train = st.Runner.train
 
@@ -173,8 +221,10 @@ def install_patches(
         orig_post = None
         strategy = cfg.strategy
 
-        def _prune_outside() -> None:
-            prune_outside_obb(self.splats, crop)
+        def _box_maintenance() -> None:
+            # Drop only far floaters (outside dilated box); clamp in-box giants.
+            prune_outside_obb(self.splats, prune_crop)
+            clamp_inbox_scales(self.splats, crop)
 
         if hasattr(strategy, "step_post_backward"):
             orig_post = strategy.step_post_backward
@@ -187,7 +237,7 @@ def install_patches(
                 except Exception:  # noqa: BLE001
                     step_i = 0
                 if prune_every > 0 and step_i > 0 and step_i % prune_every == 0:
-                    _prune_outside()
+                    _box_maintenance()
                 return ret
 
             strategy.step_post_backward = step_post_backward  # type: ignore[method-assign]
@@ -201,7 +251,8 @@ def install_patches(
     st.Runner.train = _train  # type: ignore[method-assign]
 
     def uninstall() -> None:
-        Dataset.__getitem__ = _orig_getitem  # type: ignore[method-assign]
+        if apply_image_masks:
+            Dataset.__getitem__ = _orig_getitem  # type: ignore[method-assign]
         st.Runner.train = _orig_train  # type: ignore[method-assign]
 
     return uninstall

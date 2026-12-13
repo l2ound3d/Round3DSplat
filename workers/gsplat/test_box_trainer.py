@@ -92,6 +92,44 @@ class BoxTrainerTests(unittest.TestCase):
         # Steps 500, 1000, 1500 → 3 prune calls (100 and 999 skipped).
         self.assertEqual(len(prune_calls), 3)
 
+    def test_clamp_inbox_scales_rejects_giants(self) -> None:
+        try:
+            import math
+
+            import numpy as np
+            import torch
+        except ImportError:  # pragma: no cover
+            self.skipTest("torch not installed")
+
+        from box_constrain import CropBox
+
+        means = torch.nn.Parameter(
+            torch.tensor(
+                [
+                    [0.0, 0.0, 0.0],
+                    [10.0, 0.0, 0.0],
+                ],
+                dtype=torch.float32,
+            )
+        )
+        # Box size 2 → limit log(0.16); start with linear scale 1.0 (log 0).
+        scales = torch.nn.Parameter(torch.zeros(2, 3, dtype=torch.float32))
+        splats = {
+            "means": means,
+            "scales": scales,
+            "opacities": torch.nn.Parameter(torch.zeros(2)),
+        }
+        crop = CropBox.from_aabb(
+            np.asarray([-1.0, -1.0, -1.0], dtype=np.float32),
+            np.asarray([1.0, 1.0, 1.0], dtype=np.float32),
+        )
+        n = self.bt.clamp_inbox_scales(splats, crop)
+        self.assertGreaterEqual(n, 1)
+        limit = math.log(0.08 * 2.0)
+        self.assertTrue(torch.all(scales.data[0] <= limit + 1e-5))
+        # Outside-box Gaussian left untouched.
+        self.assertTrue(torch.allclose(scales.data[1], torch.zeros(3)))
+
     def test_prune_outside_aabb_optimizer_state_ok(self) -> None:
         try:
             import torch
