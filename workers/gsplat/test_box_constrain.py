@@ -258,7 +258,7 @@ class BoxConstrainTests(unittest.TestCase):
         with d_safe_tempdir() as tmp:
             src = Path(tmp) / "in.ply"
             dst = Path(tmp) / "out.ply"
-            # Box size 2, inset 0.90 → export limit ≈ 0.02*1.80 ≈ 0.036;
+            # Box size 2, inset 0.92 → export limit ≈ 0.025*1.84 ≈ 0.046;
             # log(0.01) ok, log(1.0) giant.
             import math
 
@@ -440,33 +440,6 @@ class BoxConstrainTests(unittest.TestCase):
         ypr = self.box.ypr_degrees_from_rotation(r)
         r2 = self.box.rotation_matrix_ypr(float(ypr[0]), float(ypr[1]), float(ypr[2]))
         np.testing.assert_allclose(r2, r, atol=1e-5)
-
-    def test_export_floater_cull_drops_cool_edge_sheets(self) -> None:
-        """White/cool high-aspect edge Gaussians are stripped; warm cores stay."""
-        n = 64
-        xyz = np.zeros((n, 3), dtype=np.float64)
-        xyz[:, 0] = np.linspace(-1.0, 1.0, n)
-        scales = np.full((n, 3), 0.02, dtype=np.float64)
-        # Needle sheets at both X extremes (vertical curtains).
-        scales[0] = [0.01, 0.08, 0.01]
-        scales[-1] = [0.01, 0.09, 0.01]
-        opa = np.full(n, 0.08, dtype=np.float64)
-        dc = np.tile(np.asarray([[0.55, 0.35, 0.30]], dtype=np.float64), (n, 1))  # warm
-        dc[0] = [0.55, 0.55, 0.58]  # cool/white sheet
-        dc[-1] = [0.40, 0.42, 0.62]  # blue sheet
-        keep = self.box.export_floater_cull_mask(
-            xyz,
-            scales,
-            opa,
-            dc,
-            lateral_trim_pct=5.0,
-            top_floater_pct=5.0,
-            soft_opacity=0.01,
-            soft_max_scale=0.2,
-        )
-        self.assertFalse(bool(keep[0]))
-        self.assertFalse(bool(keep[-1]))
-        self.assertGreater(int(keep[8:-8].sum()), 40)
 
     def test_filter_ply_opacity_prune(self) -> None:
         with d_safe_tempdir() as tmp:

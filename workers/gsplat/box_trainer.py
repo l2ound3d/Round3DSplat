@@ -149,6 +149,59 @@ def clamp_inbox_scales(
     return changed
 
 
+def prune_inbox_extent_sheets(
+    splats: Any,
+    crop: CropBox,
+    *,
+    opacity_logit: float = -10.0,
+    extent_sigma: float = 3.0,
+    max_anisotropy: float = 10.0,
+    boundary_scale_margin: float = 3.0,
+    max_scale_frac: float | None = None,
+) -> int:
+    """Opacity-kill in-box sheet/curtain Gaussians that fail extent containment.
+
+    Complements ``clamp_inbox_scales``: giants get clamped; needles/sheets that
+    still hug faces get opacity-killed so densify+settle cannot revive them as
+    glowing wall curtains. Returns how many were pruned.
+    """
+    from box_constrain import (
+        EXTENT_MAX_SCALE_FRAC,
+        gaussians_pass_extent_crop_mask,
+    )
+
+    means = splats.get("means")
+    scales = splats.get("scales")
+    opacities = splats.get("opacities")
+    if means is None or scales is None or opacities is None or means.numel() == 0:
+        return 0
+    import numpy as np
+    import torch
+
+    pts = means.detach().cpu().numpy()
+    scales_lin = np.exp(scales.detach().cpu().numpy().astype(np.float64))
+    frac = EXTENT_MAX_SCALE_FRAC if max_scale_frac is None else float(max_scale_frac)
+    limit = float(frac * crop.min_extent())
+    ok = gaussians_pass_extent_crop_mask(
+        pts.astype(np.float32),
+        crop,
+        scales_linear=scales_lin.astype(np.float32),
+        max_scale=limit,
+        extent_sigma=float(extent_sigma),
+        max_anisotropy=float(max_anisotropy),
+        boundary_scale_margin=float(boundary_scale_margin),
+        boundary_face_margin=0.0,
+    )
+    kill = ~ok
+    n = int(kill.sum())
+    if n == 0:
+        return 0
+    with torch.no_grad():
+        mask = torch.from_numpy(np.asarray(kill)).to(device=opacities.device)
+        opacities.data[mask] = opacity_logit
+    return n
+
+
 def install_patches(
     st: ModuleType,
     amin: list[float] | None = None,
@@ -158,17 +211,18 @@ def install_patches(
     crop: CropBox | None = None,
     apply_image_masks: bool = False,
     seed_dilate: float = 3.0,
-    clamp_scales: bool = False,
+    clamp_scales: bool = True,
+    prune_sheets: bool = True,
 ) -> Callable[[], None]:
-    """Patch ``Runner.train`` (dilated opacity prune). Optionally ROI masks.
+    """Patch ``Runner.train`` (dilated opacity prune + in-box sheet control).
 
     Default **does not** inject 2D AABB masks — the old near-plane all-True mask
     forced sky into the box loss and grew giant streaks. Background absorption
     relies on dilated seeds + full-image photometric loss instead.
 
-    Scale clamps stay **off** by default — mutating log-scales every N steps
-    fights Adam and hurt in-box sharpness. Isolation comes from dilated prune +
-    tight export filter (world-frame after unnormalize).
+    Scale clamps + extent sheet opacity-kills stay **on** by default so in-box
+    white-wall curtains cannot grow during densify; ``refine_stop_iter`` settle
+    then locks a sharper fountain body. Export stays extent-aware (no color cull).
 
     Returns an uninstall callable for tests.
     """
@@ -227,11 +281,13 @@ def install_patches(
         strategy = cfg.strategy
 
         def _box_maintenance() -> None:
-            # Opacity-kill far floaters outside the dilated box. No Adam-fighting
-            # scale clamps — export does the tight in-box cut.
+            # Far floaters outside the dilated box.
             prune_outside_obb(self.splats, prune_crop)
+            # In-box: clamp giants, opacity-kill residual face sheets/needles.
             if clamp_scales:
                 clamp_inbox_scales(self.splats, crop)
+            if prune_sheets:
+                prune_inbox_extent_sheets(self.splats, crop)
 
         if hasattr(strategy, "step_post_backward"):
             orig_post = strategy.step_post_backward
@@ -252,9 +308,11 @@ def install_patches(
         try:
             return _orig_train(self, *args, **kwargs)
         finally:
-            # Isolation comes from dilated mid-train prune + tight world-frame
-            # export filter (worker). No final tight prune here — it was dead
-            # weight once export already strips 2σ extent past the OBB.
+            # Final maintenance after settle so export sees clamped/sheet-pruned state.
+            try:
+                _box_maintenance()
+            except Exception:  # noqa: BLE001
+                pass
             if orig_post is not None:
                 strategy.step_post_backward = orig_post  # type: ignore[method-assign]
 
@@ -496,6 +554,15 @@ def main(argv: list[str] | None = None) -> int:
     st = load_simple_trainer(trainer_path)
     crop = _parse_obb_env()
     prune_every = int(os.environ.get("ROUND3DSPLAT_BOX_PRUNE_EVERY", "500") or "500")
+
+    def _env_flag(name: str, default: bool) -> bool:
+        raw = (os.environ.get(name) or "").strip().lower()
+        if not raw:
+            return default
+        return raw not in ("0", "false", "no", "off")
+
+    clamp_scales = _env_flag("ROUND3DSPLAT_BOX_CLAMP_SCALES", True)
+    prune_sheets = _env_flag("ROUND3DSPLAT_BOX_PRUNE_SHEETS", True)
     uninstallers: list[Callable[[], None]] = []
     uninstallers.append(install_train_speed_patches(st))
     # Install live-preview first (inner train wrap) so crop's outer wrap can
@@ -505,7 +572,15 @@ def main(argv: list[str] | None = None) -> int:
     if preview_path and preview_on not in ("0", "false", "no", "off"):
         uninstallers.append(install_live_preview_patches(st, Path(preview_path)))
     if crop is not None:
-        uninstallers.append(install_patches(st, prune_every=prune_every, crop=crop))
+        uninstallers.append(
+            install_patches(
+                st,
+                prune_every=prune_every,
+                crop=crop,
+                clamp_scales=clamp_scales,
+                prune_sheets=prune_sheets,
+            )
+        )
     try:
         invoke_simple_trainer_cli(st, argv)
     finally:

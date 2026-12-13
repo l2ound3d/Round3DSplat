@@ -25,29 +25,23 @@ EXTENT_MAX_SCALE_FRAC = 0.08
 # Mid-train floater guard (means that sit outside by >3σ·scale).
 EXTENT_SIGMA_PAST_OBB = 3.0
 # Isolated export: strip Gaussians whose k·σ ellipsoid extends past the OBB.
-# 2σ still left glowing vertical edge curtains on Fountain-P11; 2.5–3σ + edge cull.
-EXPORT_EXTENT_SIGMA = 2.5
+# Prefer train-time scale clamp + sheet prune; export stays extent-aware only
+# (no color / lateral subject culls — those hollowed the fountain).
+EXPORT_EXTENT_SIGMA = 3.0
 # Export-only max linear scale vs (inset) OBB.
-EXPORT_EXTENT_MAX_SCALE_FRAC = 0.02
+EXPORT_EXTENT_MAX_SCALE_FRAC = 0.025
 # Reject needle/sheet anisotropies that paint white-wall curtains.
-EXPORT_MAX_ANISOTROPY = 6.5
-# Mild shrink — deep 0.60 inset hollowed the fountain into pink fog.
-EXPORT_CROP_INSET = 0.90
+EXPORT_MAX_ANISOTROPY = 8.0
+# Mild shrink — keep subject body; deep 0.60 inset hollowed into pink fog.
+EXPORT_CROP_INSET = 0.92
 # Reject if distance-to-face < margin * max_scale (boundary scale cull).
-EXPORT_BOUNDARY_SCALE_MARGIN = 5.0
+EXPORT_BOUNDARY_SCALE_MARGIN = 4.0
 # Absolute face keep-out (world units) for wall-hugging sheets.
-EXPORT_BOUNDARY_FACE_MARGIN = 0.08
+EXPORT_BOUNDARY_FACE_MARGIN = 0.05
 # Dilate seed / background prune box so sky can be absorbed outside the tight crop.
 SEED_DILATE_FACTOR = 3.0
-# Opacity floor — drops near-transparent pink haze floaters.
-DEFAULT_EXPORT_MIN_OPACITY = 0.03
-# After geometric keep: drop outer X percentiles (white side-wall curtains).
-EXPORT_LATERAL_TRIM_PCT = 9.0
-# Drop cool/soft floaters in the top Y percentile band.
-EXPORT_TOP_FLOATER_PCT = 13.0
-# Soft volumetric haze: low opacity + large scale.
-EXPORT_SOFT_OPACITY = 0.035
-EXPORT_SOFT_MAX_SCALE = 0.04
+# Opacity floor — mild translucent floater cut (not a subject strip).
+DEFAULT_EXPORT_MIN_OPACITY = 0.02
 
 
 class BoxConstrainError(RuntimeError):
@@ -482,108 +476,6 @@ def gaussians_pass_extent_crop_mask(
     return inside & ok_scale & ok_aniso & ok_extent & ok_boundary & ok_face
 
 
-def export_floater_cull_mask(
-    xyz: np.ndarray,
-    scales_linear: np.ndarray,
-    opacity: np.ndarray,
-    dc_rgb: np.ndarray | None = None,
-    *,
-    lateral_trim_pct: float | None = None,
-    top_floater_pct: float | None = None,
-    soft_opacity: float | None = None,
-    soft_max_scale: float | None = None,
-) -> np.ndarray:
-    """Post-extent cull for glowing edge curtains + soft volumetric haze.
-
-    Operates on an already geometrically-kept set (``keep`` length N). Returns
-    a bool mask of the same length. When ``dc_rgb`` (decoded 0.5+C0·f_dc) is
-    provided, white/cool sheet floaters are stripped — these are the adjacent
-    white-wall vertical curtains that survive pure OBB inset.
-    """
-    pts = np.asarray(xyz, dtype=np.float64).reshape(-1, 3)
-    n = pts.shape[0]
-    if n == 0:
-        return np.zeros(0, dtype=bool)
-    keep = np.ones(n, dtype=bool)
-    scales = np.abs(np.asarray(scales_linear, dtype=np.float64).reshape(n, -1)[:, :3])
-    opa = np.asarray(opacity, dtype=np.float64).reshape(n)
-    max_s = scales.max(axis=1)
-    min_s = scales.min(axis=1)
-    aspect = max_s / np.maximum(min_s, 1e-12)
-    s0, s1, s2 = scales[:, 0], scales[:, 1], scales[:, 2]
-    vert = (s1 > 1.5 * np.maximum(s0, s2)) & (s1 > 0.025)
-
-    lat = EXPORT_LATERAL_TRIM_PCT if lateral_trim_pct is None else float(lateral_trim_pct)
-    top = EXPORT_TOP_FLOATER_PCT if top_floater_pct is None else float(top_floater_pct)
-    soft_opa = EXPORT_SOFT_OPACITY if soft_opacity is None else float(soft_opacity)
-    soft_s = EXPORT_SOFT_MAX_SCALE if soft_max_scale is None else float(soft_max_scale)
-
-    x = pts[:, 0]
-    y = pts[:, 1]
-    if lat > 0.0 and lat < 50.0 and n >= 32:
-        xlo, xhi = np.percentile(x, [lat, 100.0 - lat])
-        keep &= (x >= xlo) & (x <= xhi)
-
-    whiteish = cool = warm = None
-    if dc_rgb is not None:
-        rgb = np.asarray(dc_rgb, dtype=np.float64).reshape(n, 3)
-        r, g, b = rgb[:, 0], rgb[:, 1], rgb[:, 2]
-        lum = (r + g + b) / 3.0
-        whiteish = (lum > 0.45) & (np.abs(r - g) < 0.08) & (np.abs(g - b) < 0.08) & (
-            np.abs(r - b) < 0.08
-        )
-        cool = (b > r + 0.05) & (b > g + 0.02)
-        warm = (r > b + 0.04) & (r > g + 0.01)
-        # Global white/cool sheets (adjacent white walls → vertical curtains).
-        curtain = (whiteish | cool) & ~warm & (
-            (aspect > 2.8) | vert | (max_s > 0.032) | (lum > 0.58) | (opa < 0.08)
-        )
-        keep &= ~curtain
-        # Soft warm fill in front of marble (pink haze) — large + translucent.
-        keep &= ~((warm) & (opa < 0.045) & (max_s > 0.038) & (aspect > 2.2))
-
-    if top > 0.0 and top < 50.0 and int(keep.sum()) >= 32:
-        yto = float(np.percentile(y[keep], 100.0 - top))
-        top_band = y > yto
-        if whiteish is not None and cool is not None:
-            keep &= ~(
-                top_band
-                & (
-                    whiteish
-                    | cool
-                    | (opa < 0.06)
-                    | (aspect > 3.0)
-                    | (max_s > 0.03)
-                    | (lum > 0.48)
-                )
-            )
-        else:
-            keep &= ~(top_band & ((opa < 0.06) | (aspect > 3.0) | (max_s > 0.03)))
-
-    if int(keep.sum()) >= 32:
-        xr = np.percentile(x[keep], [max(lat + 4.0, 14.0), min(100.0 - (lat + 4.0), 86.0)])
-        edge = (x < xr[0]) | (x > xr[1])
-        if whiteish is not None and cool is not None and warm is not None:
-            keep &= ~(
-                edge
-                & (
-                    whiteish
-                    | cool
-                    | (~warm)
-                    | (aspect > 2.5)
-                    | (max_s > 0.028)
-                    | (opa < 0.055)
-                    | vert
-                )
-            )
-        else:
-            keep &= ~(edge & ((aspect > 2.5) | (max_s > 0.028) | (opa < 0.055) | vert))
-
-    if soft_opa > 0.0 and soft_s > 0.0:
-        keep &= ~((opa < soft_opa) & (max_s > soft_s))
-    return keep
-
-
 def filter_ply_positions_ascii_or_binary(
     src: Path,
     dst: Path,
@@ -613,9 +505,6 @@ def filter_ply_positions_ascii_or_binary(
     ``EXPORT_BOUNDARY_FACE_MARGIN`` keep-out strips wall-hugging curtains.
     When ``min_opacity`` is set and an ``opacity`` (logit) property exists,
     Gaussians with ``sigmoid(opacity) < min_opacity`` are dropped.
-    After the geometric keep, a floater pass trims lateral X percentiles,
-    top cool/soft bands, white/cool sheet curtains (when ``f_dc_*`` exist),
-    and soft large-scale haze.
     Pass ``crop=None`` with no amin/amax to opacity-prune only (full scene).
 
     ``None`` kwargs resolve to the current module export constants at call time
@@ -809,44 +698,6 @@ def filter_ply_positions_ascii_or_binary(
                 )
             else:
                 keep &= point_in_obb(xyz, crop_filter)
-                scales_lin = None
-            # Floater / curtain post-pass on geometrically kept rows.
-            if keep.any() and scales_lin is not None:
-                opa_all = (
-                    1.0
-                    / (1.0 + np.exp(-mat[:, offsets[iop] // 4].astype(np.float64)))
-                    if iop is not None and props[iop][0] in ("float", "float32")
-                    else np.ones(n_vertex, dtype=np.float64)
-                )
-                dc_rgb = None
-                idc0, idc1, idc2 = (
-                    prop_index("f_dc_0"),
-                    prop_index("f_dc_1"),
-                    prop_index("f_dc_2"),
-                )
-                if (
-                    None not in (idc0, idc1, idc2)
-                    and all(props[i][0] in ("float", "float32") for i in (idc0, idc1, idc2))
-                ):
-                    c0 = 0.28209479177387814
-                    dc_rgb = np.stack(
-                        [
-                            0.5 + c0 * mat[:, offsets[idc0] // 4],
-                            0.5 + c0 * mat[:, offsets[idc1] // 4],
-                            0.5 + c0 * mat[:, offsets[idc2] // 4],
-                        ],
-                        axis=1,
-                    )
-                sub = np.nonzero(keep)[0]
-                sub_keep = export_floater_cull_mask(
-                    xyz[sub],
-                    scales_lin[sub],
-                    opa_all[sub],
-                    None if dc_rgb is None else dc_rgb[sub],
-                )
-                keep_out = np.zeros(n_vertex, dtype=bool)
-                keep_out[sub[sub_keep]] = True
-                keep = keep_out
         kept_idx = np.nonzero(keep)[0]
         kept_records = [body[i * stride : (i + 1) * stride] for i in kept_idx]
     else:
