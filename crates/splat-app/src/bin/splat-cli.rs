@@ -162,6 +162,7 @@ fn main() -> anyhow::Result<()> {
                 crop_aabb,
                 crop_obb,
                 job_id: None,
+                live_preview: true,
             };
             let mut supervisor = JobSupervisor::new();
             let result = run_pipeline(&args, &mut supervisor, None)?;

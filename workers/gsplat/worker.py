@@ -257,10 +257,27 @@ end_header
 
 
 def dry_run_train(config: dict[str, Any], job_dir: Path) -> Path:
+    from live_preview import (
+        cleanup_live_preview,
+        live_preview_enabled,
+        resolve_live_preview_path,
+        should_write_preview,
+        write_placeholder_live_preview,
+        emit_preview_ready,
+    )
+
     settings = config.get("settings") or {}
     max_steps = int(settings.get("max_steps") or 30_000)
     result = Path(config["result_ply"])
-    steps = [0, max(1, max_steps // 4), max(1, max_steps // 2), max_steps]
+    preview_on = live_preview_enabled(config)
+    preview_path = resolve_live_preview_path(job_dir) if preview_on else None
+    last_step: int | None = None
+    last_wall: float | None = None
+    # Include an early step in the first-snap window so dry-run exercises preview_ready.
+    early = min(420, max(1, max_steps // 8))
+    steps = sorted(
+        {0, early, max(1, max_steps // 4), max(1, max_steps // 2), max_steps}
+    )
     for i, step in enumerate(steps):
         emit_progress(
             fraction=step / max_steps,
@@ -275,7 +292,16 @@ def dry_run_train(config: dict[str, Any], job_dir: Path) -> Path:
             json.dumps({"iter": step, "max_iter": max_steps, "dry_run": True}),
             encoding="utf-8",
         )
+        if preview_path is not None and should_write_preview(
+            step, last_step=last_step, last_wall=last_wall, now=time.time()
+        ):
+            write_placeholder_live_preview(preview_path, note="dry-run live preview")
+            emit_preview_ready(preview_path, iter_=step)
+            last_step = step
+            last_wall = time.time()
     write_placeholder_ply(result, note="no GPU")
+    if preview_path is not None:
+        cleanup_live_preview(preview_path)
     return result
 
 
@@ -678,22 +704,25 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
         ensure_downsampled_images(data_dir, data_factor)
 
     # Box-constrained path: run our wrapper (masks + periodic prune) instead of
-    # mutating the upstream simple_trainer checkout.
-    if crop_box is not None:
+    # mutating the upstream simple_trainer checkout. Live preview also needs the
+    # wrapper so SH-0 snapshots can hook Runner.train without patching upstream.
+    live_preview = bool(config.get("live_preview", True))
+    if crop_box is not None or live_preview:
         script = _box_trainer_script()
         os.environ["GSPLAT_SIMPLE_TRAINER"] = str(upstream)
-        os.environ["ROUND3DSPLAT_CROP_OBB"] = ",".join(
-            str(x) for x in crop_box.to_flat9()
-        )
-        # Keep AABB env for zero-rotation boxes (older tooling / logs).
-        aligned = crop_box.rotation_deg
-        if float(max(abs(float(x)) for x in aligned)) < 1e-6:
-            half = crop_box.size * 0.5
-            amin = (crop_box.center - half).tolist()
-            amax = (crop_box.center + half).tolist()
-            os.environ["ROUND3DSPLAT_CROP_AABB"] = ",".join(
-                str(x) for x in [*amin, *amax]
+        if crop_box is not None:
+            os.environ["ROUND3DSPLAT_CROP_OBB"] = ",".join(
+                str(x) for x in crop_box.to_flat9()
             )
+            # Keep AABB env for zero-rotation boxes (older tooling / logs).
+            aligned = crop_box.rotation_deg
+            if float(max(abs(float(x)) for x in aligned)) < 1e-6:
+                half = crop_box.size * 0.5
+                amin = (crop_box.center - half).tolist()
+                amax = (crop_box.center + half).tolist()
+                os.environ["ROUND3DSPLAT_CROP_AABB"] = ",".join(
+                    str(x) for x in [*amin, *amax]
+                )
     else:
         script = upstream
 
@@ -755,11 +784,13 @@ def configure_train_env(env: dict[str, str] | None = None) -> dict[str, str]:
     return out
 
 
-def real_train(config: dict[str, Any]) -> Path:
+def real_train(config: dict[str, Any], job_dir: Path | None = None) -> Path:
     """Invoke gsplat training when GPU is allowed.
 
     Imports torch/gsplat only when called so dry-run works without CUDA.
     """
+    from live_preview import cleanup_live_preview, live_preview_enabled, resolve_live_preview_path
+
     settings = config.get("settings") or {}
     output_dir = Path(config["output_dir"]).expanduser().resolve()
     result_ply = Path(config["result_ply"]).expanduser().resolve()
@@ -771,6 +802,17 @@ def real_train(config: dict[str, Any]) -> Path:
         "result_ply": str(result_ply),
     }
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    preview_on = live_preview_enabled(config)
+    preview_path = None
+    if preview_on:
+        if job_dir is not None:
+            preview_path = resolve_live_preview_path(job_dir)
+        else:
+            preview_path = Path(
+                (os.environ.get("ROUND3DSPLAT_LIVE_PREVIEW_PATH") or "").strip()
+                or (output_dir.parent / "live_preview.ply")
+            ).resolve()
 
     emit_progress(message="Checking GPU runtime…")
     try:
@@ -796,64 +838,85 @@ def real_train(config: dict[str, Any]) -> Path:
     )
 
     env = configure_train_env(os.environ.copy())
+    if preview_path is not None:
+        env["ROUND3DSPLAT_LIVE_PREVIEW"] = "1"
+        env["ROUND3DSPLAT_LIVE_PREVIEW_PATH"] = str(preview_path)
+    else:
+        env["ROUND3DSPLAT_LIVE_PREVIEW"] = "0"
+        env.pop("ROUND3DSPLAT_LIVE_PREVIEW_PATH", None)
     # simple_trainer imports `datasets.*` relative to the examples/ directory.
     # When argv[0] is box_trainer, cwd stays examples/; box_trainer is resolved by path.
     examples_dir = trainer.parent.resolve()
     train_start = time.time()
-    proc = _popen_trainer(argv, cwd=str(examples_dir), env=env)
-    assert proc.stdout is not None
-    for chunk in iter_cr_lf_chunks(proc.stdout):
-        sys.stderr.write(chunk)
-        if not chunk.endswith("\n"):
-            sys.stderr.write("\n")
-        parsed = parse_simple_trainer_progress(chunk, max_iter=max_steps)
-        if not parsed:
-            continue
-        emit_progress(
-            fraction=parsed.get("fraction"),
-            iter_=parsed.get("iter"),
-            max_iter=parsed.get("max_iter"),
-            loss=parsed.get("loss"),
-            psnr=parsed.get("psnr"),
-            message=parsed.get("message"),
+    try:
+        proc = _popen_trainer(argv, cwd=str(examples_dir), env=env)
+        assert proc.stdout is not None
+        for chunk in iter_cr_lf_chunks(proc.stdout):
+            sys.stderr.write(chunk)
+            if not chunk.endswith("\n"):
+                sys.stderr.write("\n")
+            # Re-emit preview_ready JSONL lines from the trainer wrapper.
+            for line in chunk.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("{") and '"preview_ready"' in stripped:
+                    try:
+                        payload = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        payload = None
+                    if isinstance(payload, dict) and payload.get("type") == "preview_ready":
+                        emit(payload)
+                        continue
+            parsed = parse_simple_trainer_progress(chunk, max_iter=max_steps)
+            if not parsed:
+                continue
+            emit_progress(
+                fraction=parsed.get("fraction"),
+                iter_=parsed.get("iter"),
+                max_iter=parsed.get("max_iter"),
+                loss=parsed.get("loss"),
+                psnr=parsed.get("psnr"),
+                message=parsed.get("message"),
+            )
+        code = proc.wait()
+        src = select_train_ply(
+            output_dir,
+            max_steps=max_steps,
+            train_start=train_start,
+            exit_code=code,
         )
-    code = proc.wait()
-    src = select_train_ply(
-        output_dir,
-        max_steps=max_steps,
-        train_start=train_start,
-        exit_code=code,
-    )
-    if code != 0:
-        emit(
-            {
-                "type": "log",
-                "level": "warning",
-                "message": (
-                    f"simple_trainer exited {code}; accepting final-step PLY "
-                    f"{src.name} written during this run"
-                ),
-            }
-        )
-    result_ply.parent.mkdir(parents=True, exist_ok=True)
-    from box_constrain import filter_ply_positions_ascii_or_binary, parse_crop_box
+        if code != 0:
+            emit(
+                {
+                    "type": "log",
+                    "level": "warning",
+                    "message": (
+                        f"simple_trainer exited {code}; accepting final-step PLY "
+                        f"{src.name} written during this run"
+                    ),
+                }
+            )
+        result_ply.parent.mkdir(parents=True, exist_ok=True)
+        from box_constrain import filter_ply_positions_ascii_or_binary, parse_crop_box
 
-    crop = parse_crop_box(config)
-    if crop is not None:
-        kept, total = filter_ply_positions_ascii_or_binary(src, result_ply, crop=crop)
-        emit(
-            {
-                "type": "log",
-                "level": "info",
-                "message": f"crop OBB final PLY kept {kept}/{total}",
-            }
-        )
-        if kept == 0:
-            raise RuntimeError("crop OBB final PLY filter kept 0 Gaussians")
-    else:
-        result_ply.write_bytes(src.read_bytes())
-    emit_progress(fraction=1.0, iter_=max_steps, max_iter=max_steps, message="export ply")
-    return result_ply
+        crop = parse_crop_box(config)
+        if crop is not None:
+            kept, total = filter_ply_positions_ascii_or_binary(src, result_ply, crop=crop)
+            emit(
+                {
+                    "type": "log",
+                    "level": "info",
+                    "message": f"crop OBB final PLY kept {kept}/{total}",
+                }
+            )
+            if kept == 0:
+                raise RuntimeError("crop OBB final PLY filter kept 0 Gaussians")
+        else:
+            result_ply.write_bytes(src.read_bytes())
+        emit_progress(fraction=1.0, iter_=max_steps, max_iter=max_steps, message="export ply")
+        return result_ply
+    finally:
+        if preview_path is not None:
+            cleanup_live_preview(preview_path)
 
 
 def load_config(path: Path) -> dict[str, Any]:
@@ -889,11 +952,17 @@ def main(argv: list[str] | None = None) -> int:
             ply = dry_run_train(config, job_dir)
             emit_done(True, outputs=[str(ply)], message="dry-run complete")
             return 0
-        ply = real_train(config)
+        ply = real_train(config, job_dir=job_dir)
         emit_done(True, outputs=[str(ply)], message="train complete")
         return 0
     except Exception as exc:  # noqa: BLE001 — surface to supervisor
         traceback.print_exc(file=sys.stderr)
+        try:
+            from live_preview import cleanup_live_preview, resolve_live_preview_path
+
+            cleanup_live_preview(resolve_live_preview_path(job_dir))
+        except Exception:  # noqa: BLE001
+            pass
         emit_error(str(exc), retriable=False)
         emit_done(False, message=str(exc))
         return 1

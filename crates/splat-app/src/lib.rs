@@ -13,7 +13,7 @@ use anyhow::Context;
 use splat_core::{discover_gsplat_worker_dir, resolve_python, Aabb, Obb, RuntimePaths};
 use splat_jobs::{
     run_mvp_pipeline_with_cancel, CancelToken, JobSupervisor, PipelineRequest, PipelineResult,
-    WorkerProgress,
+    WorkerPreviewReady, WorkerProgress,
 };
 use splat_media::FramePolicy;
 use splat_sfm::{ColmapPlan, MapperMode};
@@ -43,6 +43,8 @@ pub struct PipelineCliArgs {
     pub crop_obb: Option<Obb>,
     /// Shared with GUI `JobSupervisor` so status / job.log use the same folder.
     pub job_id: Option<splat_jobs::JobId>,
+    /// Mid-train live viewport preview (default on).
+    pub live_preview: bool,
 }
 
 impl PipelineCliArgs {
@@ -64,6 +66,7 @@ impl PipelineCliArgs {
             crop_aabb: self.crop_aabb,
             crop_obb: self.crop_obb,
             job_id: self.job_id.clone(),
+            live_preview: self.live_preview,
         }
     }
 }
@@ -97,6 +100,8 @@ pub fn run_pipeline(
 pub enum UiPipelineMsg {
     Status(String),
     Progress(WorkerProgress),
+    /// Mid-train SH-0 PLY ready for camera-preserving hot-swap.
+    PreviewReady(WorkerPreviewReady),
     Finished(Result<PipelineUiResult, String>),
 }
 
@@ -128,11 +133,16 @@ pub fn spawn_pipeline_thread(
         let on_progress = move |p: WorkerProgress| {
             let _ = progress_tx.send(UiPipelineMsg::Progress(p));
         };
+        let preview_tx = tx.clone();
+        let on_preview_ready = move |p: WorkerPreviewReady| {
+            let _ = preview_tx.send(UiPipelineMsg::PreviewReady(p));
+        };
         let result = run_mvp_pipeline_with_cancel_and_progress(
             &mut supervisor,
             &args,
             Some(&cancel),
             Some(&on_progress),
+            Some(&on_preview_ready),
         );
         let msg = match result {
             Ok(r) => {
@@ -228,11 +238,19 @@ fn run_mvp_pipeline_with_cancel_and_progress(
     args: &PipelineCliArgs,
     cancel: Option<&CancelToken>,
     on_progress: Option<&dyn Fn(WorkerProgress)>,
+    on_preview_ready: Option<&dyn Fn(WorkerPreviewReady)>,
 ) -> anyhow::Result<PipelineResult> {
     let paths = resolve_runtime_paths(args.dry_run, args.python.as_deref())?;
     let req = args.to_request();
-    splat_jobs::run_mvp_pipeline_with_hooks(supervisor, &paths, &req, cancel, on_progress)
-        .map_err(Into::into)
+    splat_jobs::run_mvp_pipeline_with_event_hooks(
+        supervisor,
+        &paths,
+        &req,
+        cancel,
+        on_progress,
+        on_preview_ready,
+    )
+    .map_err(Into::into)
 }
 
 /// Parse `--crop-aabb minx,miny,minz,maxx,maxy,maxz`.

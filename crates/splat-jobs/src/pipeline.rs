@@ -1,8 +1,8 @@
 //! MVP pipeline: ingest → COLMAP → gsplat worker → PLY.
 
 use crate::protocol::{
-    parse_event_line, ParsedLine, WorkerDone, WorkerEvent, WorkerHello, WorkerProgress,
-    PROTOCOL_VERSION,
+    parse_event_line, ParsedLine, WorkerDone, WorkerEvent, WorkerHello, WorkerPreviewReady,
+    WorkerProgress, PROTOCOL_VERSION,
 };
 use crate::{JobId, JobKind, JobState, JobStatus, JobSupervisor};
 use serde::Serialize;
@@ -53,6 +53,8 @@ pub struct PipelineRequest {
     pub crop_obb: Option<Obb>,
     /// When set, reuse this id for the job record + `jobs/<id>/` (GUI/MCP unify).
     pub job_id: Option<JobId>,
+    /// Mid-train SH-0 `live_preview.ply` snapshots (Inspector toggle; default on).
+    pub live_preview: bool,
 }
 
 impl PipelineRequest {
@@ -137,6 +139,24 @@ pub enum PipelineError {
     Cancelled,
 }
 
+/// Filename for mid-train SH-0 viewport snapshots under the job directory.
+pub const LIVE_PREVIEW_PLY: &str = "live_preview.ply";
+
+/// Absolute path of the live preview PLY for a job directory.
+pub fn live_preview_ply_path(job_dir: &Path) -> PathBuf {
+    job_dir.join(LIVE_PREVIEW_PLY)
+}
+
+/// Delete `live_preview.ply` if present (complete / cancel cleanup).
+pub fn cleanup_live_preview_ply(job_dir: &Path) {
+    let path = live_preview_ply_path(job_dir);
+    match fs::remove_file(&path) {
+        Ok(()) => tracing::debug!(path = %path.display(), "removed live_preview.ply"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(path = %path.display(), error = %e, "live_preview cleanup"),
+    }
+}
+
 /// JSON config written into the job dir for the Python worker.
 #[derive(Debug, Serialize)]
 pub struct WorkerTrainConfig {
@@ -147,6 +167,8 @@ pub struct WorkerTrainConfig {
     pub settings: TrainSettings,
     pub dry_run: bool,
     pub allow_gpu: bool,
+    /// Mid-train SH-0 `live_preview.ply` under the job directory.
+    pub live_preview: bool,
     /// Optional crop AABB (`min`/`max`) for box-constrained training.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crop_aabb: Option<Aabb>,
@@ -179,6 +201,18 @@ pub fn run_mvp_pipeline_with_hooks(
     req: &PipelineRequest,
     cancel: Option<&CancelToken>,
     on_progress: Option<&dyn Fn(WorkerProgress)>,
+) -> Result<PipelineResult, PipelineError> {
+    run_mvp_pipeline_with_event_hooks(supervisor, paths, req, cancel, on_progress, None)
+}
+
+/// Like [`run_mvp_pipeline_with_hooks`] plus mid-train `preview_ready` callbacks.
+pub fn run_mvp_pipeline_with_event_hooks(
+    supervisor: &mut JobSupervisor,
+    paths: &RuntimePaths,
+    req: &PipelineRequest,
+    cancel: Option<&CancelToken>,
+    on_progress: Option<&dyn Fn(WorkerProgress)>,
+    on_preview_ready: Option<&dyn Fn(WorkerPreviewReady)>,
 ) -> Result<PipelineResult, PipelineError> {
     let job_id = match req.job_id.clone() {
         Some(id) => {
@@ -365,6 +399,7 @@ pub fn run_mvp_pipeline_with_hooks(
             settings,
             dry_run: req.dry_run,
             allow_gpu: req.gpu_enabled(),
+            live_preview: req.live_preview,
             crop_aabb,
             crop_obb,
         };
@@ -400,7 +435,13 @@ pub fn run_mvp_pipeline_with_hooks(
             req.hide_console,
             cancel,
             on_progress,
-        )?;
+            on_preview_ready,
+        );
+
+        // Always drop mid-train preview after the worker exits (success, fail, cancel).
+        cleanup_live_preview_ply(&job_dir);
+
+        let done = done?;
 
         if !done.success {
             return Err(PipelineError::Worker(
@@ -838,6 +879,7 @@ fn spawn_gsplat_worker(
     hide_console: bool,
     cancel: Option<&CancelToken>,
     on_progress: Option<&dyn Fn(WorkerProgress)>,
+    on_preview_ready: Option<&dyn Fn(WorkerPreviewReady)>,
 ) -> Result<WorkerDone, PipelineError> {
     let script = worker_dir.join("worker.py");
     if !script.is_file() {
@@ -959,6 +1001,20 @@ fn spawn_gsplat_worker(
                 }
                 supervisor.set_progress(job_id, p);
             }
+            Ok(ParsedLine::Event(WorkerEvent::PreviewReady(p))) => {
+                let absolute = if p.path.is_absolute() {
+                    p.path.clone()
+                } else {
+                    job_dir.join(&p.path)
+                };
+                tracing::debug!(path = %absolute.display(), ?p.iter, "preview_ready");
+                if let Some(cb) = on_preview_ready {
+                    cb(WorkerPreviewReady {
+                        path: absolute,
+                        iter: p.iter,
+                    });
+                }
+            }
             Ok(ParsedLine::Event(WorkerEvent::Hello(h))) => {
                 tracing::info!(worker = %h.worker, v = h.protocol_version, "worker hello");
             }
@@ -1079,6 +1135,24 @@ mod tests {
     use splat_core::{resolve_python, RuntimePaths};
 
     fn test_tmp_root() -> PathBuf {
+        // Prefer ROUND3DSPLAT_TEST_TMP → CARGO_TARGET_DIR/test-tmp → D:\_CursorProjects\tmp.
+        // Never C:\ (Windows agents / profile temps).
+        if let Ok(raw) = std::env::var("ROUND3DSPLAT_TEST_TMP") {
+            let p = PathBuf::from(raw.trim());
+            if !p.as_os_str().is_empty() {
+                #[cfg(windows)]
+                {
+                    let s = p.to_string_lossy();
+                    if !(s.starts_with("C:") || s.starts_with("c:")) {
+                        return p;
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    return p;
+                }
+            }
+        }
         if let Ok(cargo) = std::env::var("CARGO_TARGET_DIR") {
             let p = PathBuf::from(cargo).join("test-tmp");
             #[cfg(windows)]
@@ -1131,6 +1205,7 @@ mod tests {
             crop_obb: None,
             job_id: None,
             trust_gpu_without_env: false,
+            live_preview: true,
         };
         let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("dry-run pipeline");
         assert!(result.dry_run);
@@ -1180,6 +1255,7 @@ mod tests {
             crop_obb: None,
             job_id: Some(id.clone()),
             trust_gpu_without_env: false,
+            live_preview: true,
         };
         let result =
             run_mvp_pipeline(&mut pipeline_supervisor, &paths, &req).expect("shared-id dry-run");
@@ -1202,7 +1278,7 @@ mod tests {
 
     #[test]
     fn dry_run_sfm_only_writes_preview_points_without_gpu() {
-        let root = std::env::temp_dir().join(format!("r3d-sfm-only-{}", std::process::id()));
+        let root = test_tmp_root().join(format!("r3d-sfm-only-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let python = resolve_python(None).unwrap_or_else(|_| which_python());
@@ -1225,6 +1301,7 @@ mod tests {
             crop_obb: None,
             job_id: None,
             trust_gpu_without_env: false,
+            live_preview: true,
         };
         let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("sfm-only");
         assert!(result.sfm_only);
@@ -1236,7 +1313,7 @@ mod tests {
 
     #[test]
     fn skip_sfm_missing_undistorted_errors() {
-        let root = std::env::temp_dir().join(format!("r3d-skip-sfm-{}", std::process::id()));
+        let root = test_tmp_root().join(format!("r3d-skip-sfm-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let python = resolve_python(None).unwrap_or_else(|_| which_python());
@@ -1259,6 +1336,7 @@ mod tests {
             crop_obb: None,
             job_id: None,
             trust_gpu_without_env: false,
+            live_preview: true,
         };
         let err = run_mvp_pipeline(&mut supervisor, &paths, &req).unwrap_err();
         assert!(matches!(err, PipelineError::MissingUndistorted(_)));
@@ -1267,7 +1345,7 @@ mod tests {
 
     #[test]
     fn crop_aabb_serialized_into_worker_config() {
-        let root = std::env::temp_dir().join(format!("r3d-crop-cfg-{}", std::process::id()));
+        let root = test_tmp_root().join(format!("r3d-crop-cfg-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let python = resolve_python(None).unwrap_or_else(|_| which_python());
@@ -1292,6 +1370,7 @@ mod tests {
             crop_obb: None,
             job_id: None,
             trust_gpu_without_env: false,
+            live_preview: true,
         };
         let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("crop dry-run");
         let cfg_path = JobSupervisor::job_dir_hint(&root, &result.job_id).join("config.json");
@@ -1304,7 +1383,7 @@ mod tests {
 
     #[test]
     fn crop_obb_serialized_into_worker_config() {
-        let root = std::env::temp_dir().join(format!("r3d-obb-cfg-{}", std::process::id()));
+        let root = test_tmp_root().join(format!("r3d-obb-cfg-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let python = resolve_python(None).unwrap_or_else(|_| which_python());
@@ -1329,6 +1408,7 @@ mod tests {
             crop_obb: Some(obb),
             job_id: None,
             trust_gpu_without_env: false,
+            live_preview: true,
         };
         let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("obb dry-run");
         let cfg_path = JobSupervisor::job_dir_hint(&root, &result.job_id).join("config.json");
@@ -1344,7 +1424,7 @@ mod tests {
 
     #[test]
     fn non_dry_run_without_gpu_fails_upfront() {
-        let root = std::env::temp_dir().join(format!("r3d-gpu-off-{}", std::process::id()));
+        let root = test_tmp_root().join(format!("r3d-gpu-off-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let paths = RuntimePaths::from_paths("ffmpeg", "colmap", "python");
@@ -1366,6 +1446,7 @@ mod tests {
             crop_obb: None,
             job_id: None,
             trust_gpu_without_env: false,
+            live_preview: true,
         };
         let err = run_mvp_pipeline(&mut supervisor, &paths, &req).unwrap_err();
         assert!(matches!(err, PipelineError::GpuDisabled));
@@ -1375,7 +1456,7 @@ mod tests {
 
     #[test]
     fn sfm_only_bypasses_gpu_gate() {
-        let root = std::env::temp_dir().join(format!("r3d-sfm-gpu-{}", std::process::id()));
+        let root = test_tmp_root().join(format!("r3d-sfm-gpu-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let paths = RuntimePaths::from_paths("ffmpeg", "colmap", "python");
@@ -1397,6 +1478,7 @@ mod tests {
             crop_obb: None,
             job_id: None,
             trust_gpu_without_env: false,
+            live_preview: true,
         };
         let result = run_mvp_pipeline(&mut supervisor, &paths, &req).expect("sfm-only no gpu");
         assert!(result.sfm_only);
@@ -1405,7 +1487,7 @@ mod tests {
 
     #[test]
     fn clear_colmap_db_removes_sqlite_sidecars() {
-        let dir = std::env::temp_dir().join(format!("r3d-colmap-db-{}", std::process::id()));
+        let dir = test_tmp_root().join(format!("r3d-colmap-db-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let db = dir.join("database.db");
@@ -1440,6 +1522,7 @@ mod tests {
             crop_obb: None,
             job_id: None,
             trust_gpu_without_env: false,
+            live_preview: true,
         };
         std::env::remove_var(splat_core::env_keys::ALLOW_GPU);
         assert!(!req.gpu_enabled());
@@ -1451,6 +1534,30 @@ mod tests {
         req.allow_gpu = true;
         req.trust_gpu_without_env = true;
         assert!(req.gpu_enabled(), "desktop trust bypasses env gate");
+    }
+
+    #[test]
+    fn live_preview_cleanup_removes_ply() {
+        let root = test_tmp_root().join(format!("r3d-live-clean-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        #[cfg(windows)]
+        {
+            let s = root.to_string_lossy();
+            assert!(
+                !(s.starts_with("C:") || s.starts_with("c:")),
+                "test temp must not use C:\\: {}",
+                root.display()
+            );
+        }
+        let ply = live_preview_ply_path(&root);
+        fs::write(&ply, b"ply\n").unwrap();
+        assert!(ply.is_file());
+        cleanup_live_preview_ply(&root);
+        assert!(!ply.exists());
+        // Idempotent when missing.
+        cleanup_live_preview_ply(&root);
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn which_python() -> PathBuf {

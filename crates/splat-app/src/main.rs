@@ -96,7 +96,12 @@ fn main() -> eframe::Result<()> {
 }
 
 enum PlyLoadMsg {
-    Done(Result<(PathBuf, SplatScene), String>),
+    /// ``preserve_camera`` keeps the orbit target/eye (mid-train live preview hot-swap).
+    Done {
+        result: Result<(PathBuf, SplatScene), String>,
+        preserve_camera: bool,
+        quiet: bool,
+    },
 }
 
 enum ExportMsg {
@@ -127,6 +132,10 @@ struct Round3DSplatApp {
     cancel: Option<CancelToken>,
     ply_rx: Option<mpsc::Receiver<PlyLoadMsg>>,
     ply_loading: bool,
+    /// Quiet mid-train preview load (no full-screen "Loading PLY…" overlay).
+    ply_hot_swap: bool,
+    /// Inspector: mid-train SH-0 live preview (default on).
+    live_preview: bool,
     export_rx: Option<mpsc::Receiver<ExportMsg>>,
     export_busy: bool,
     /// Last successful export path (for Open folder).
@@ -190,6 +199,8 @@ impl Round3DSplatApp {
             cancel: None,
             ply_rx: None,
             ply_loading: false,
+            ply_hot_swap: false,
+            live_preview: true,
             export_rx: None,
             export_busy: false,
             last_export_path: None,
@@ -348,7 +359,13 @@ impl Round3DSplatApp {
         let scene = SplatScene::from_preview_points(points_path.clone(), &pairs, scale);
         self.crop.show_wireframe = true;
         // SfM preview is where the user authors the crop — auto-fit once here.
-        self.apply_loaded_scene(points_path, scene, /*fit_crop=*/ true);
+        self.apply_loaded_scene(
+            points_path,
+            scene,
+            /*fit_crop=*/ true,
+            /*preserve_camera=*/ false,
+            /*quiet=*/ false,
+        );
         self.status = format!(
             "SfM preview: {} points (crop auto-fit + wireframe on)",
             pairs.len()
@@ -357,33 +374,59 @@ impl Round3DSplatApp {
     }
 
     fn load_ply_path(&mut self, path: &Path) {
+        self.load_ply_path_opts(path, /*preserve_camera=*/ false, /*quiet=*/ false);
+    }
+
+    /// Background PLY load. Live-preview hot-swap sets ``preserve_camera`` + ``quiet``.
+    fn load_ply_path_opts(&mut self, path: &Path, preserve_camera: bool, quiet: bool) {
         let path = path.to_path_buf();
-        self.ply_path = path.display().to_string();
+        if !quiet {
+            self.ply_path = path.display().to_string();
+            self.status = format!(
+                "Loading {}…",
+                path.file_name().and_then(|s| s.to_str()).unwrap_or("ply")
+            );
+        }
         self.ply_loading = true;
-        self.status = format!(
-            "Loading {}…",
-            path.file_name().and_then(|s| s.to_str()).unwrap_or("ply")
-        );
+        self.ply_hot_swap = quiet;
         let (tx, rx) = mpsc::channel();
         self.ply_rx = Some(rx);
         std::thread::spawn(move || {
             let result = load_splat(&path)
                 .map(|scene| (path.clone(), scene))
                 .map_err(|e| e.to_string());
-            let _ = tx.send(PlyLoadMsg::Done(result));
+            let _ = tx.send(PlyLoadMsg::Done {
+                result,
+                preserve_camera,
+                quiet,
+            });
         });
     }
 
     /// Apply a loaded scene. ``fit_crop`` is true only for SfM preview (Step 1).
     /// Step 2 PLY reload must preserve the user crop box (no auto-fit overwrite).
-    fn apply_loaded_scene(&mut self, path: PathBuf, scene: SplatScene, fit_crop: bool) {
-        self.camera.frame_bounds(scene.center, scene.radius);
-        self.ply_path = path.display().to_string();
-        self.status = format!(
-            "Loaded {} Gaussians from {}",
-            scene.len(),
-            path.file_name().and_then(|s| s.to_str()).unwrap_or("ply")
-        );
+    /// ``preserve_camera`` skips ``frame_bounds`` (mid-train live preview hot-swap).
+    fn apply_loaded_scene(
+        &mut self,
+        path: PathBuf,
+        scene: SplatScene,
+        fit_crop: bool,
+        preserve_camera: bool,
+        quiet: bool,
+    ) {
+        if !preserve_camera {
+            self.camera.frame_bounds(scene.center, scene.radius);
+        }
+        if !quiet {
+            self.ply_path = path.display().to_string();
+            self.status = format!(
+                "Loaded {} Gaussians from {}",
+                scene.len(),
+                path.file_name().and_then(|s| s.to_str()).unwrap_or("ply")
+            );
+        } else {
+            self.status = format!("Live preview · {} Gaussians", scene.len());
+        }
         if fit_crop {
             self.auto_fit_crop_from_scene(&scene);
         }
@@ -392,6 +435,7 @@ impl Round3DSplatApp {
         }
         self.scene = Some(scene);
         self.ply_loading = false;
+        self.ply_hot_swap = false;
     }
 
     fn auto_fit_crop_from_scene(&mut self, scene: &SplatScene) {
@@ -810,7 +854,7 @@ impl eframe::App for Round3DSplatApp {
                     self.paint_gizmo_overlays(ui, rect);
                 }
 
-                if self.ply_loading {
+                if self.ply_loading && !self.ply_hot_swap {
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
@@ -830,17 +874,29 @@ impl eframe::App for Round3DSplatApp {
                 self.draw_fps_readout(ui, rect);
                 self.draw_gizmo_readout(ui, rect);
 
-                if self.progress.is_running() || self.pipeline_rx.is_some() || self.export_busy {
+                let training = self.progress.is_running() || self.pipeline_rx.is_some();
+                let camera_busy = response.dragged()
+                    || response.drag_started()
+                    || matches!(
+                        self.gizmo_drag,
+                        GizmoDrag::Face { .. } | GizmoDrag::Ring { .. } | GizmoDrag::Move { .. }
+                    );
+                if training {
+                    // Idle throttle while training: wake for camera / gizmo / loads only.
+                    // Progress + preview_ready already request_repaint in poll_pipeline.
+                    if camera_busy || (self.ply_loading && !self.ply_hot_swap) || self.export_busy {
+                        ctx.request_repaint();
+                    } else if self.ply_loading {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    }
+                } else if self.export_busy {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 } else if self.smoke_exit
                     || self.smoke_screenshot.is_some()
                     || response.hovered()
                     || self.ply_loading
                     || self.scene.is_some()
-                    || matches!(
-                        self.gizmo_drag,
-                        GizmoDrag::Face { .. } | GizmoDrag::Ring { .. } | GizmoDrag::Move { .. }
-                    )
+                    || camera_busy
                 {
                     // Smoke must keep ticking even with an empty unhovered viewport.
                     ctx.request_repaint();
@@ -1429,6 +1485,8 @@ impl Round3DSplatApp {
                             {
                                 self.start_sfm_preview_from_ui();
                             }
+                            theme::ios_toggle(ui, &mut self.live_preview, "Live preview")
+                                .on_hover_text("SH-0 viewport snapshots ~every 10s while training");
 
                             ui.add_space(6.0);
                             theme::section_label(ui, "Crop");
@@ -2629,18 +2687,39 @@ impl Round3DSplatApp {
             return;
         };
         match rx.try_recv() {
-            Ok(PlyLoadMsg::Done(Ok((path, scene)))) => {
+            Ok(PlyLoadMsg::Done {
+                result: Ok((path, scene)),
+                preserve_camera,
+                quiet,
+            }) => {
                 self.ply_rx = None;
                 // PLY loads (including Step 2 train result) keep the authored crop.
-                self.apply_loaded_scene(path, scene, /*fit_crop=*/ false);
+                self.apply_loaded_scene(
+                    path,
+                    scene,
+                    /*fit_crop=*/ false,
+                    preserve_camera,
+                    quiet,
+                );
                 ctx.request_repaint();
             }
-            Ok(PlyLoadMsg::Done(Err(err))) => {
+            Ok(PlyLoadMsg::Done {
+                result: Err(err),
+                quiet,
+                ..
+            }) => {
                 self.ply_rx = None;
                 self.ply_loading = false;
-                let msg = format!("PLY load failed: {err}");
-                self.status = msg.clone();
-                self.progress.set_error(msg);
+                self.ply_hot_swap = false;
+                if quiet {
+                    // Live preview failures are non-fatal — keep training HUD.
+                    tracing::warn!("live preview PLY load failed: {err}");
+                    self.status = format!("Live preview skipped: {err}");
+                } else {
+                    let msg = format!("PLY load failed: {err}");
+                    self.status = msg.clone();
+                    self.progress.set_error(msg);
+                }
                 ctx.request_repaint();
             }
             Err(mpsc::TryRecvError::Empty) => {
@@ -2649,6 +2728,7 @@ impl Round3DSplatApp {
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.ply_rx = None;
                 self.ply_loading = false;
+                self.ply_hot_swap = false;
                 let msg = "PLY load failed: worker disconnected".to_string();
                 self.status = msg.clone();
                 self.progress.set_error(msg);
@@ -2700,12 +2780,14 @@ impl Round3DSplatApp {
             messages.push(msg);
         }
         if messages.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            // Slow poll while waiting — avoids idle GPU redraw every frame.
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
             return;
         }
 
         let mut done = false;
         let mut ply_to_load: Option<PathBuf> = None;
+        let mut preview_to_load: Option<PathBuf> = None;
         for msg in messages {
             match msg {
                 UiPipelineMsg::Status(s) => {
@@ -2717,6 +2799,16 @@ impl Round3DSplatApp {
                         } else {
                             self.progress.stage = stage;
                         }
+                    }
+                }
+                UiPipelineMsg::PreviewReady(p) => {
+                    self.status_hub.push_log(format!(
+                        "preview_ready: {} iter={:?}",
+                        p.path.display(),
+                        p.iter
+                    ));
+                    if self.live_preview && p.path.is_file() {
+                        preview_to_load = Some(p.path);
                     }
                 }
                 UiPipelineMsg::Progress(p) => {
@@ -2819,6 +2911,14 @@ impl Round3DSplatApp {
             }
             ctx.request_repaint();
         }
+        if let Some(preview) = preview_to_load {
+            // Camera-preserving wgpu hot-swap; skip if a final PLY is about to load.
+            if ply_to_load.is_none() {
+                self.load_ply_path_opts(
+                    &preview, /*preserve_camera=*/ true, /*quiet=*/ true,
+                );
+            }
+        }
         if let Some(ply) = ply_to_load {
             self.load_ply_path(&ply);
         }
@@ -2826,7 +2926,7 @@ impl Round3DSplatApp {
             self.pipeline_rx = None;
             self.cancel = None;
         } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
 
@@ -2932,6 +3032,7 @@ impl Round3DSplatApp {
             crop_aabb: None,
             crop_obb,
             job_id: None,
+            live_preview: self.live_preview,
         };
         let id = self.jobs.enqueue_train(self.project.trainer);
         if let Some(job) = self.jobs.jobs.last_mut() {

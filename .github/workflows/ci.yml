@@ -48,7 +48,7 @@ jobs:
       - name: gsplat worker unit tests
         run: |
           python -m pip install --user -q numpy
-          python -m unittest workers/gsplat/test_worker_argv.py workers/gsplat/test_box_constrain.py workers/gsplat/test_box_trainer.py workers/gsplat/test_obb_parity.py
+          python -m unittest workers/gsplat/test_worker_argv.py workers/gsplat/test_box_constrain.py workers/gsplat/test_box_trainer.py workers/gsplat/test_obb_parity.py workers/gsplat/test_live_preview.py
 
       - name: MCP live-status unit tests
         run: |
