@@ -187,7 +187,7 @@ impl StatusHub {
         // Best-effort append to active job.log under project_root/jobs/<id>/.
         let snap = self.snapshot();
         if let (Some(root), Some(id)) = (snap.project_root.as_ref(), snap.job_id.as_ref()) {
-            let path = PathBuf::from(root).join("jobs").join(id).join("job.log");
+            let path = job_log_path(Path::new(root), id);
             let _ = append_job_log(&path, &line);
         }
     }
@@ -264,6 +264,11 @@ pub fn stamp_now(mut snap: LiveStatusSnapshot) -> LiveStatusSnapshot {
 pub fn runtime_state_live_status_path() -> Option<PathBuf> {
     let exe = splat_core::exe_dir()?;
     Some(exe.join("runtime_state").join("live_status.json"))
+}
+
+/// Canonical on-disk job log: `<project_root>/jobs/<job_id>/job.log`.
+pub fn job_log_path(project_root: &Path, job_id: &str) -> PathBuf {
+    project_root.join("jobs").join(job_id).join("job.log")
 }
 
 /// Atomic write: temp file beside destination, then rename.
@@ -381,7 +386,15 @@ pub fn handle_http_connection(mut stream: TcpStream, hub: &StatusHub) -> std::io
         return Ok(());
     }
     let req = String::from_utf8_lossy(&buf[..n]);
-    let (method, path_q) = parse_request_line(&req).unwrap_or(("GET", "/"));
+    let Some((method, path_q)) = parse_request_line(&req) else {
+        write_http_response(
+            &mut stream,
+            400,
+            "application/json",
+            b"{\"error\":\"bad_request\"}",
+        )?;
+        return Ok(());
+    };
     if method != "GET" {
         write_http_response(
             &mut stream,
@@ -457,6 +470,7 @@ fn write_http_response(
 ) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
+        400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
         _ => "Error",
@@ -486,13 +500,45 @@ mod tests {
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    /// Prefer `CARGO_TARGET_DIR/test-tmp` or `D:\_CursorProjects\tmp` — never C:\.
+    fn test_tmp_root() -> PathBuf {
+        if let Ok(cargo) = std::env::var("CARGO_TARGET_DIR") {
+            let p = PathBuf::from(cargo).join("test-tmp");
+            #[cfg(windows)]
+            {
+                let s = p.to_string_lossy();
+                if s.starts_with("C:") || s.starts_with("c:") {
+                    return PathBuf::from(r"D:\_CursorProjects\tmp").join("test-tmp");
+                }
+            }
+            return p;
+        }
+        #[cfg(windows)]
+        {
+            PathBuf::from(r"D:\_CursorProjects\tmp").join("test-tmp")
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/tmp").join("r3d-test-tmp")
+        }
+    }
+
     fn test_temp_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = test_tmp_root().join(format!(
             "r3d-status-{}-{}-{}",
             label,
             std::process::id(),
             unix_ms_now()
         ));
+        #[cfg(windows)]
+        {
+            let s = dir.to_string_lossy();
+            assert!(
+                !(s.starts_with("C:") || s.starts_with("c:")),
+                "test temp must not use C:\\: {}",
+                dir.display()
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -639,5 +685,60 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(loaded.iter, Some(9));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_method_not_allowed_is_405() {
+        let hub = StatusHub::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub2 = hub.clone();
+        let handle = thread::spawn(move || serve_one_http_request(&listener, &hub2));
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"POST /status HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        handle.join().unwrap().unwrap();
+        assert!(resp.contains("405"), "{resp}");
+        assert!(resp.contains("method"));
+    }
+
+    #[test]
+    fn http_malformed_request_is_400() {
+        let hub = StatusHub::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub2 = hub.clone();
+        let handle = thread::spawn(move || serve_one_http_request(&listener, &hub2));
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(b"NOT_A_REQUEST\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        handle.join().unwrap().unwrap();
+        assert!(resp.contains("400"), "{resp}");
+        assert!(resp.contains("bad_request"));
+    }
+
+    #[test]
+    fn unified_job_id_log_path_matches_jobs_folder() {
+        let root = test_temp_dir("joblog");
+        let job_id = "train-7";
+        let path = job_log_path(&root, job_id);
+        assert_eq!(path, root.join("jobs").join(job_id).join("job.log"));
+        let hub = StatusHub::new();
+        hub.publish(LiveStatusSnapshot {
+            project_root: Some(root.display().to_string()),
+            job_id: Some(job_id.into()),
+            stage: "Training".into(),
+            running: true,
+            ..Default::default()
+        });
+        hub.push_log("hello-from-hub");
+        assert!(path.is_file(), "missing {}", path.display());
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("hello-from-hub"));
+        let _ = fs::remove_dir_all(&root);
     }
 }

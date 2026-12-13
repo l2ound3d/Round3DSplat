@@ -10,7 +10,6 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest import mock
 
 _HERE = Path(__file__).resolve().parent
@@ -18,6 +17,24 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import round3dsplat_mcp as mcp  # noqa: E402
+
+
+def _test_tmp_root() -> Path:
+    """Never C:\\ — prefer CARGO_TARGET_DIR/test-tmp or D:\\_CursorProjects\\tmp."""
+    cargo = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if cargo:
+        p = Path(cargo) / "test-tmp" / "mcp"
+        if not str(p).lower().startswith("c:"):
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+    root = Path(r"D:\_CursorProjects\tmp") / "test-tmp" / "mcp"
+    # Linux CI fallback when D: is absent.
+    if os.name != "nt":
+        root = Path(os.environ.get("TMPDIR") or "/tmp") / "r3d-mcp-test-tmp"
+    root.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        assert not str(root).lower().startswith("c:"), root
+    return root
 
 
 SAMPLE_STATUS = {
@@ -83,6 +100,11 @@ def _start_server() -> tuple[HTTPServer, str]:
 
 
 class McpLiveStatusTests(unittest.TestCase):
+    def test_status_base_url_uses_status_port_env(self):
+        with mock.patch.dict(os.environ, {"ROUND3DSPLAT_STATUS_PORT": "48111"}, clear=False):
+            self.assertEqual(mcp.status_port(), 48111)
+            self.assertEqual(mcp.status_base_url(), "http://127.0.0.1:48111")
+
     def test_fetch_status_prefers_http(self):
         server, base = _start_server()
         try:
@@ -94,10 +116,11 @@ class McpLiveStatusTests(unittest.TestCase):
             server.shutdown()
 
     def test_fetch_status_falls_back_to_file(self):
-        with TemporaryDirectory(prefix="r3d-mcp-") as tmp:
-            path = Path(tmp) / "live_status.json"
-            path.write_text(json.dumps(SAMPLE_STATUS), encoding="utf-8")
-            # Point HTTP at a closed port so it fails fast.
+        root = _test_tmp_root() / f"status-file-{os.getpid()}"
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / "live_status.json"
+        path.write_text(json.dumps(SAMPLE_STATUS), encoding="utf-8")
+        try:
             data, source = mcp.fetch_status(
                 base_url="http://127.0.0.1:1",
                 json_path=path,
@@ -106,6 +129,8 @@ class McpLiveStatusTests(unittest.TestCase):
             self.assertEqual(source, "file")
             self.assertEqual(data["iter"], 100)
             self.assertEqual(data["crop_kept"], 10)
+        finally:
+            path.unlink(missing_ok=True)
 
     def test_fetch_logs_http(self):
         server, base = _start_server()
@@ -115,6 +140,34 @@ class McpLiveStatusTests(unittest.TestCase):
             self.assertEqual(data["lines"], ["a", "b", "c"])
         finally:
             server.shutdown()
+
+    def test_fetch_logs_offline_reads_job_log(self):
+        root = _test_tmp_root() / f"offline-logs-{os.getpid()}"
+        proj = root / "proj"
+        job_id = "train-42"
+        log_dir = proj / "jobs" / job_id
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "job.log").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+        status = dict(SAMPLE_STATUS)
+        status["project_root"] = str(proj)
+        status["job_id"] = job_id
+        status_path = root / "live_status.json"
+        status_path.write_text(json.dumps(status), encoding="utf-8")
+        try:
+            data, source = mcp.fetch_logs(
+                tail=2,
+                base_url="http://127.0.0.1:1",
+                json_path=status_path,
+                timeout=0.15,
+            )
+            self.assertEqual(source, "file")
+            self.assertEqual(data["lines"], ["beta", "gamma"])
+            self.assertEqual(data["job_id"], job_id)
+            self.assertTrue(str(data["job_log"]).endswith(f"jobs{os.sep}{job_id}{os.sep}job.log") or data[
+                "job_log"
+            ].endswith(f"jobs/{job_id}/job.log"))
+        finally:
+            pass
 
     def test_tool_extractors(self):
         job = mcp.active_job_from_status(SAMPLE_STATUS)
@@ -127,31 +180,31 @@ class McpLiveStatusTests(unittest.TestCase):
         self.assertIsNone(err["last_error"])
 
     def test_call_tool_get_status_file_fallback(self):
-        with TemporaryDirectory(prefix="r3d-mcp-tool-") as tmp:
-            path = Path(tmp) / "live_status.json"
-            payload = dict(SAMPLE_STATUS)
-            payload["last_error"] = "boom"
-            path.write_text(json.dumps(payload), encoding="utf-8")
-            with mock.patch.dict(
-                os.environ,
-                {
-                    "ROUND3DSPLAT_LIVE_STATUS_JSON": str(path),
-                    "ROUND3DSPLAT_STATUS_PORT": "1",
-                },
-                clear=False,
-            ):
-                # Force HTTP miss via closed port in fetch defaults.
-                with mock.patch.object(mcp, "status_base_url", return_value="http://127.0.0.1:1"):
-                    with mock.patch.object(mcp, "HTTP_TIMEOUT_S", 0.15):
-                        out = mcp.call_tool("get_status")
-                        self.assertEqual(out["_source"], "file")
-                        self.assertEqual(out["last_error"], "boom")
-                        err = mcp.call_tool("get_last_error")
-                        self.assertEqual(err["last_error"], "boom")
-                        job = mcp.call_tool("get_active_job")
-                        self.assertEqual(job["stage"], "Training")
-                        crop = mcp.call_tool("get_crop_obb")
-                        self.assertEqual(crop["total"], 100)
+        root = _test_tmp_root() / f"tool-fallback-{os.getpid()}"
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / "live_status.json"
+        payload = dict(SAMPLE_STATUS)
+        payload["last_error"] = "boom"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ROUND3DSPLAT_LIVE_STATUS_JSON": str(path),
+                "ROUND3DSPLAT_STATUS_PORT": "1",
+            },
+            clear=False,
+        ):
+            with mock.patch.object(mcp, "status_base_url", return_value="http://127.0.0.1:1"):
+                with mock.patch.object(mcp, "HTTP_TIMEOUT_S", 0.15):
+                    out = mcp.call_tool("get_status")
+                    self.assertEqual(out["_source"], "file")
+                    self.assertEqual(out["last_error"], "boom")
+                    err = mcp.call_tool("get_last_error")
+                    self.assertEqual(err["last_error"], "boom")
+                    job = mcp.call_tool("get_active_job")
+                    self.assertEqual(job["stage"], "Training")
+                    crop = mcp.call_tool("get_crop_obb")
+                    self.assertEqual(crop["total"], 100)
 
     def test_handle_rpc_tools_list_and_call(self):
         listed = mcp.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
@@ -160,21 +213,18 @@ class McpLiveStatusTests(unittest.TestCase):
             names,
             {"get_status", "get_logs", "get_active_job", "get_crop_obb", "get_last_error"},
         )
-        with TemporaryDirectory(prefix="r3d-mcp-rpc-") as tmp:
-            path = Path(tmp) / "live_status.json"
-            path.write_text(json.dumps(SAMPLE_STATUS), encoding="utf-8")
-            with mock.patch.object(mcp, "fetch_status", return_value=(SAMPLE_STATUS, "file")):
-                resp = mcp.handle_rpc(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 2,
-                        "method": "tools/call",
-                        "params": {"name": "get_active_job", "arguments": {}},
-                    }
-                )
-                self.assertFalse(resp["result"]["isError"])
-                text = resp["result"]["content"][0]["text"]
-                self.assertIn("Training", text)
+        with mock.patch.object(mcp, "fetch_status", return_value=(SAMPLE_STATUS, "file")):
+            resp = mcp.handle_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "get_active_job", "arguments": {}},
+                }
+            )
+            self.assertFalse(resp["result"]["isError"])
+            text = resp["result"]["content"][0]["text"]
+            self.assertIn("Training", text)
 
 
 if __name__ == "__main__":

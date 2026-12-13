@@ -81,6 +81,11 @@ impl JobSupervisor {
     pub fn job_dir_hint(root: impl Into<PathBuf>, id: &JobId) -> PathBuf {
         root.into().join("jobs").join(&id.0)
     }
+
+    /// Canonical per-job log path (`jobs/<id>/job.log`).
+    pub fn job_log_path(root: impl Into<PathBuf>, id: &JobId) -> PathBuf {
+        Self::job_dir_hint(root, id).join("job.log")
+    }
 }
 
 #[cfg(test)]

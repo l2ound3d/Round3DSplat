@@ -2546,7 +2546,7 @@ impl Round3DSplatApp {
         } else {
             PathBuf::from(self.input_path.trim())
         };
-        let args = PipelineCliArgs {
+        let mut args = PipelineCliArgs {
             project_root: PathBuf::from(self.project_root.trim()),
             input,
             preset,
@@ -2567,11 +2567,13 @@ impl Round3DSplatApp {
             skip_sfm,
             crop_aabb: None,
             crop_obb,
+            job_id: None,
         };
-        let _id = self.jobs.enqueue_train(self.project.trainer);
+        let id = self.jobs.enqueue_train(self.project.trainer);
         if let Some(job) = self.jobs.jobs.last_mut() {
             job.state = splat_jobs::JobState::Running;
         }
+        args.job_id = Some(id);
         self.hud = TrainHud::default();
         let token = CancelToken::new();
         self.cancel = Some(token.clone());

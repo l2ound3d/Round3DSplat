@@ -81,7 +81,7 @@ def status_port() -> int:
 
 
 def status_base_url(port: int | None = None) -> str:
-    p = DEFAULT_PORT if port is None else port
+    p = status_port() if port is None else port
     return f"http://127.0.0.1:{p}"
 
 
@@ -136,6 +136,25 @@ def fetch_status(
     return data, "file"
 
 
+def job_log_path_from_status(status: dict[str, Any]) -> Path | None:
+    root = status.get("project_root")
+    job_id = status.get("job_id")
+    if not root or not job_id:
+        return None
+    return Path(str(root)) / "jobs" / str(job_id) / "job.log"
+
+
+def tail_file_lines(path: Path, n: int) -> list[str]:
+    """Return the last ``n`` lines of a text file (stdlib, small files OK)."""
+    if n <= 0 or not path.is_file():
+        return []
+    text = path.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    if not lines:
+        return []
+    return lines[-n:]
+
+
 def fetch_logs(
     tail: int = 100,
     *,
@@ -150,15 +169,16 @@ def fetch_logs(
             return data, "http"
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError, OSError):
         pass
-    # File fallback: status JSON has no ring; return empty lines + path hint.
-    status, source = fetch_status(base_url=base_url, json_path=json_path, timeout=timeout)
+    # Offline: live_status.json → project_root/jobs/<job_id>/job.log tail.
+    status, _status_source = fetch_status(base_url=base_url, json_path=json_path, timeout=timeout)
+    log_path = job_log_path_from_status(status)
+    lines = tail_file_lines(log_path, int(tail)) if log_path is not None else []
     return {
-        "lines": [],
+        "lines": lines,
         "tail": int(tail),
-        "note": "logs ring only via HTTP; status file fallback has no log buffer",
-        "status_source": source,
         "job_id": status.get("job_id"),
         "project_root": status.get("project_root"),
+        "job_log": str(log_path) if log_path is not None else None,
     }, "file"
 
 
