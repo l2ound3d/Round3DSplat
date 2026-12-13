@@ -14,11 +14,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Wall-clock interval between SH-0 snapshots after the first snap.
-LIVE_PREVIEW_INTERVAL_SECS = 10.0
-# First snapshot window (trainer step index).
-FIRST_SNAP_STEP_MIN = 300
-FIRST_SNAP_STEP_MAX = 500
+# Wall-clock interval between SH-0 snapshots after the first snap (lightweight).
+LIVE_PREVIEW_INTERVAL_SECS = 20.0
+# First snapshot window (trainer step index) — skip early noisy densify churn.
+FIRST_SNAP_STEP_MIN = 800
+FIRST_SNAP_STEP_MAX = 1200
 
 LIVE_PREVIEW_NAME = "live_preview.ply"
 ENV_PATH = "ROUND3DSPLAT_LIVE_PREVIEW_PATH"
@@ -156,6 +156,107 @@ end_header
     return atomic_write_bytes(path, body.encode("utf-8"))
 
 
+
+def _resolve_normalize_matrix(result_dir: Any = None):
+    """Load normalize ``T`` from env path or ``<result_dir>/normalize_transform.npy``."""
+    import numpy as np
+
+    env = (os.environ.get("ROUND3DSPLAT_NORMALIZE_TRANSFORM") or "").strip()
+    candidates: list[Path] = []
+    if env:
+        candidates.append(Path(env))
+    if result_dir is not None:
+        candidates.append(Path(result_dir) / "normalize_transform.npy")
+    for path in candidates:
+        try:
+            if path.is_file():
+                return np.load(str(path))
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _unnormalize_tensors_if_needed(means, scales, quats, result_dir=None):
+    """Apply ``inv(T)`` to Gaussian tensors when a normalize matrix is present."""
+    import torch
+    import numpy as np
+
+    matrix = _resolve_normalize_matrix(result_dir)
+    if matrix is None:
+        return means, scales, quats
+    try:
+        from box_constrain import unnormalize_gaussians
+    except Exception:  # noqa: BLE001
+        return means, scales, quats
+
+    device = means.device
+    dtype = means.dtype
+    means_np = means.detach().float().cpu().numpy()
+    scales_np = scales.detach().float().cpu().numpy()
+    quats_np = quats.detach().float().cpu().numpy()
+    means_o, scales_o, quats_o, _ = unnormalize_gaussians(
+        means_np, scales_np, quats_np, matrix
+    )
+    means_t = torch.as_tensor(means_o, device=device, dtype=dtype)
+    scales_t = torch.as_tensor(scales_o, device=device, dtype=dtype)
+    quats_t = torch.as_tensor(quats_o, device=device, dtype=dtype)
+    return means_t, scales_t, quats_t
+
+
+def _parse_crop_obb_world():
+    """Parse ``ROUND3DSPLAT_CROP_OBB_WORLD`` (SfM/world frame) if set."""
+    raw = (os.environ.get("ROUND3DSPLAT_CROP_OBB_WORLD") or "").strip()
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if len(parts) != 9:
+        return None
+    try:
+        import numpy as np
+        from box_constrain import CropBox
+
+        vals = [float(x) for x in parts]
+        return CropBox(
+            center=np.asarray(vals[:3], dtype=np.float32),
+            size=np.abs(np.asarray(vals[3:6], dtype=np.float32)),
+            rotation_deg=np.asarray(vals[6:9], dtype=np.float32),
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _filter_tensors_to_world_obb(means, scales, quats, opacities, sh0, shN):
+    """Keep only Gaussians whose means lie inside the world-frame crop OBB.
+
+    Preview aligns with the crop box after unnormalize. Returns the filtered
+    tensors unchanged when no world crop env is set or the keep mask is empty
+    (avoid writing an empty PLY mid-train).
+    """
+    import torch
+
+    crop = _parse_crop_obb_world()
+    if crop is None:
+        return means, scales, quats, opacities, sh0, shN
+    try:
+        from box_constrain import point_in_obb
+    except Exception:  # noqa: BLE001
+        return means, scales, quats, opacities, sh0, shN
+
+    means_np = means.detach().float().cpu().numpy()
+    keep = point_in_obb(means_np, crop)
+    if keep is None or not bool(keep.any()):
+        return means, scales, quats, opacities, sh0, shN
+    idx = torch.as_tensor(keep, device=means.device, dtype=torch.bool)
+    return (
+        means[idx],
+        scales[idx],
+        quats[idx],
+        opacities[idx],
+        sh0[idx],
+        shN[idx],
+    )
+
+
 class LivePreviewTracker:
     """Stateful cadence + optional SH-0 export during training."""
 
@@ -202,7 +303,13 @@ class LivePreviewTracker:
             return False
 
     def _export_sh0(self, runner: Any, step: int) -> None:
-        """Export means/scales/quats/opacity + SH-0/DC only (empty shN)."""
+        """Export means/scales/quats/opacity + SH-0/DC only (empty shN).
+
+        When world-space normalize is active, apply ``inv(T)`` to pos / log-scale /
+        quat so the live PLY sits in SfM/world (same frame as the crop OBB).
+        When ``ROUND3DSPLAT_CROP_OBB_WORLD`` is set, filter to that OBB so the
+        preview matches export-isolated crop framing.
+        """
         import torch
         from gsplat import export_splats
 
@@ -228,13 +335,20 @@ class LivePreviewTracker:
         else:
             sh0 = splats["sh0"]
 
+        means_e, scales_e, quats_e = _unnormalize_tensors_if_needed(
+            means, scales, quats, getattr(cfg, "result_dir", None)
+        )
         shN = torch.empty([sh0.shape[0], 0, 3], device=sh0.device)
+        means_e, scales_e, quats_e, opacities, sh0, shN = _filter_tensors_to_world_obb(
+            means_e, scales_e, quats_e, opacities, sh0, shN
+        )
+
         tmp = self.path.with_name(self.path.name + f".{os.getpid()}.{step}.tmp")
         try:
             export_splats(
-                means=means,
-                scales=scales,
-                quats=quats,
+                means=means_e,
+                scales=scales_e,
+                quats=quats_e,
                 opacities=opacities,
                 sh0=sh0,
                 shN=shN,

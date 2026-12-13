@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Minimal box-constrained wrapper around gsplat ``simple_trainer.py``.
+"""gsplat ``simple_trainer`` wrapper: live preview + optional legacy box patches.
 
 Does **not** mutate the upstream gsplat checkout/venv. Patches at runtime on the
 imported ``simple_trainer`` module (same object the CLI runs), then invokes that
 module's entrypoint — **no** ``runpy`` re-exec (which would load a fresh
 unpatched ``Runner``).
 
-Invocation mirrors simple_trainer argv; crop comes from
-``ROUND3DSPLAT_CROP_OBB=cx,cy,cz,sx,sy,sz,yaw,pitch,roll`` (preferred) or
-legacy ``ROUND3DSPLAT_CROP_AABB=minx,miny,minz,maxx,maxy,maxz``.
+Option 1 (default): train uncropped; ``ROUND3DSPLAT_CROP_OBB`` is unset by the
+worker. Mid-train prune / photometric composite stay OFF unless explicitly
+re-armed via env. Live preview filters via ``ROUND3DSPLAT_CROP_OBB_WORLD`` after
+unnormalize. Isolation is export-only (unnormalize + OBB/extent/opacity prune).
 """
 
 from __future__ import annotations
@@ -149,27 +150,86 @@ def clamp_inbox_scales(
     return changed
 
 
+def prune_inbox_extent_sheets(
+    splats: Any,
+    crop: CropBox,
+    *,
+    opacity_logit: float = -10.0,
+    extent_sigma: float = 3.0,
+    max_anisotropy: float = 10.0,
+    boundary_scale_margin: float = 3.0,
+    max_scale_frac: float | None = None,
+) -> int:
+    """Opacity-kill in-box sheet/curtain Gaussians that fail extent containment.
+
+    Complements ``clamp_inbox_scales``: giants get clamped; needles/sheets that
+    still hug faces get opacity-killed so densify+settle cannot revive them as
+    glowing wall curtains. Returns how many were pruned.
+    """
+    from box_constrain import (
+        EXTENT_MAX_SCALE_FRAC,
+        gaussians_pass_extent_crop_mask,
+    )
+
+    means = splats.get("means")
+    scales = splats.get("scales")
+    opacities = splats.get("opacities")
+    if means is None or scales is None or opacities is None or means.numel() == 0:
+        return 0
+    import numpy as np
+    import torch
+
+    pts = means.detach().cpu().numpy()
+    scales_lin = np.exp(scales.detach().cpu().numpy().astype(np.float64))
+    frac = EXTENT_MAX_SCALE_FRAC if max_scale_frac is None else float(max_scale_frac)
+    limit = float(frac * crop.min_extent())
+    ok = gaussians_pass_extent_crop_mask(
+        pts.astype(np.float32),
+        crop,
+        scales_linear=scales_lin.astype(np.float32),
+        max_scale=limit,
+        extent_sigma=float(extent_sigma),
+        max_anisotropy=float(max_anisotropy),
+        boundary_scale_margin=float(boundary_scale_margin),
+        boundary_face_margin=0.0,
+    )
+    kill = ~ok
+    n = int(kill.sum())
+    if n == 0:
+        return 0
+    with torch.no_grad():
+        mask = torch.from_numpy(np.asarray(kill)).to(device=opacities.device)
+        opacities.data[mask] = opacity_logit
+    return n
+
+
 def install_patches(
     st: ModuleType,
     amin: list[float] | None = None,
     amax: list[float] | None = None,
-    prune_every: int = 500,
+    prune_every: int = 0,
     *,
     crop: CropBox | None = None,
     apply_image_masks: bool = False,
+    composite_outside_bg: bool = False,
+    bg_rgb: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    feather_px: float = 8.0,
+    photo_inset: float = 0.88,
+    mask_mode: str = "hull",
     seed_dilate: float = 3.0,
+    clamp_scales: bool = False,
+    prune_sheets: bool = False,
 ) -> Callable[[], None]:
-    """Patch ``Runner.train`` (scale clamp + dilated prune). Optionally ROI masks.
+    """Patch ``Runner.train`` (optional dilated prune + photometric GT).
 
-    Default **does not** inject 2D AABB masks — the old near-plane all-True mask
-    forced sky into the box loss and grew giant streaks. Background absorption
-    relies on dilated seeds + full-image photometric loss instead.
+    Defaults are OFF (Option 1: export-only isolation). Legacy mid-train levers
+    remain available via env / explicit kwargs for experiments only.
 
     Returns an uninstall callable for tests.
     """
     import numpy as np
 
-    from box_constrain import SEED_DILATE_FACTOR  # noqa: WPS433
+    from box_constrain import PHOTO_OBB_INSET, SEED_DILATE_FACTOR  # noqa: WPS433
 
     if crop is None:
         if amin is None or amax is None:
@@ -180,36 +240,99 @@ def install_patches(
         )
     dilate = float(seed_dilate if seed_dilate is not None else SEED_DILATE_FACTOR)
     prune_crop = crop.dilated(dilate) if dilate != 1.0 else crop
+    inset = float(photo_inset if photo_inset is not None else PHOTO_OBB_INSET)
+    # Photometric / composite box: shrink about center; seeds+export keep ``crop``.
+    photo_crop = crop.dilated(inset) if inset != 1.0 else crop
+    mode = (mask_mode or "hull").strip().lower()
+    if mode not in ("hull", "aabb"):
+        mode = "hull"
 
     from datasets.colmap import Dataset  # type: ignore
 
     _orig_getitem = Dataset.__getitem__
-    if apply_image_masks:
-        from box_constrain import aabb_mask_from_corners, project_points_cam
+    patch_getitem = bool(apply_image_masks or composite_outside_bg)
+    if patch_getitem:
+        from box_constrain import (
+            aabb_mask_from_corners,
+            composite_image_outside_mask,
+            hull_mask_from_corners,
+            project_points_cam,
+        )
 
-        corners = crop.corners()
+        corners = photo_crop.corners()
+        mask_fn = hull_mask_from_corners if mode == "hull" else aabb_mask_from_corners
 
         def _getitem(self, item):  # noqa: ANN001
             import torch
 
             data = _orig_getitem(self, item)
+            # Train-only: keep val GT pristine for side-by-side eval canvases.
+            if getattr(self, "split", "train") != "train":
+                return data
             index = int(self.indices[item])
-            c2w = np.asarray(self.parser.camtoworlds[index], dtype=np.float64)
-            w2c = np.linalg.inv(c2w)
-            camera_id = self.parser.camera_ids[index]
-            k = np.asarray(self.parser.Ks_dict[camera_id], dtype=np.float64)
             image = data["image"]
             if hasattr(image, "shape"):
                 h, w = int(image.shape[0]), int(image.shape[1])
             else:
                 h, w = 1, 1
+            # Cache composited GT / ROI mask per (split index, resolution, mode).
+            cache = getattr(self, "_r3d_obb_composite_cache", None)
+            if cache is None:
+                self._r3d_obb_composite_cache = {}
+                cache = self._r3d_obb_composite_cache
+            cache_key = (
+                index,
+                h,
+                w,
+                bool(composite_outside_bg),
+                bool(apply_image_masks),
+                mode,
+                round(inset, 4),
+            )
+            hit = cache.get(cache_key)
+            if hit is not None:
+                if "image" in hit:
+                    data["image"] = hit["image"].clone()
+                if "mask" in hit:
+                    data["mask"] = hit["mask"].clone()
+                return data
+
+            c2w = np.asarray(self.parser.camtoworlds[index], dtype=np.float64)
+            w2c = np.linalg.inv(c2w)
+            camera_id = self.parser.camera_ids[index]
+            k = np.asarray(self.parser.Ks_dict[camera_id], dtype=np.float64)
             uv, z = project_points_cam(corners, w2c, k)
-            aabb_mask = aabb_mask_from_corners(uv, z, w, h)
-            mask_t = torch.from_numpy(aabb_mask).bool()
-            if "mask" in data:
-                data["mask"] = data["mask"].bool() & mask_t
-            else:
-                data["mask"] = mask_t
+            roi_mask = mask_fn(uv, z, w, h)
+            stored: dict = {}
+            if composite_outside_bg and bool(roi_mask.any()) and float(roi_mask.mean()) > 0.02:
+                # Image is float HxWx3 in 0–255 (colmap Dataset). Match bg scale.
+                img_np = (
+                    image.detach().cpu().numpy()
+                    if hasattr(image, "detach")
+                    else np.asarray(image)
+                )
+                composited = composite_image_outside_mask(
+                    img_np,
+                    roi_mask,
+                    bg_rgb=bg_rgb,
+                    feather_px=float(feather_px),
+                )
+                img_t = torch.from_numpy(composited).to(
+                    dtype=image.dtype if hasattr(image, "dtype") else torch.float32
+                )
+                data["image"] = img_t
+                stored["image"] = img_t.detach().clone()
+            if apply_image_masks:
+                # Optional hard raster mask (zeros render outside). Prefer
+                # composite_outside_bg alone — zeroing render + full SSIM fought
+                # curtains poorly historically.
+                mask_t = torch.from_numpy(roi_mask).bool()
+                if "mask" in data:
+                    data["mask"] = data["mask"].bool() & mask_t
+                else:
+                    data["mask"] = mask_t
+                stored["mask"] = data["mask"].detach().clone()
+            cache[cache_key] = stored
             return data
 
         Dataset.__getitem__ = _getitem  # type: ignore[method-assign]
@@ -221,10 +344,13 @@ def install_patches(
         orig_post = None
         strategy = cfg.strategy
 
-        def _box_maintenance() -> None:
-            # Drop only far floaters (outside dilated box); clamp in-box giants.
+        def _box_maintenance(*, settled: bool) -> None:
+            # Far floaters outside the dilated box.
             prune_outside_obb(self.splats, prune_crop)
-            clamp_inbox_scales(self.splats, crop)
+            if clamp_scales:
+                clamp_inbox_scales(self.splats, crop)
+            if prune_sheets and settled:
+                prune_inbox_extent_sheets(self.splats, crop)
 
         if hasattr(strategy, "step_post_backward"):
             orig_post = strategy.step_post_backward
@@ -237,7 +363,7 @@ def install_patches(
                 except Exception:  # noqa: BLE001
                     step_i = 0
                 if prune_every > 0 and step_i > 0 and step_i % prune_every == 0:
-                    _box_maintenance()
+                    _box_maintenance(settled=False)
                 return ret
 
             strategy.step_post_backward = step_post_backward  # type: ignore[method-assign]
@@ -245,15 +371,95 @@ def install_patches(
         try:
             return _orig_train(self, *args, **kwargs)
         finally:
+            # Note: PLY is already written inside upstream train before this
+            # finally runs — sheet prune here cannot affect export. Keep the
+            # hook for live in-memory state only when explicitly enabled.
+            if prune_sheets or clamp_scales:
+                try:
+                    _box_maintenance(settled=True)
+                except Exception:  # noqa: BLE001
+                    pass
             if orig_post is not None:
                 strategy.step_post_backward = orig_post  # type: ignore[method-assign]
 
     st.Runner.train = _train  # type: ignore[method-assign]
 
     def uninstall() -> None:
-        if apply_image_masks:
+        if patch_getitem:
             Dataset.__getitem__ = _orig_getitem  # type: ignore[method-assign]
         st.Runner.train = _orig_train  # type: ignore[method-assign]
+
+    return uninstall
+
+
+def install_train_speed_patches(st: ModuleType) -> Callable[[], None]:
+    """Preload train images into RAM + throttle ``loss.item()`` GPU syncs.
+
+    When preloading is on, force ``DataLoader(num_workers=0)`` so workers do not
+    fork after the parent fills the RAM cache (and so ``persistent_workers`` is
+    not left True with zero workers).
+    """
+    from datasets.colmap import Dataset  # type: ignore
+    import torch.utils.data as tud
+
+    preload_on = (os.environ.get("ROUND3DSPLAT_PRELOAD_IMAGES") or "1").strip().lower()
+    do_preload = preload_on not in ("0", "false", "no", "off")
+
+    _orig_getitem = Dataset.__getitem__
+    _orig_runner_init = st.Runner.__init__
+    _orig_dataloader = tud.DataLoader
+
+    def _cached_getitem(self, item):  # noqa: ANN001
+        import torch
+
+        cache = getattr(self, "_r3d_image_cache", None)
+        if cache is None:
+            self._r3d_image_cache = {}
+            cache = self._r3d_image_cache
+        hit = cache.get(item)
+        if hit is not None:
+            out = {}
+            for k, v in hit.items():
+                out[k] = v.clone() if torch.is_tensor(v) else v
+            return out
+        data = _orig_getitem(self, item)
+        # Cache detached tensors; clone on read so train can mutate safely.
+        stored = {}
+        for k, v in data.items():
+            stored[k] = v.detach().clone() if torch.is_tensor(v) else v
+        cache[item] = stored
+        return data
+
+    Dataset.__getitem__ = _cached_getitem  # type: ignore[method-assign]
+
+    def _dataloader(*args, **kwargs):  # noqa: ANN001
+        if do_preload:
+            kwargs["num_workers"] = 0
+            kwargs["persistent_workers"] = False
+        return _orig_dataloader(*args, **kwargs)
+
+    if do_preload:
+        tud.DataLoader = _dataloader  # type: ignore[misc, assignment]
+
+    def _runner_init(self, *args, **kwargs):  # noqa: ANN001
+        _orig_runner_init(self, *args, **kwargs)
+        if not do_preload:
+            return
+        try:
+            n = len(self.trainset)
+            for i in range(n):
+                _ = self.trainset[i]
+            print(f"[Round3DSplat] preloaded {n} train images into RAM (DataLoader num_workers=0)")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[Round3DSplat] image preload skipped: {exc}")
+
+    st.Runner.__init__ = _runner_init  # type: ignore[method-assign]
+
+    def uninstall() -> None:
+        Dataset.__getitem__ = _orig_getitem  # type: ignore[method-assign]
+        st.Runner.__init__ = _orig_runner_init  # type: ignore[method-assign]
+        if do_preload:
+            tud.DataLoader = _orig_dataloader  # type: ignore[misc, assignment]
 
     return uninstall
 
@@ -413,8 +619,31 @@ def main(argv: list[str] | None = None) -> int:
 
     st = load_simple_trainer(trainer_path)
     crop = _parse_obb_env()
-    prune_every = int(os.environ.get("ROUND3DSPLAT_BOX_PRUNE_EVERY", "500") or "500")
+    # Option 1 defaults: no mid-train prune / composite (export-only isolation).
+    prune_every = int(os.environ.get("ROUND3DSPLAT_BOX_PRUNE_EVERY", "0") or "0")
+
+    def _env_flag(name: str, default: bool) -> bool:
+        raw = (os.environ.get(name) or "").strip().lower()
+        if not raw:
+            return default
+        return raw not in ("0", "false", "no", "off")
+
+    clamp_scales = _env_flag("ROUND3DSPLAT_BOX_CLAMP_SCALES", False)
+    prune_sheets = _env_flag("ROUND3DSPLAT_BOX_PRUNE_SHEETS", False)
+    composite_bg = _env_flag("ROUND3DSPLAT_BOX_COMPOSITE_BG", False)
+    feather_raw = (os.environ.get("ROUND3DSPLAT_BOX_COMPOSITE_FEATHER") or "8").strip()
+    try:
+        feather_px = float(feather_raw)
+    except ValueError:
+        feather_px = 8.0
+    inset_raw = (os.environ.get("ROUND3DSPLAT_BOX_PHOTO_INSET") or "").strip()
+    try:
+        photo_inset = float(inset_raw) if inset_raw else 0.88
+    except ValueError:
+        photo_inset = 0.88
+    mask_mode = (os.environ.get("ROUND3DSPLAT_BOX_MASK_MODE") or "hull").strip().lower()
     uninstallers: list[Callable[[], None]] = []
+    uninstallers.append(install_train_speed_patches(st))
     # Install live-preview first (inner train wrap) so crop's outer wrap can
     # chain step_post_backward onto the preview hook rather than replace it.
     preview_path = (os.environ.get("ROUND3DSPLAT_LIVE_PREVIEW_PATH") or "").strip()
@@ -422,7 +651,19 @@ def main(argv: list[str] | None = None) -> int:
     if preview_path and preview_on not in ("0", "false", "no", "off"):
         uninstallers.append(install_live_preview_patches(st, Path(preview_path)))
     if crop is not None:
-        uninstallers.append(install_patches(st, prune_every=prune_every, crop=crop))
+        uninstallers.append(
+            install_patches(
+                st,
+                prune_every=prune_every,
+                crop=crop,
+                composite_outside_bg=composite_bg,
+                feather_px=feather_px,
+                photo_inset=photo_inset,
+                mask_mode=mask_mode,
+                clamp_scales=clamp_scales,
+                prune_sheets=prune_sheets,
+            )
+        )
     try:
         invoke_simple_trainer_cli(st, argv)
     finally:

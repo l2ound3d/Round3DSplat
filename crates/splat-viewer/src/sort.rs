@@ -276,7 +276,9 @@ mod tests {
 
     #[test]
     fn radix_sort_matches_unstable_on_random_keys() {
-        let mut pairs: Vec<(u32, u32)> = (0..50_000u32)
+        // Stay above the sequential fast-path threshold (4096) without ballooning
+        // rayon worker stacks under `cargo test --workspace` on Windows.
+        let mut pairs: Vec<(u32, u32)> = (0..8_192u32)
             .map(|i| (i.wrapping_mul(2654435761), i))
             .collect();
         let mut expected = pairs.clone();

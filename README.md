@@ -26,7 +26,7 @@ Documented defaults (not 5090 benches):
 
 | Preset | Capture | Train |
 | --- | --- | --- |
-| Quality | ~40–160 frames / ~3 fps extract | gsplat **MCMC**, `cap_max≈2M`, 30k steps, **antialiased** |
+| Quality | ~40–160 frames / ~3 fps extract | gsplat **MCMC**, `cap_max≈1M`, 20k steps, `data_factor=2`, **antialiased** |
 | Fast | same | verified **gsplat absgrad** / 10k (label BrushFast; see [`docs/fast-preset.md`](docs/fast-preset.md)) |
 
 ## MVP pipeline
@@ -62,7 +62,7 @@ Python is **not** taken from bare `PATH` (avoids Windows Store stubs / unrelated
 
 Portable packaging: `.\scripts\package-portable.ps1 -Zip` → `dist/Round3DSplat-win64/` — see [`docs/portable-build.md`](docs/portable-build.md).
 
-Train image downsample: presets set `data_factor` (Quality **1**, Fast **2**); override with `splat-cli --data-factor`, the app selector, or `ROUND3DSPLAT_DATA_FACTOR` (`1`/`2`/`4`).
+Train image downsample: presets set `data_factor` (Quality **2**, Fast **2**); override with `splat-cli --data-factor`, the app selector, or `ROUND3DSPLAT_DATA_FACTOR` (`1`/`2`/`4`). Training stays full-scene with `--normalize-world-space` on; when a crop box is set, isolation is extent-OBB prune at export / live preview (after unnormalize to SfM/world).
 
 ### SfM preview + train in crop box (Milestone 7)
 

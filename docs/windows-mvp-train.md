@@ -30,7 +30,7 @@ Use a **VS 2022 Developer** shell (`vcvars64.bat`) the first time gsplat JIT-bui
 
 | Preset | Capture | Train knobs |
 | --- | --- | --- |
-| **Quality** | ~40–160 frames (still set or video @ ~3 fps) | gsplat **MCMC**, `cap_max≈2e6`, **30k** steps, `data_factor=1`, **antialiased** |
+| **Quality** | ~40–160 frames (still set or video @ ~3 fps) | gsplat **MCMC**, `cap_max≈1e6`, **20k** steps, `data_factor=2`, **antialiased** |
 | **Fast** | same capture band | **gsplat absgrad** (verified), **10k** steps, `data_factor=2`, antialiased on — UI still labels BrushFast; see [`fast-preset.md`](fast-preset.md) |
 
 SfM defaults to COLMAP **`global_mapper`** (GLOMAP-in-COLMAP) with Auto-mode fallback to incremental `mapper` (`--mapper auto|global|incremental`). After train, the pipeline writes **PLY** plus **SPZ v3** beside it under `export/`.
@@ -64,12 +64,13 @@ After COLMAP undistorted images exist (or a COLMAP-format data dir):
   mcmc `
   --disable_viewer `
   --save_ply `
-  --ply_steps 30000 `
-  --strategy.cap-max 2000000 `
-  --data_factor 1 `
+  --ply_steps 20000 `
+  --strategy.cap-max 1000000 `
+  --data_factor 2 `
   --data_dir D:\captures\demo\sfm\undistorted `
   --result_dir D:\captures\demo\train `
-  --max_steps 30000 `
+  --max_steps 20000 `
+  --test_every 10000 `
   --antialiased
 ```
 
@@ -81,7 +82,7 @@ Pinned Python packages for this host: [`workers/gsplat/requirements-5090.txt`](.
 
 | Env | Purpose |
 | --- | --- |
-| `ROUND3DSPLAT_DATA_FACTOR` | Override gsplat `data_factor` (`1`/`2`/`4`; else preset: Quality=1, Fast=2) |
+| `ROUND3DSPLAT_DATA_FACTOR` | Override gsplat `data_factor` (`1`/`2`/`4`; else preset: Quality=2, Fast=2) |
 | `ROUND3DSPLAT_MAX_STEPS` | Override preset `max_steps` for short benches |
 
 The worker converts COLMAP 4.x sparse models to TXT (and drops incompatible `.bin`) so the pinned legacy `pycolmap.SceneManager` can load them. If `fused-ssim` CUDA fails to build on Windows, install a pure-PyTorch `fused_ssim` fallback with the same API.

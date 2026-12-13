@@ -215,6 +215,33 @@ pub fn list_frames(dir: &Path) -> Result<Vec<PathBuf>, MediaError> {
     Ok(frames)
 }
 
+/// Count still images for a dropped/browsed input (folder or single image).
+///
+/// Returns `None` for videos (frame count unknown until extract) or unsupported paths.
+pub fn count_input_images(input: &Path) -> Option<usize> {
+    if input.is_dir() {
+        if is_skipped_output_dir(input) {
+            return None;
+        }
+        let mut n = 0usize;
+        let entries = std::fs::read_dir(input).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && is_skipped_output_dir(&path) {
+                continue;
+            }
+            if is_image_path(&path) {
+                n += 1;
+            }
+        }
+        return Some(n);
+    }
+    if is_image_path(input) {
+        return Some(1);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +284,8 @@ mod tests {
         assert!(is_video_path(Path::new("x.MP4")));
         assert!(!is_video_path(Path::new("x.jpg")));
         assert!(is_image_path(Path::new("x.PNG")));
+        assert_eq!(count_input_images(Path::new("clip.mp4")), None);
+        assert_eq!(count_input_images(Path::new("shot.jpg")), Some(1));
     }
 
     #[test]
