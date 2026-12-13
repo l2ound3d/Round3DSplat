@@ -1,9 +1,13 @@
 //! Shared Round3DSplat app helpers (GUI + CLI).
 
 mod progress;
+pub mod recent;
 pub mod status;
 
 pub use progress::{ProgressPanel, RunStage};
+pub use recent::{
+    clear_scene_session, runtime_state_recent_files_path, RecentFiles, RECENT_FILES_MAX,
+};
 pub use status::{
     spawn_status_http, stamp_now, write_live_status_json, CropObbStatus, LiveStatusSnapshot,
     StatusHub, DEFAULT_STATUS_PORT, STATUS_PORT_ENV,
