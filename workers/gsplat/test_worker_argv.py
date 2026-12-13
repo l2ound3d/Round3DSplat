@@ -12,6 +12,27 @@ from pathlib import Path
 from unittest import mock
 
 
+
+def _d_safe_tmp_root() -> Path:
+    for key in ("ROUND3DSPLAT_TEST_TMP", "CARGO_TARGET_DIR"):
+        raw = (os.environ.get(key) or "").strip()
+        if raw:
+            root = Path(raw)
+            if key == "CARGO_TARGET_DIR":
+                root = root / "test-tmp"
+            if os.name == "nt" and str(root).upper().startswith("C:"):
+                continue
+            root.mkdir(parents=True, exist_ok=True)
+            return root
+    root = Path(r"D:\_CursorProjects\tmp\test-tmp")
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def d_safe_tempdir(**kwargs):
+    kwargs.setdefault("dir", str(_d_safe_tmp_root()))
+    return tempfile.TemporaryDirectory(**kwargs)
+
 WORKER_PATH = Path(__file__).resolve().parent / "worker.py"
 
 
@@ -39,11 +60,13 @@ class BuildArgvTests(unittest.TestCase):
         cap_max: int = 2_000_000,
         max_steps: int = 30_000,
         data_factor: int = 1,
+        live_preview: bool = False,
     ) -> dict:
         return {
             "data_dir": data_dir,
             "output_dir": output_dir,
             "result_ply": result_ply,
+            "live_preview": live_preview,
             "settings": {
                 "strategy": strategy,
                 "cap_max": cap_max,
@@ -52,6 +75,15 @@ class BuildArgvTests(unittest.TestCase):
                 "data_factor": data_factor,
             },
         }
+
+    def test_live_preview_selects_box_trainer_without_crop(self) -> None:
+        trainer = Path("/repo/examples/simple_trainer.py")
+        with mock.patch.dict(os.environ, {"ROUND3DSPLAT_DATA_FACTOR": ""}, clear=False):
+            argv = self.worker.build_simple_trainer_argv(
+                self._config("mcmc", live_preview=True), trainer=trainer
+            )
+        self.assertTrue(str(argv[0]).endswith("box_trainer.py"), argv[0])
+        self.assertEqual(argv[1], "mcmc")
 
     def test_mcmc_cli_args(self) -> None:
         trainer = Path("/repo/examples/simple_trainer.py")
@@ -119,7 +151,7 @@ class BuildArgvTests(unittest.TestCase):
 
     def test_crop_aabb_selects_box_trainer_script(self) -> None:
         trainer = Path("/repo/examples/simple_trainer.py")
-        with tempfile.TemporaryDirectory() as tmp:
+        with d_safe_tempdir() as tmp:
             root = Path(tmp)
             data = root / "sfm" / "undistorted"
             out = root / "train"
@@ -214,7 +246,7 @@ class BuildArgvTests(unittest.TestCase):
 
         captured: dict = {}
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with d_safe_tempdir() as tmp:
             tmp_path = Path(tmp)
             out = tmp_path / "train"
             out.mkdir()
@@ -299,7 +331,7 @@ class BuildArgvTests(unittest.TestCase):
 
         captured: dict = {}
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with d_safe_tempdir() as tmp:
             tmp_path = Path(tmp)
             out = tmp_path / "train"
             out.mkdir()
@@ -346,7 +378,7 @@ class BuildArgvTests(unittest.TestCase):
             def wait(self):
                 return 1
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with d_safe_tempdir() as tmp:
             tmp_path = Path(tmp)
             out = tmp_path / "train"
             out.mkdir()

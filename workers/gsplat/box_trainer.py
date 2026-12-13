@@ -356,6 +356,47 @@ def invoke_simple_trainer_cli(st: ModuleType, argv: list[str]) -> None:
         sys.argv = old_argv
 
 
+def install_live_preview_patches(st: ModuleType, path: Path) -> Callable[[], None]:
+    """Hook SH-0 ``live_preview.ply`` snapshots into ``Runner.train`` cadence."""
+    from live_preview import LivePreviewTracker
+
+    tracker = LivePreviewTracker(Path(path))
+    _orig_train = st.Runner.train
+
+    def _train(self, *args, **kwargs):  # noqa: ANN001
+        cfg = self.cfg
+        strategy = cfg.strategy
+        orig_post = None
+
+        if hasattr(strategy, "step_post_backward"):
+            orig_post = strategy.step_post_backward
+
+            def step_post_backward(*a, **kw):  # noqa: ANN001
+                ret = orig_post(*a, **kw)
+                step = kw.get("step", a[3] if len(a) > 3 else 0)
+                try:
+                    step_i = int(step)
+                except Exception:  # noqa: BLE001
+                    step_i = 0
+                tracker.maybe_snapshot(self, step_i)
+                return ret
+
+            strategy.step_post_backward = step_post_backward  # type: ignore[method-assign]
+
+        try:
+            return _orig_train(self, *args, **kwargs)
+        finally:
+            if orig_post is not None:
+                strategy.step_post_backward = orig_post  # type: ignore[method-assign]
+
+    st.Runner.train = _train  # type: ignore[method-assign]
+
+    def uninstall() -> None:
+        st.Runner.train = _orig_train  # type: ignore[method-assign]
+
+    return uninstall
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     trainer = os.environ.get("GSPLAT_SIMPLE_TRAINER", "").strip()
@@ -373,13 +414,19 @@ def main(argv: list[str] | None = None) -> int:
     st = load_simple_trainer(trainer_path)
     crop = _parse_obb_env()
     prune_every = int(os.environ.get("ROUND3DSPLAT_BOX_PRUNE_EVERY", "500") or "500")
-    uninstall = None
+    uninstallers: list[Callable[[], None]] = []
+    # Install live-preview first (inner train wrap) so crop's outer wrap can
+    # chain step_post_backward onto the preview hook rather than replace it.
+    preview_path = (os.environ.get("ROUND3DSPLAT_LIVE_PREVIEW_PATH") or "").strip()
+    preview_on = (os.environ.get("ROUND3DSPLAT_LIVE_PREVIEW") or "1").strip().lower()
+    if preview_path and preview_on not in ("0", "false", "no", "off"):
+        uninstallers.append(install_live_preview_patches(st, Path(preview_path)))
     if crop is not None:
-        uninstall = install_patches(st, prune_every=prune_every, crop=crop)
+        uninstallers.append(install_patches(st, prune_every=prune_every, crop=crop))
     try:
         invoke_simple_trainer_cli(st, argv)
     finally:
-        if uninstall is not None:
+        for uninstall in reversed(uninstallers):
             uninstall()
     return 0
 

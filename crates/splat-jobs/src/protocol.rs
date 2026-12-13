@@ -16,6 +16,8 @@ pub enum WorkerEvent {
     Hello(WorkerHello),
     Progress(WorkerProgress),
     Preview(WorkerPreview),
+    /// Mid-train SH-0 PLY snapshot ready under the job directory.
+    PreviewReady(WorkerPreviewReady),
     Log(WorkerLog),
     Done(WorkerDone),
     Error(WorkerError),
@@ -65,6 +67,14 @@ pub struct WorkerProgress {
 /// Path to a preview image written under the job directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerPreview {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub iter: Option<u64>,
+}
+
+/// Path to an atomic mid-train `live_preview.ply` (SH-0 / DC only).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerPreviewReady {
     pub path: PathBuf,
     #[serde(default)]
     pub iter: Option<u64>,
@@ -133,6 +143,7 @@ fn event_from_value(value: serde_json::Value) -> Result<WorkerEvent, serde_json:
         "hello" => Ok(WorkerEvent::Hello(serde_json::from_value(value)?)),
         "progress" => Ok(WorkerEvent::Progress(serde_json::from_value(value)?)),
         "preview" => Ok(WorkerEvent::Preview(serde_json::from_value(value)?)),
+        "preview_ready" => Ok(WorkerEvent::PreviewReady(serde_json::from_value(value)?)),
         "log" => Ok(WorkerEvent::Log(serde_json::from_value(value)?)),
         "done" => Ok(WorkerEvent::Done(serde_json::from_value(value)?)),
         "error" => Ok(WorkerEvent::Error(serde_json::from_value(value)?)),
@@ -211,6 +222,35 @@ mod tests {
                 assert_eq!(u.raw["msg"], "no type field");
             }
             other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preview_ready_event_parses() {
+        let line = r#"{"type":"preview_ready","path":"live_preview.ply","iter":420}"#;
+        match parse_event_line(line).unwrap() {
+            ParsedLine::Event(WorkerEvent::PreviewReady(p)) => {
+                assert_eq!(p.path, PathBuf::from("live_preview.ply"));
+                assert_eq!(p.iter, Some(420));
+            }
+            other => panic!("expected PreviewReady, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preview_ready_roundtrip() {
+        let ev = WorkerEvent::PreviewReady(WorkerPreviewReady {
+            path: PathBuf::from("jobs/train-1/live_preview.ply"),
+            iter: Some(500),
+        });
+        let line = serde_json::to_string(&ev).unwrap();
+        assert!(line.contains("preview_ready"));
+        match parse_event_line(&line).unwrap() {
+            ParsedLine::Event(WorkerEvent::PreviewReady(p)) => {
+                assert_eq!(p.iter, Some(500));
+                assert!(p.path.ends_with("live_preview.ply"));
+            }
+            other => panic!("unexpected: {other:?}"),
         }
     }
 }

@@ -39,6 +39,7 @@ Each stdout line is one JSON object with a `type` discriminant.
 | `hello` | `protocol_version`, `worker`, `pid?` | First line after start |
 | `progress` | `fraction?`, `iter?`, `max_iter?`, `loss?`, `eta_secs?`, `message?` | UI progress |
 | `preview` | `path`, `iter?` | Relative or absolute path to JPEG/PNG under job dir |
+| `preview_ready` | `path`, `iter?` | Mid-train SH-0 `live_preview.ply` under job dir (atomic overwrite) |
 | `log` | `level`, `message` | Structured log (optional; stderr still OK) |
 | `done` | `success`, `outputs[]?`, `message?` | Terminal success/fail summary |
 | `error` | `message`, `retriable?` | Fatal or soft error before `done` |
@@ -50,8 +51,11 @@ Each stdout line is one JSON object with a `type` discriminant.
 {"type":"hello","protocol_version":1,"worker":"gsplat","pid":4242}
 {"type":"progress","fraction":0.1,"iter":3000,"max_iter":30000,"loss":0.05,"eta_secs":600.0,"message":"mcmc"}
 {"type":"preview","path":"preview_0003000.jpg","iter":3000}
+{"type":"preview_ready","path":"live_preview.ply","iter":420}
 {"type":"done","success":true,"outputs":["point_cloud.ply"],"message":"complete"}
 ```
+
+Live preview (Inspector toggle, default on): first SH-0 snap around step 300–500, then ~10s wall-clock; file is `jobs/<id>/live_preview.ply` (atomic replace). Deleted on train complete/cancel.
 
 ## Supervisor → worker (stdin, future)
 
@@ -79,6 +83,7 @@ Unix supervisors should use a process group / `kill(-pgid, SIGKILL)` analog. Alw
 jobs/<job-id>/
   config.yaml          # trainer flags / paths
   progress.json        # optional last WorkerProgress mirror
+  live_preview.ply     # mid-train SH-0 viewport snapshot (optional)
   preview_*.jpg
   ckpt/                # checkpoints
   point_cloud.ply      # primary output
