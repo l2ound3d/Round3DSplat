@@ -20,6 +20,7 @@ Round3DSplat-win64/
       …
     workers/
       gsplat/               # always staged from repo workers/gsplat
+        examples/           # gsplat simple_trainer.py + datasets/ (wheel omits these)
 ```
 
 ## Build the zip skeleton
@@ -75,8 +76,9 @@ Worker candidates:
 | COLMAP | CUDA COLMAP 4.x → `runtime/bin/colmap.exe` **and** sibling `*.dll` from the same `bin/` (packager copies them) |
 | Python | A venv / embeddable with PyTorch cu128 + gsplat (sm_120) → `runtime/python/` |
 | Worker | Always staged by the packager from `workers/gsplat` |
+| gsplat examples | Vendored `workers/gsplat/examples/` (`simple_trainer.py`, `datasets/`, …). Override with `-GsplatExamples <gsplat-repo>/examples`. `GSPLAT_SIMPLE_TRAINER` is optional when the bundle is present. |
 
-GPU training still requires NVIDIA driver + CUDA-compatible torch, and the usual `ROUND3DSPLAT_ALLOW_GPU=1` / `--allow-gpu` opt-in. Dry-run works with any Python that can import the worker’s stdlib deps.
+GPU training still requires NVIDIA driver + CUDA-compatible torch. Desktop GUI enables GPU by default; CLI still uses the usual `ROUND3DSPLAT_ALLOW_GPU=1` / `--allow-gpu` opt-in. Dry-run works with any Python that can import the worker’s stdlib deps. The trainer preflight auto-discovers `examples/simple_trainer.py` beside the worker before requiring `GSPLAT_SIMPLE_TRAINER`.
 
 A full CUDA+torch tree is often **several GB**; accept occasional rebuilds when bumping torch/gsplat. See [`windows-mvp-train.md`](windows-mvp-train.md) for the BYO 5090 stack.
 

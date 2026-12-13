@@ -1,5 +1,9 @@
 //! Shared Round3DSplat app helpers (GUI + CLI).
 
+mod progress;
+
+pub use progress::{ProgressPanel, RunStage};
+
 use anyhow::Context;
 use splat_core::{discover_gsplat_worker_dir, resolve_python, Aabb, Obb, RuntimePaths};
 use splat_jobs::{

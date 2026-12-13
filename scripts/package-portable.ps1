@@ -34,6 +34,11 @@
 .PARAMETER PythonJunction
   Create a directory junction at runtime/python → PythonDir instead of a full copy.
 
+.PARAMETER GsplatExamples
+  Optional path to a gsplat repo `examples/` directory. When set, refreshes
+  runtime/workers/gsplat/examples/ (and the repo workers/gsplat/examples when
+  present). Defaults to the vendored workers/gsplat/examples shipped in-tree.
+
 .EXAMPLE
   .\scripts\package-portable.ps1 -Zip
 
@@ -53,7 +58,8 @@ param(
     [string]$Ffmpeg = "",
     [string]$Colmap = "",
     [string]$PythonDir = "",
-    [switch]$PythonJunction
+    [switch]$PythonJunction,
+    [string]$GsplatExamples = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -96,7 +102,9 @@ if (-not $SkipBuild) {
     }
 }
 
-$TargetDir = Join-Path $RepoRoot "target\$TargetProfileDir"
+# Honor CARGO_TARGET_DIR (D:\_CursorProjects\cargo-target on the 5090 host).
+$CargoTargetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot "target" }
+$TargetDir = Join-Path $CargoTargetRoot $TargetProfileDir
 $GuiExe = Join-Path $TargetDir "splat-app.exe"
 $CliExe = Join-Path $TargetDir "splat-cli.exe"
 foreach ($exe in @($GuiExe, $CliExe)) {
@@ -171,6 +179,63 @@ if (-not (Test-Path $WorkerSrc)) {
 }
 Copy-Item -Recurse $WorkerSrc $WorkerDst
 Write-Host "Staged workers/gsplat -> $WorkerDst"
+
+# Ensure gsplat examples/ (simple_trainer.py + datasets/) are bundled.
+# The pip wheel omits examples/; GPU train needs them beside the worker.
+function Copy-GsplatExamples {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceExamples,
+        [Parameter(Mandatory = $true)][string]$DestExamples
+    )
+    if (-not (Test-Path -LiteralPath (Join-Path $SourceExamples "simple_trainer.py"))) {
+        throw "GsplatExamples missing simple_trainer.py: $SourceExamples"
+    }
+    if (Test-Path -LiteralPath $DestExamples) {
+        Remove-Item -LiteralPath $DestExamples -Recurse -Force
+    }
+    New-Item -ItemType Directory -Force -Path $DestExamples | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $DestExamples "datasets") | Out-Null
+    foreach ($name in @(
+            "simple_trainer.py",
+            "utils.py",
+            "lib_bilagrid.py",
+            "gsplat_viewer.py",
+            "requirements.txt",
+            "README.md"
+        )) {
+        $srcFile = Join-Path $SourceExamples $name
+        if (Test-Path -LiteralPath $srcFile) {
+            Copy-Item -Force $srcFile (Join-Path $DestExamples $name)
+        }
+    }
+    $srcDatasets = Join-Path $SourceExamples "datasets"
+    if (Test-Path -LiteralPath $srcDatasets) {
+        Get-ChildItem -LiteralPath $srcDatasets -File -Filter "*.py" | ForEach-Object {
+            Copy-Item -Force $_.FullName (Join-Path $DestExamples "datasets\$($_.Name)")
+        }
+    }
+}
+
+$VendoredExamples = Join-Path $WorkerSrc "examples"
+$ExamplesSrc = if ($GsplatExamples) {
+    if (-not (Test-Path -LiteralPath $GsplatExamples)) {
+        throw "GsplatExamples not found: $GsplatExamples"
+    }
+    (Resolve-Path -LiteralPath $GsplatExamples).Path
+} elseif (Test-Path -LiteralPath (Join-Path $VendoredExamples "simple_trainer.py")) {
+    $VendoredExamples
+} else {
+    throw "Missing workers/gsplat/examples/simple_trainer.py — vendor gsplat examples or pass -GsplatExamples"
+}
+$ExamplesDst = Join-Path $WorkerDst "examples"
+Copy-GsplatExamples -SourceExamples $ExamplesSrc -DestExamples $ExamplesDst
+Write-Host "Staged gsplat examples -> $ExamplesDst"
+if (-not (Test-Path -LiteralPath (Join-Path $ExamplesDst "simple_trainer.py"))) {
+    throw "Failed to stage simple_trainer.py under $ExamplesDst"
+}
+if (-not (Test-Path -LiteralPath (Join-Path $ExamplesDst "datasets"))) {
+    throw "Failed to stage examples/datasets under $ExamplesDst"
+}
 
 function Copy-OptionalTool {
     param([string]$Source, [string]$Destination)

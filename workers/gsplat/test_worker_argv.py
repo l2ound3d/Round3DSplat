@@ -164,13 +164,23 @@ class BuildArgvTests(unittest.TestCase):
             self.assertTrue(staged_pts.is_file())
             self.assertNotIn("10.0", staged_pts.read_text(encoding="utf-8"))
 
+    def test_finds_bundled_examples_without_env(self) -> None:
+        """Portable / in-tree workers/gsplat/examples/ must win without GSPLAT_SIMPLE_TRAINER."""
+        with mock.patch.dict("os.environ", {"GSPLAT_SIMPLE_TRAINER": ""}, clear=False):
+            path = self.worker.find_simple_trainer()
+        self.assertEqual(path.name, "simple_trainer.py")
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.parent.name, "examples")
+
     def test_missing_trainer_message(self) -> None:
         with mock.patch.dict("os.environ", {"GSPLAT_SIMPLE_TRAINER": ""}, clear=False):
-            with mock.patch.dict(sys.modules, {"gsplat": mock.MagicMock(__file__="/site/gsplat/__init__.py")}):
+            with mock.patch.object(
+                self.worker, "_simple_trainer_candidates", return_value=[]
+            ):
                 with self.assertRaises(RuntimeError) as ctx:
                     self.worker.find_simple_trainer()
         msg = str(ctx.exception)
-        self.assertIn("pip wheel", msg)
+        self.assertIn("examples/simple_trainer.py", msg)
         self.assertIn("GSPLAT_SIMPLE_TRAINER", msg)
 
     def test_real_train_subprocess_utf8_and_mcmc_argv(self) -> None:

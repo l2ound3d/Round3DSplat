@@ -238,17 +238,20 @@ pub fn run_mvp_pipeline_with_hooks(
         let worker_dir = resolve_worker_dir(paths, req)?;
         if needs_train && !req.dry_run && req.gpu_enabled() {
             preflight_gpu_python(&paths.python)?;
-            splat_core::preflight_gsplat_trainer(&paths.python)?;
+            splat_core::preflight_gsplat_trainer(&paths.python, Some(worker_dir.as_path()))?;
         }
         check_cancelled(cancel)?;
 
         let mut mapper_used = None;
         let frames = if req.skip_sfm {
             // Reuse existing undistorted SfM; do not wipe sparse/.
+            emit_stage_progress(on_progress, supervisor, &job_id, "Staging", None);
             Vec::new()
         } else if req.dry_run {
+            emit_stage_progress(on_progress, supervisor, &job_id, "Preparing media", None);
             fs::write(frames_dir.join("frame_000001.jpg"), b"dry-run")?;
             if req.sfm_only {
+                emit_stage_progress(on_progress, supervisor, &job_id, "SfM", None);
                 write_dry_run_sfm_preview(&sfm_dir)?;
             }
             vec![frames_dir.join("frame_000001.jpg")]
@@ -257,6 +260,7 @@ pub fn run_mvp_pipeline_with_hooks(
             if splat_media::is_video_path(&req.input) {
                 plan.matcher = MatcherKind::Sequential;
             }
+            emit_stage_progress(on_progress, supervisor, &job_id, "Preparing media", None);
             let frames = ingest_media_cancellable(
                 paths.ffmpeg.as_path(),
                 &req.input,
@@ -268,6 +272,7 @@ pub fn run_mvp_pipeline_with_hooks(
                 &job_id,
             )?;
             check_cancelled(cancel)?;
+            emit_stage_progress(on_progress, supervisor, &job_id, "SfM", None);
             mapper_used = Some(run_colmap(
                 paths,
                 &frames_dir,
@@ -338,6 +343,11 @@ pub fn run_mvp_pipeline_with_hooks(
 
         let config_path = job_dir.join("config.json");
         fs::write(&config_path, serde_json::to_string_pretty(&config)?)?;
+
+        if crop_obb.is_some() || crop_aabb.is_some() {
+            emit_stage_progress(on_progress, supervisor, &job_id, "Staging", None);
+        }
+        emit_stage_progress(on_progress, supervisor, &job_id, "Training", None);
 
         let done = spawn_gsplat_worker(
             supervisor,
@@ -452,6 +462,24 @@ fn clear_colmap_db(database: &Path) -> Result<(), PipelineError> {
         }
     }
     Ok(())
+}
+
+fn emit_stage_progress(
+    on_progress: Option<&dyn Fn(WorkerProgress)>,
+    supervisor: &mut JobSupervisor,
+    job_id: &JobId,
+    message: &str,
+    fraction: Option<f32>,
+) {
+    let p = WorkerProgress {
+        fraction,
+        message: Some(message.to_string()),
+        ..Default::default()
+    };
+    supervisor.set_progress(job_id, p.clone());
+    if let Some(cb) = on_progress {
+        cb(p);
+    }
 }
 
 fn check_cancelled(cancel: Option<&CancelToken>) -> Result<(), PipelineError> {
