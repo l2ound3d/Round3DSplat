@@ -272,19 +272,35 @@ impl Round3DSplatApp {
                 }
             }
         }
-        // Seed a visible Training progress strip for smoke screenshots.
-        if std::env::var_os("ROUND3DSPLAT_SMOKE_PROGRESS").is_some() {
-            app.progress.begin(RunStage::Training);
-            app.progress
-                .apply_worker_progress(&splat_jobs::WorkerProgress {
-                    fraction: Some(0.42),
-                    iter: Some(12_600),
-                    max_iter: Some(30_000),
-                    loss: Some(0.0185),
-                    psnr: Some(27.4),
-                    eta_secs: None,
-                    message: Some("mcmc".into()),
-                });
+        // Seed a visible progress strip for smoke screenshots.
+        // `ROUND3DSPLAT_SMOKE_PROGRESS=startup` → pre-iter staged text + shimmer.
+        if let Ok(mode) = std::env::var("ROUND3DSPLAT_SMOKE_PROGRESS") {
+            let lower = mode.to_ascii_lowercase();
+            if lower == "startup" || lower == "pre" || lower == "preiter" {
+                app.progress.begin(RunStage::Staging);
+                app.progress
+                    .apply_worker_progress(&splat_jobs::WorkerProgress {
+                        fraction: None,
+                        iter: None,
+                        max_iter: None,
+                        loss: None,
+                        psnr: None,
+                        eta_secs: None,
+                        message: Some("Preparing cropped dataset…".into()),
+                    });
+            } else {
+                app.progress.begin(RunStage::Training);
+                app.progress
+                    .apply_worker_progress(&splat_jobs::WorkerProgress {
+                        fraction: Some(0.42),
+                        iter: Some(12_600),
+                        max_iter: Some(30_000),
+                        loss: Some(0.0185),
+                        psnr: Some(27.4),
+                        eta_secs: None,
+                        message: Some("mcmc".into()),
+                    });
+            }
         }
         app
     }
@@ -1417,13 +1433,7 @@ impl Round3DSplatApp {
                                     .show_percentage(),
                             );
                         } else {
-                            let t = ui.input(|i| i.time) as f32;
-                            let pulse = 0.15 + 0.35 * (t * 2.0).sin().mul_add(0.5, 0.5);
-                            ui.add(
-                                egui::ProgressBar::new(pulse)
-                                    .desired_width(280.0)
-                                    .animate(true),
-                            );
+                            Self::paint_calm_shimmer(ui, 280.0);
                         }
                         ui.horizontal(|ui| {
                             ui.label(
@@ -1502,74 +1512,158 @@ impl Round3DSplatApp {
             self.camera.distance.max(2.0)
         };
         let step = (half / 8.0).clamp(0.25, 2.5);
-        let fade_r = half;
+        // Fade radius inside the drawn square so alpha hits 0 before the outer edge.
+        let fade_r = half * 0.92;
+        // Minor lines ~5–8% opacity; axes ~12–14%.
+        const MINOR_ALPHA: u8 = 17;
+        const AXIS_ALPHA: u8 = 33;
 
         let mut x = cx - half;
         while x <= cx + half + 1e-4 {
             let a = [x, ground_y, cz - half];
             let b = [x, ground_y, cz + half];
-            self.paint_ground_segment(&painter, rect, a, b, [cx, cz, fade_r]);
+            self.paint_ground_line(
+                &painter,
+                rect,
+                [a, b],
+                [cx, cz, fade_r],
+                1.15,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, MINOR_ALPHA),
+            );
             x += step;
         }
         let mut z = cz - half;
         while z <= cz + half + 1e-4 {
             let a = [cx - half, ground_y, z];
             let b = [cx + half, ground_y, z];
-            self.paint_ground_segment(&painter, rect, a, b, [cx, cz, fade_r]);
+            self.paint_ground_line(
+                &painter,
+                rect,
+                [a, b],
+                [cx, cz, fade_r],
+                1.15,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, MINOR_ALPHA),
+            );
             z += step;
         }
-        // Subtle X / Z axes through the grid origin.
-        if let (Some(sa), Some(sb)) = (
-            self.world_to_screen(rect, [cx - half, ground_y, cz]),
-            self.world_to_screen(rect, [cx + half, ground_y, cz]),
-        ) {
-            let c = egui::Color32::from_rgba_unmultiplied(
+        // Subtle X / Z axes through the grid origin (same radial fade).
+        self.paint_ground_line(
+            &painter,
+            rect,
+            [[cx - half, ground_y, cz], [cx + half, ground_y, cz]],
+            [cx, cz, fade_r],
+            1.6,
+            egui::Color32::from_rgba_unmultiplied(
                 theme::AXIS_X.r(),
                 theme::AXIS_X.g(),
                 theme::AXIS_X.b(),
-                44,
-            );
-            theme::paint_aa_segment(&painter, sa, sb, 1.6, c);
-        }
-        if let (Some(sa), Some(sb)) = (
-            self.world_to_screen(rect, [cx, ground_y, cz - half]),
-            self.world_to_screen(rect, [cx, ground_y, cz + half]),
-        ) {
-            let c = egui::Color32::from_rgba_unmultiplied(
+                AXIS_ALPHA,
+            ),
+        );
+        self.paint_ground_line(
+            &painter,
+            rect,
+            [[cx, ground_y, cz - half], [cx, ground_y, cz + half]],
+            [cx, cz, fade_r],
+            1.6,
+            egui::Color32::from_rgba_unmultiplied(
                 theme::AXIS_Z.r(),
                 theme::AXIS_Z.g(),
                 theme::AXIS_Z.b(),
-                44,
+                AXIS_ALPHA,
+            ),
+        );
+    }
+
+    /// Full-width calm shimmer for pre-iter stages (no ping-pong bounce).
+    fn paint_calm_shimmer(ui: &mut egui::Ui, width: f32) {
+        let height = 6.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(
+            rect,
+            3.0,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+        );
+        let t = ui.input(|i| i.time) as f32;
+        // Primary: full-width opacity breathe (no sliding knob / ping-pong).
+        let breath = 0.45 + 0.40 * ((t * 0.90).sin().mul_add(0.5, 0.5));
+        let fill = rect.shrink2(egui::vec2(0.0, 1.0));
+        painter.rect_filled(
+            fill,
+            2.5,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, (breath * 110.0) as u8),
+        );
+        // Subtle one-way sheen layered on the full bar (wraps; never reverses).
+        let phase = (t * 0.22).rem_euclid(1.0);
+        let wash_w = rect.width() * 0.70;
+        let x = rect.left() + phase * (rect.width() + wash_w) - wash_w;
+        let wash =
+            egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(wash_w, rect.height()))
+                .intersect(rect);
+        if wash.width() > 1.0 {
+            painter.rect_filled(
+                wash,
+                3.0,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 28),
             );
-            theme::paint_aa_segment(&painter, sa, sb, 1.6, c);
         }
     }
 
-    /// `origin_fade` = `[cx, cz, fade_r]` in world XZ.
-    fn paint_ground_segment(
+    /// `origin_fade` = `[cx, cz, fade_r]` in world XZ. Subdivides so radial
+    /// smoothstep fade reaches 0 alpha before the outer square edge.
+    /// `base` alpha is the center max; RGB are kept as the line color.
+    fn paint_ground_line(
         &self,
         painter: &egui::Painter,
         rect: egui::Rect,
-        a: [f32; 3],
-        b: [f32; 3],
+        ends: [[f32; 3]; 2],
         origin_fade: [f32; 3],
+        width: f32,
+        base: egui::Color32,
     ) {
-        let Some(sa) = self.world_to_screen(rect, a) else {
-            return;
-        };
-        let Some(sb) = self.world_to_screen(rect, b) else {
-            return;
-        };
-        let mid_x = (a[0] + b[0]) * 0.5;
-        let mid_z = (a[2] + b[2]) * 0.5;
-        let dist = ((mid_x - origin_fade[0]).hypot(mid_z - origin_fade[1]) / origin_fade[2])
-            .clamp(0.0, 1.0);
-        let alpha = (42.0 * (1.0 - dist).powf(1.55)) as u8;
-        if alpha < 4 {
-            return;
+        const SEGS: i32 = 20;
+        let a = ends[0];
+        let b = ends[1];
+        let max_alpha = base.a();
+        for i in 0..SEGS {
+            let t0 = i as f32 / SEGS as f32;
+            let t1 = (i + 1) as f32 / SEGS as f32;
+            let p0 = [
+                a[0] + (b[0] - a[0]) * t0,
+                a[1] + (b[1] - a[1]) * t0,
+                a[2] + (b[2] - a[2]) * t0,
+            ];
+            let p1 = [
+                a[0] + (b[0] - a[0]) * t1,
+                a[1] + (b[1] - a[1]) * t1,
+                a[2] + (b[2] - a[2]) * t1,
+            ];
+            let mid_x = (p0[0] + p1[0]) * 0.5;
+            let mid_z = (p0[2] + p1[2]) * 0.5;
+            let dist = ((mid_x - origin_fade[0]).hypot(mid_z - origin_fade[1]) / origin_fade[2])
+                .clamp(0.0, 1.0);
+            // smoothstep fade → 0 well before outer edge (no hard square cutoff).
+            let fade = 1.0 - Self::smoothstep(0.32, 0.78, dist);
+            let alpha = (max_alpha as f32 * fade).round() as u8;
+            if alpha < 3 {
+                continue;
+            }
+            let Some(sa) = self.world_to_screen(rect, p0) else {
+                continue;
+            };
+            let Some(sb) = self.world_to_screen(rect, p1) else {
+                continue;
+            };
+            let color = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
+            theme::paint_aa_segment(painter, sa, sb, width, color);
         }
-        let color = egui::Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
-        theme::paint_aa_segment(painter, sa, sb, 1.15, color);
+    }
+
+    #[inline]
+    fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+        let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
     }
 
     fn paint_aa_obb_wire(&self, ui: &mut egui::Ui, rect: egui::Rect) {

@@ -31,8 +31,20 @@ impl RunStage {
         let lower = msg.to_ascii_lowercase();
         if lower.contains("export") {
             Some(Self::Exporting)
-        } else if lower.contains("stag") || lower.contains("crop data") {
+        } else if lower.contains("checking gpu") || lower.contains("gpu runtime") {
+            Some(Self::Training)
+        } else if lower.contains("cropped dataset")
+            || lower.contains("crop data")
+            || lower.contains("stag")
+        {
             Some(Self::Staging)
+        } else if lower.contains("3dgs trainer")
+            || lower.contains("starting 3dgs")
+            || lower.contains("train")
+            || lower.contains("mcmc")
+            || lower.contains("optim")
+        {
+            Some(Self::Training)
         } else if lower.contains("prepar") || lower.contains("ingest") || lower.contains("ffmpeg") {
             Some(Self::PreparingMedia)
         } else if lower.contains("sfm")
@@ -41,8 +53,6 @@ impl RunStage {
             || lower.contains("feature")
         {
             Some(Self::Sfm)
-        } else if lower.contains("train") || lower.contains("mcmc") || lower.contains("optim") {
-            Some(Self::Training)
         } else {
             None
         }
@@ -175,7 +185,15 @@ impl ProgressPanel {
     }
 
     pub fn stage_line(&self) -> String {
-        let mut line = self.stage.label().to_string();
+        // Pre-iter / pipeline staged text takes priority while indeterminate.
+        if self.bar_fraction().is_none() {
+            if let Some(msg) = &self.message {
+                if !msg.is_empty() {
+                    return msg.clone();
+                }
+            }
+            return self.stage.label().to_string();
+        }
         if self.stage == RunStage::Training {
             let iter = self.iter.unwrap_or(0);
             let max = self.max_iter.unwrap_or(0);
@@ -187,13 +205,14 @@ impl ProgressPanel {
                 .loss
                 .map(|l| format!("{l:.5}"))
                 .unwrap_or_else(|| "—".into());
-            line = format!("Training  iter {iter}/{max}  PSNR {psnr}  loss {loss}");
-        } else if let Some(msg) = &self.message {
+            return format!("Training  iter {iter}/{max}  PSNR {psnr}  loss {loss}");
+        }
+        if let Some(msg) = &self.message {
             if !msg.is_empty() && self.stage != RunStage::Idle {
-                line = format!("{} — {msg}", self.stage.label());
+                return format!("{} — {msg}", self.stage.label());
             }
         }
-        line
+        self.stage.label().to_string()
     }
 }
 
@@ -249,6 +268,18 @@ mod tests {
             Some(RunStage::Staging)
         );
         assert_eq!(
+            RunStage::from_message("Preparing cropped dataset…"),
+            Some(RunStage::Staging)
+        );
+        assert_eq!(
+            RunStage::from_message("Checking GPU runtime…"),
+            Some(RunStage::Training)
+        );
+        assert_eq!(
+            RunStage::from_message("Starting 3DGS trainer…"),
+            Some(RunStage::Training)
+        );
+        assert_eq!(
             RunStage::from_message("Training MCMC"),
             Some(RunStage::Training)
         );
@@ -265,6 +296,35 @@ mod tests {
         p.max_iter = Some(100);
         assert!((p.bar_fraction().unwrap() - 0.1).abs() < 1e-6);
         assert_eq!(p.elapsed_mm_ss(), "00:00");
+    }
+
+    #[test]
+    fn preiter_stage_line_shows_pipeline_message() {
+        let mut p = ProgressPanel::default();
+        p.begin(RunStage::Training);
+        p.apply_worker_progress(&WorkerProgress {
+            fraction: None,
+            iter: None,
+            max_iter: None,
+            loss: None,
+            psnr: None,
+            eta_secs: None,
+            message: Some("Checking GPU runtime…".into()),
+        });
+        assert!(p.bar_fraction().is_none());
+        assert_eq!(p.stage_line(), "Checking GPU runtime…");
+        p.apply_worker_progress(&WorkerProgress {
+            message: Some("Preparing cropped dataset…".into()),
+            ..Default::default()
+        });
+        assert_eq!(p.stage, RunStage::Staging);
+        assert_eq!(p.stage_line(), "Preparing cropped dataset…");
+        p.apply_worker_progress(&WorkerProgress {
+            message: Some("Starting 3DGS trainer…".into()),
+            ..Default::default()
+        });
+        assert_eq!(p.stage, RunStage::Training);
+        assert_eq!(p.stage_line(), "Starting 3DGS trainer…");
     }
 
     #[test]

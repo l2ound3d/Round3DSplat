@@ -629,6 +629,7 @@ def prepare_crop_training_dir(
     source = Path(config["data_dir"]).expanduser().resolve()
     output_dir = Path(config["output_dir"]).expanduser().resolve()
     staged = output_dir / "data_cropped"
+    emit_progress(message="Preparing cropped dataset…")
 
     if (source / "sparse").exists() or (source / "images").exists():
         _, kept, total = stage_cropped_training_data(
@@ -771,6 +772,7 @@ def real_train(config: dict[str, Any]) -> Path:
     }
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    emit_progress(message="Checking GPU runtime…")
     try:
         import torch  # noqa: F401
     except Exception as exc:  # pragma: no cover - env specific
@@ -783,12 +785,8 @@ def real_train(config: dict[str, Any]) -> Path:
     trainer = find_simple_trainer().expanduser().resolve()
     argv = build_simple_trainer_argv(config, trainer=trainer)
 
-    emit_progress(
-        fraction=0.0,
-        iter_=0,
-        max_iter=max_steps,
-        message=f"start {strategy_subcommand(settings)}",
-    )
+    # Stay indeterminate until the first trainer tqdm tick — UI shows staged text.
+    emit_progress(message="Starting 3DGS trainer…")
     emit(
         {
             "type": "log",

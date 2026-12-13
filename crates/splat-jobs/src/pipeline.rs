@@ -237,6 +237,13 @@ pub fn run_mvp_pipeline_with_hooks(
 
         let worker_dir = resolve_worker_dir(paths, req)?;
         if needs_train && !req.dry_run && req.gpu_enabled() {
+            emit_stage_progress(
+                on_progress,
+                supervisor,
+                &job_id,
+                "Checking GPU runtime…",
+                None,
+            );
             preflight_gpu_python(&paths.python)?;
             splat_core::preflight_gsplat_trainer(&paths.python, Some(worker_dir.as_path()))?;
         }
@@ -345,9 +352,21 @@ pub fn run_mvp_pipeline_with_hooks(
         fs::write(&config_path, serde_json::to_string_pretty(&config)?)?;
 
         if crop_obb.is_some() || crop_aabb.is_some() {
-            emit_stage_progress(on_progress, supervisor, &job_id, "Staging", None);
+            emit_stage_progress(
+                on_progress,
+                supervisor,
+                &job_id,
+                "Preparing cropped dataset…",
+                None,
+            );
         }
-        emit_stage_progress(on_progress, supervisor, &job_id, "Training", None);
+        emit_stage_progress(
+            on_progress,
+            supervisor,
+            &job_id,
+            "Starting 3DGS trainer…",
+            None,
+        );
 
         let done = spawn_gsplat_worker(
             supervisor,
