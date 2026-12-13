@@ -93,9 +93,9 @@ class BoxTrainerTests(unittest.TestCase):
             finally:
                 uninstall()
 
-        # Steps 500, 1000, 1500 → 3 periodic prunes (100 and 999 skipped),
-        # plus one end-of-train maintenance pass.
-        self.assertEqual(len(prune_calls), 4)
+        # Steps 500, 1000, 1500 → 3 periodic prunes (100 and 999 skipped).
+        # End finally does not call prune_outside when clamp/sheets are off.
+        self.assertEqual(len(prune_calls), 3)
 
     def test_clamp_inbox_scales_rejects_giants(self) -> None:
         try:

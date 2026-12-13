@@ -212,17 +212,18 @@ def install_patches(
     apply_image_masks: bool = False,
     seed_dilate: float = 3.0,
     clamp_scales: bool = False,
-    prune_sheets: bool = True,
+    prune_sheets: bool = False,
 ) -> Callable[[], None]:
-    """Patch ``Runner.train`` (dilated opacity prune + settle sheet control).
+    """Patch ``Runner.train`` (dilated opacity prune). Optionally sheet cull.
 
     Default **does not** inject 2D AABB masks — the old near-plane all-True mask
     forced sky into the box loss and grew giant streaks. Background absorption
     relies on dilated seeds + full-image photometric loss instead.
 
-    Scale clamps stay **off** by default (clamping through densify cost ~4 dB and
-    left pink fog on Fountain-P11). Extent sheet opacity-kills run only after
-    ``refine_stop_iter`` settle. Export stays extent-aware (no color cull).
+    Scale clamps / mid-train sheet opacity-kills stay **off** by default — both
+    cost ~4 dB and pink fog on Fountain-P11 when applied during densify/settle
+    (PLY is written before any finally-hook). Isolation is export extent-aware
+    (no color cull) plus ``refine_stop_iter`` settle.
 
     Returns an uninstall callable for tests.
     """
@@ -283,19 +284,13 @@ def install_patches(
         def _box_maintenance(*, settled: bool) -> None:
             # Far floaters outside the dilated box.
             prune_outside_obb(self.splats, prune_crop)
-            # Clamp giants throughout densify — prevents streak growth without
-            # deleting subject Gaussians (opacity-kill during densify hollowed
-            # the fountain into pink fog on Fountain-P11).
             if clamp_scales:
                 clamp_inbox_scales(self.splats, crop)
-            # Sheet opacity-kill ONLY after refine_stop settle — densify must
-            # keep rebuilding the fountain body first.
             if prune_sheets and settled:
                 prune_inbox_extent_sheets(self.splats, crop)
 
         if hasattr(strategy, "step_post_backward"):
             orig_post = strategy.step_post_backward
-            refine_stop = int(getattr(strategy, "refine_stop_iter", 0) or 0)
 
             def step_post_backward(*a, **kw):  # noqa: ANN001
                 ret = orig_post(*a, **kw)
@@ -305,7 +300,7 @@ def install_patches(
                 except Exception:  # noqa: BLE001
                     step_i = 0
                 if prune_every > 0 and step_i > 0 and step_i % prune_every == 0:
-                    _box_maintenance(settled=step_i >= refine_stop)
+                    _box_maintenance(settled=False)
                 return ret
 
             strategy.step_post_backward = step_post_backward  # type: ignore[method-assign]
@@ -313,11 +308,14 @@ def install_patches(
         try:
             return _orig_train(self, *args, **kwargs)
         finally:
-            # Final maintenance after settle so export sees clamped/sheet-pruned state.
-            try:
-                _box_maintenance(settled=True)
-            except Exception:  # noqa: BLE001
-                pass
+            # Note: PLY is already written inside upstream train before this
+            # finally runs — sheet prune here cannot affect export. Keep the
+            # hook for live in-memory state only when explicitly enabled.
+            if prune_sheets or clamp_scales:
+                try:
+                    _box_maintenance(settled=True)
+                except Exception:  # noqa: BLE001
+                    pass
             if orig_post is not None:
                 strategy.step_post_backward = orig_post  # type: ignore[method-assign]
 
@@ -567,7 +565,7 @@ def main(argv: list[str] | None = None) -> int:
         return raw not in ("0", "false", "no", "off")
 
     clamp_scales = _env_flag("ROUND3DSPLAT_BOX_CLAMP_SCALES", False)
-    prune_sheets = _env_flag("ROUND3DSPLAT_BOX_PRUNE_SHEETS", True)
+    prune_sheets = _env_flag("ROUND3DSPLAT_BOX_PRUNE_SHEETS", False)
     uninstallers: list[Callable[[], None]] = []
     uninstallers.append(install_train_speed_patches(st))
     # Install live-preview first (inner train wrap) so crop's outer wrap can

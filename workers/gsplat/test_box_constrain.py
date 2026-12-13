@@ -258,7 +258,7 @@ class BoxConstrainTests(unittest.TestCase):
         with d_safe_tempdir() as tmp:
             src = Path(tmp) / "in.ply"
             dst = Path(tmp) / "out.ply"
-            # Box size 2, inset 0.85 → export limit ≈ 0.02*1.70 ≈ 0.034;
+            # Box size 2, inset 0.88 → export limit ≈ 0.022*1.76 ≈ 0.039;
             # log(0.01) ok, log(1.0) giant.
             import math
 
