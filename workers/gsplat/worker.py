@@ -1059,6 +1059,20 @@ def real_train(config: dict[str, Any], job_dir: Path | None = None) -> Path:
             )
 
         if crop is not None:
+            flat9 = ",".join(f"{x:.6g}" for x in crop.to_flat9())
+            emit(
+                {
+                    "type": "log",
+                    "level": "info",
+                    "message": (
+                        "export isolate world OBB "
+                        f"center={list(map(float, crop.center))} "
+                        f"size={list(map(float, crop.size))} "
+                        f"rot_deg={list(map(float, crop.rotation_deg))} "
+                        f"(flat9={flat9})"
+                    ),
+                }
+            )
             kept, total = filter_ply_positions_ascii_or_binary(
                 export_src,
                 result_ply,
