@@ -1,8 +1,13 @@
 //! Shared Round3DSplat app helpers (GUI + CLI).
 
 mod progress;
+pub mod status;
 
 pub use progress::{ProgressPanel, RunStage};
+pub use status::{
+    spawn_status_http, stamp_now, write_live_status_json, CropObbStatus, LiveStatusSnapshot,
+    StatusHub, DEFAULT_STATUS_PORT, STATUS_PORT_ENV,
+};
 
 use anyhow::Context;
 use splat_core::{discover_gsplat_worker_dir, resolve_python, Aabb, Obb, RuntimePaths};

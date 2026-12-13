@@ -8,7 +8,10 @@
 mod theme;
 
 use eframe::egui;
-use splat_app::{spawn_pipeline_thread, PipelineCliArgs, ProgressPanel, RunStage, UiPipelineMsg};
+use splat_app::{
+    spawn_pipeline_thread, spawn_status_http, stamp_now, CropObbStatus, LiveStatusSnapshot,
+    PipelineCliArgs, ProgressPanel, RunStage, StatusHub, UiPipelineMsg,
+};
 use splat_core::{
     angle_delta_rad, closest_ray_axis_params, orthonormal_basis, ray_plane_intersect,
     ring_angle_rad, rotation_deg_after_world_axis_drag, CropFilter, ProjectManifest, TrainPreset,
@@ -33,6 +36,16 @@ enum GizmoMode {
     Resize,
     Rotate,
     Move,
+}
+
+impl GizmoMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Resize => "resize",
+            Self::Rotate => "rotate",
+            Self::Move => "move",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +147,8 @@ struct Round3DSplatApp {
     gizmo_readout: Option<String>,
     file_popover_open: bool,
     progress: ProgressPanel,
+    /// Live status hub (HTTP + `runtime_state/live_status.json`).
+    status_hub: StatusHub,
 }
 
 impl Round3DSplatApp {
@@ -193,7 +208,9 @@ impl Round3DSplatApp {
             gizmo_readout: None,
             file_popover_open: false,
             progress: ProgressPanel::default(),
+            status_hub: StatusHub::new(),
         };
+        let _status_http = spawn_status_http(app.status_hub.clone());
         if let Some(path) = load_ply {
             app.load_ply_path(&path);
         } else if let Some(path) = load_points {
@@ -382,6 +399,59 @@ impl Round3DSplatApp {
             .collect();
         let scales: Vec<[f32; 3]> = scene.gaussians.iter().map(|g| g.scale.to_array()).collect();
         self.crop.count_kept(&positions, &scales)
+    }
+
+    fn build_live_status(&self) -> LiveStatusSnapshot {
+        let (crop_kept, crop_total) = self.crop_kept_total();
+        let stage = if self.progress.stage == RunStage::Idle {
+            "idle".to_string()
+        } else {
+            self.progress.stage.label().to_string()
+        };
+        let job_id = self.jobs.jobs.last().map(|j| j.id.0.clone());
+        let opt_path = |s: &str| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        };
+        LiveStatusSnapshot {
+            schema_version: 1,
+            updated_at_unix_ms: 0,
+            input_path: opt_path(&self.input_path),
+            project_root: opt_path(&self.project_root),
+            ply_path: opt_path(&self.ply_path),
+            job_id,
+            stage,
+            progress: self.progress.bar_fraction().or(self.progress.fraction),
+            iter: self.progress.iter,
+            max_iter: self.progress.max_iter,
+            psnr: self.progress.psnr,
+            loss: self.progress.loss,
+            elapsed_secs: self.progress.elapsed().as_secs_f64(),
+            running: self.progress.is_running() || self.pipeline_rx.is_some() || self.export_busy,
+            last_error: self.progress.error.clone(),
+            crop_kept,
+            crop_total,
+            crop_enabled: self.crop.crop_enabled,
+            crop_obb: Some(CropObbStatus {
+                center: self.crop.obb.center,
+                size: self.crop.obb.size,
+                rotation_deg: self.crop.obb.rotation_deg,
+            }),
+            gizmo_mode: self.gizmo_mode.as_str().to_string(),
+            fps: self.fps,
+        }
+    }
+
+    fn publish_live_status(&self) {
+        let snap = stamp_now(self.build_live_status());
+        self.status_hub.publish(snap);
+        if let Err(e) = self.status_hub.maybe_flush_json(false) {
+            tracing::debug!("live_status.json flush: {e}");
+        }
     }
 
     fn ingest_dropped_path(&mut self, path: PathBuf) {
@@ -662,6 +732,7 @@ impl eframe::App for Round3DSplatApp {
         self.poll_ply_load(ctx);
         self.poll_export(ctx);
         self.poll_pipeline(ctx);
+        self.publish_live_status();
 
         // Full-bleed studio viewport + floating Apple chrome (no SidePanel).
         egui::CentralPanel::default()
@@ -2275,6 +2346,7 @@ impl Round3DSplatApp {
             match msg {
                 UiPipelineMsg::Status(s) => {
                     self.status = s.clone();
+                    self.status_hub.push_log(format!("status: {s}"));
                     if let Some(stage) = RunStage::from_message(&s) {
                         if !self.progress.is_running() {
                             self.progress.begin(stage);
@@ -2284,6 +2356,12 @@ impl Round3DSplatApp {
                     }
                 }
                 UiPipelineMsg::Progress(p) => {
+                    if let Some(msg) = p.message.as_ref() {
+                        self.status_hub.push_log(format!(
+                            "progress: {msg} iter={:?}/{:?} psnr={:?}",
+                            p.iter, p.max_iter, p.psnr
+                        ));
+                    }
                     // Sticky: keep last iter/max/psnr when a chunk omits them.
                     if let Some(f) = p.fraction {
                         self.hud.fraction = Some(f);
@@ -2314,6 +2392,7 @@ impl Round3DSplatApp {
                     match result {
                         Ok(r) => {
                             self.status = r.summary.clone();
+                            self.status_hub.push_log(format!("finished: {}", r.summary));
                             self.progress.set_success(r.summary.clone());
                             if let Some(job) = self.jobs.jobs.last_mut() {
                                 job.state = splat_jobs::JobState::Succeeded;
@@ -2356,6 +2435,7 @@ impl Round3DSplatApp {
                                     .map(CancelToken::is_cancelled)
                                     .unwrap_or(false);
                             self.status = s.clone();
+                            self.status_hub.push_log(format!("error: {s}"));
                             if cancelled {
                                 self.progress.set_success(format!("Cancelled: {s}"));
                             } else {

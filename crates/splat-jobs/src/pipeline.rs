@@ -831,14 +831,21 @@ fn spawn_gsplat_worker(
         .stderr
         .take()
         .ok_or_else(|| PipelineError::Worker("worker stderr missing".into()))?;
+    // Dual-write worker.log (legacy) + job.log (M11 live-status / MCP contract).
     let log_path = job_dir.join("worker.log");
+    let job_log_path = job_dir.join("job.log");
     let log_path_thread = log_path.clone();
+    let job_log_path_thread = job_log_path.clone();
     let stderr_thread = thread::spawn(move || {
         let mut log = fs::File::create(log_path_thread).ok();
+        let mut job_log = fs::File::create(job_log_path_thread).ok();
         let reader = BufReader::new(stderr);
         for line in reader.lines() {
             let Ok(line) = line else { break };
             if let Some(file) = log.as_mut() {
+                let _ = writeln!(file, "{line}");
+            }
+            if let Some(file) = job_log.as_mut() {
                 let _ = writeln!(file, "{line}");
             }
         }

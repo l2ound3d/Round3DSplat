@@ -21,7 +21,22 @@ Round3DSplat-win64/
     workers/
       gsplat/               # always staged from repo workers/gsplat
         examples/           # gsplat simple_trainer.py + datasets/ (wheel omits these)
+    mcp/
+      round3dsplat_mcp.py   # live-status MCP (HTTP then live_status.json)
+  runtime_state/            # created at runtime by the GUI
+    live_status.json        # atomic snapshot (~1–2 Hz)
 ```
+
+## Live status (Milestone 11)
+
+While `Round3DSplat.exe` is running:
+
+| Surface | Detail |
+| --- | --- |
+| HTTP | `127.0.0.1:47321` — `GET /health`, `/status`, `/logs?tail=100` (`ROUND3DSPLAT_STATUS_PORT`; fail-soft if busy / set `0` to disable) |
+| On-disk | `<exe_dir>/runtime_state/live_status.json` (temp + rename) |
+| Job log | `<project_root>/jobs/<job_id>/job.log` (stderr tee alongside `worker.log`) |
+| MCP | `runtime/mcp/round3dsplat_mcp.py` — tools `get_status`, `get_logs`, `get_active_job`, `get_crop_obb`, `get_last_error` (HTTP first, JSON fallback) |
 
 ## Build the zip skeleton
 

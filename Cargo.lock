@@ -2794,6 +2794,8 @@ dependencies = [
  "egui",
  "image",
  "rfd",
+ "serde",
+ "serde_json",
  "splat-core",
  "splat-export",
  "splat-jobs",
