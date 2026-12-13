@@ -8,23 +8,30 @@ mod camera;
 mod frame;
 mod gpu;
 mod ply;
+mod sh;
 mod sort;
 
 pub use camera::{OrbitCamera, ViewSnap};
 pub use frame::robust_frame_bounds;
 pub use gpu::{drawn_splat_count, paint_viewport, StudioGround, ViewportGpu};
 pub use ply::load_ply;
-pub use sort::{sort_indices_back_to_front, sort_indices_back_to_front_filtered};
+pub use sh::{eval_sh_rgb, rgb_to_sh_dc, SH_C0};
+pub use sort::{sort_indices_back_to_front, sort_indices_back_to_front_filtered, MIN_DRAW_OPACITY};
 
 use glam::Vec3;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// One anisotropic Gaussian (SH0 color + scale + quaternion).
+/// One anisotropic Gaussian (SH coeffs + scale + quaternion).
 #[derive(Debug, Clone, Copy)]
 pub struct Gaussian {
     pub position: Vec3,
-    pub color: [f32; 3],
+    /// SH degree-0 DC (`f_dc_0..2`), not display RGB.
+    pub f_dc: [f32; 3],
+    /// Higher-order SH rest in PLY channel-major order (`f_rest_0..44`).
+    pub sh_rest: [f32; 45],
+    /// `0` when rest absent; `3` when a full degree-3 set was parsed.
+    pub sh_degree: u8,
     pub opacity: f32,
     /// Linear scales (already `exp(scale_i)` from the PLY).
     pub scale: Vec3,
@@ -36,6 +43,11 @@ impl Gaussian {
     /// Isotropic fallback radius (RMS of linear scales) for bounds / HUD.
     pub fn radius(&self) -> f32 {
         self.scale.length().max(1e-4)
+    }
+
+    /// SH-0 display RGB (`+0.5`, clamp ≥ 0) — independent of view direction.
+    pub fn sh0_rgb(&self) -> [f32; 3] {
+        eval_sh_rgb(0, self.f_dc, &[], [0.0, 0.0, 1.0])
     }
 }
 
@@ -70,7 +82,9 @@ impl SplatScene {
             .iter()
             .map(|(pos, color)| Gaussian {
                 position: Vec3::from_array(*pos),
-                color: *color,
+                f_dc: rgb_to_sh_dc(*color),
+                sh_rest: [0.0; 45],
+                sh_degree: 0,
                 opacity: 1.0,
                 scale,
                 rotation: [1.0, 0.0, 0.0, 0.0],

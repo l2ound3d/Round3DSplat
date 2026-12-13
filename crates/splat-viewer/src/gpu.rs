@@ -2,27 +2,64 @@
 //!
 //! Splats live in a storage buffer uploaded once; orbit only rewrites a `u32`
 //! index buffer used as `splats[indices[instance_index]]` in the vertex shader.
-//! Live AABB / max-scale cull happens when rebuilding that index buffer.
+//! Crop cull rebuilds a cached kept-index list; depth sort runs on a background
+//! thread (draw previous order until the new sort swaps in).
 
-use crate::sort::sort_indices_back_to_front_filtered;
+use crate::sh::pack_sh_rest_f16;
+use crate::sort::{AsyncDepthSorter, MIN_DRAW_OPACITY};
 use crate::{OrbitCamera, SplatScene, ViewQuality};
 use eframe::egui_wgpu::{self, wgpu};
 use egui::{PaintCallbackInfo, Rect};
 use glam::{Mat4, Vec3};
 use splat_core::{CropFilter, Obb};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt;
 
+/// Base per-splat attributes — kept at 64 bytes so 2M fits common storage limits.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct GpuGaussian {
     position: [f32; 3],
     opacity: f32,
     scale: [f32; 3],
-    _pad0: f32,
+    /// `0` = SH-0 only; `1..3` = evaluate that degree in the vertex shader.
+    sh_degree: u32,
     rotation: [f32; 4],
-    color: [f32; 3],
+    f_dc: [f32; 3],
     _pad1: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<GpuGaussian>() == 64);
+
+/// Separate SH rest buffer: 45× f16 → 24× `u32` (96 bytes) per splat.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuShRest {
+    packed: [u32; 24],
+}
+
+struct PendingUpload {
+    gaussians: Vec<GpuGaussian>,
+    sh_rest: Vec<GpuShRest>,
+    /// Epoch captured at queue time — apply this in `prepare`, never re-load the atomic.
+    scene_epoch: u64,
+}
+
+/// Exact size for small buffers; 64 KiB chunks for large ones (no power-of-two blowup).
+fn storage_buffer_capacity(need: u64, min: u64) -> u64 {
+    const CHUNK: u64 = 64 * 1024;
+    let need = need.max(min);
+    if need <= CHUNK {
+        need
+    } else {
+        need.div_ceil(CHUNK) * CHUNK
+    }
+}
+
+/// Cull-relevant crop fields (ignore `show_wireframe` / reset snapshot).
+fn crop_cull_key(f: &CropFilter) -> (bool, splat_core::Obb, bool, f32) {
+    (f.crop_enabled, f.obb, f.max_scale_enabled, f.max_scale)
 }
 
 #[repr(C)]
@@ -32,6 +69,8 @@ struct Uniforms {
     view: [[f32; 4]; 4],
     /// focal_x, focal_y, width, height
     viewport: [f32; 4],
+    /// Camera eye xyz; w unused.
+    camera_pos: [f32; 4],
 }
 
 #[repr(C)]
@@ -67,6 +106,8 @@ struct GpuResources {
     bind_group: wgpu::BindGroup,
     splat_buf: Option<wgpu::Buffer>,
     splat_capacity: u64,
+    sh_rest_buf: Option<wgpu::Buffer>,
+    sh_rest_capacity: u64,
     index_buf: Option<wgpu::Buffer>,
     index_capacity: u64,
     instance_count: u32,
@@ -74,12 +115,19 @@ struct GpuResources {
     positions: Vec<[f32; 3]>,
     /// Linear scales matching `positions` (for max-scale cull).
     scales: Vec<[f32; 3]>,
-    /// Last uploaded draw order.
+    /// Last uploaded draw order (double-buffered vs. in-flight sort).
     indices: Vec<u32>,
+    /// Crop-filtered index list; recomputed only when cull-relevant crop fields change.
+    kept_indices: Arc<Vec<u32>>,
+    positions_arc: Arc<Vec<[f32; 3]>>,
     last_eye: Vec3,
     splats_dirty: bool,
-    /// Last crop/scale filter applied to the index buffer (skip re-sort when unchanged).
-    last_filter: Option<CropFilter>,
+    /// Last cull key applied to the kept-index cache.
+    last_cull_key: Option<(bool, splat_core::Obb, bool, f32)>,
+    /// Generation of the most recently submitted background sort.
+    pending_sort_gen: u64,
+    /// Scene upload epoch — reject stale background sorts after hot-swap / clear.
+    scene_epoch: u64,
     /// Studio backdrop (drawn before splats).
     studio_pipeline: wgpu::RenderPipeline,
     studio_uniform_buf: wgpu::Buffer,
@@ -96,7 +144,10 @@ struct GpuResources {
 pub struct ViewportGpu {
     inner: Mutex<Option<GpuResources>>,
     /// Pending CPU gaussians from `upload_scene` / `clear` (applied in prepare).
-    pending: Mutex<Option<Vec<GpuGaussian>>>,
+    pending: Mutex<Option<PendingUpload>>,
+    sorter: AsyncDepthSorter,
+    /// Bumped on every `upload_scene` / `clear` so stale sorts are rejected.
+    scene_epoch: AtomicU64,
 }
 
 impl ViewportGpu {
@@ -104,37 +155,61 @@ impl ViewportGpu {
         Arc::new(Self {
             inner: Mutex::new(None),
             pending: Mutex::new(None),
+            sorter: AsyncDepthSorter::spawn(),
+            scene_epoch: AtomicU64::new(1),
         })
     }
 
     pub fn upload_scene(&self, scene: &SplatScene, quality: ViewQuality) {
         let step = quality.sample_stride();
         let boost = quality.scale_boost();
-        let mut data = Vec::with_capacity(scene.len().div_ceil(step));
+        let mut gaussians = Vec::with_capacity(scene.len().div_ceil(step));
+        let mut sh_rest = Vec::with_capacity(scene.len().div_ceil(step));
         for (i, g) in scene.gaussians.iter().enumerate() {
             if i % step != 0 {
                 continue;
             }
-            data.push(GpuGaussian {
+            if g.opacity < MIN_DRAW_OPACITY {
+                continue;
+            }
+            gaussians.push(GpuGaussian {
                 position: g.position.to_array(),
                 opacity: g.opacity,
                 scale: (g.scale * boost).to_array(),
-                _pad0: 0.0,
+                sh_degree: u32::from(g.sh_degree),
                 rotation: g.rotation,
-                color: g.color,
+                f_dc: g.f_dc,
                 _pad1: 0.0,
             });
+            sh_rest.push(GpuShRest {
+                packed: pack_sh_rest_f16(&g.sh_rest),
+            });
         }
-        *self.pending.lock().expect("viewport pending") = Some(data);
+        let scene_epoch = self.scene_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        *self.pending.lock().expect("viewport pending") = Some(PendingUpload {
+            gaussians,
+            sh_rest,
+            scene_epoch,
+        });
     }
 
     pub fn clear(&self) {
-        *self.pending.lock().expect("viewport pending") = Some(Vec::new());
+        let scene_epoch = self.scene_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        *self.pending.lock().expect("viewport pending") = Some(PendingUpload {
+            gaussians: Vec::new(),
+            sh_rest: Vec::new(),
+            scene_epoch,
+        });
+    }
+
+    /// True when a background sort finished — caller should `request_repaint`.
+    pub fn take_sort_needs_repaint(&self) -> bool {
+        self.sorter.take_needs_repaint()
     }
 
     fn drawn_count(&self) -> u32 {
         if let Some(pending) = self.pending.lock().expect("viewport pending").as_ref() {
-            return pending.len().min(u32::MAX as usize) as u32;
+            return pending.gaussians.len().min(u32::MAX as usize) as u32;
         }
         self.inner
             .lock()
@@ -178,30 +253,60 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
 
         if let Some(data) = pending {
             upload_splats(device, queue, res, &data);
+            // Use the epoch attached at queue time — do not re-load the atomic
+            // (a live-preview upload/clear can bump it after we took `pending`).
+            res.scene_epoch = data.scene_epoch;
             res.splats_dirty = true;
             res.last_eye = Vec3::splat(f32::NAN);
+            res.last_cull_key = None;
         }
 
         let eye_moved = (res.last_eye - self.eye).length_squared() > 1e-8;
-        // Rebuild when camera moves, scene uploads, crop/scale filter changes, or
-        // when turning cull off (need_uncull). Skip when camera + filter + scene
-        // are unchanged — even if cull is still active.
-        let filter_changed = res.last_filter.as_ref() != Some(&self.filter);
-        let cull_live = self.filter.culling_active();
-        let need_uncull = !cull_live && (res.instance_count as usize) != res.positions.len();
-        if res.splats_dirty || eye_moved || filter_changed || need_uncull {
-            let indices = sort_indices_back_to_front_filtered(
-                self.view,
-                &res.positions,
-                Some(&res.scales),
-                Some(&self.filter),
-            );
-            upload_indices(device, queue, res, &indices);
-            res.instance_count = indices.len() as u32;
-            res.indices = indices;
-            res.last_eye = self.eye;
-            res.last_filter = Some(self.filter.clone());
+        let cull_key = crop_cull_key(&self.filter);
+        let filter_changed = res.last_cull_key.as_ref() != Some(&cull_key);
+        // Recompute crop kept-index cache only when cull-relevant fields (or scene)
+        // change — never on every camera orbit or wireframe toggle.
+        if res.splats_dirty || filter_changed {
+            let kept = if self.filter.culling_active() {
+                self.filter.kept_indices(&res.positions, &res.scales)
+            } else {
+                (0..res.positions.len() as u32).collect()
+            };
+            res.kept_indices = Arc::new(kept);
+            res.last_cull_key = Some(cull_key);
+            // Bootstrap draw order with unsorted kept list until the sort lands.
+            if res.indices.as_slice() != res.kept_indices.as_slice() {
+                let kept = res.kept_indices.as_ref().clone();
+                upload_indices(device, queue, res, &kept);
+                res.instance_count = kept.len() as u32;
+                res.indices = kept;
+            }
             res.splats_dirty = false;
+            res.pending_sort_gen = self.gpu.sorter.submit(
+                res.scene_epoch,
+                self.view,
+                Arc::clone(&res.positions_arc),
+                Arc::clone(&res.kept_indices),
+            );
+            res.last_eye = self.eye;
+        } else if eye_moved {
+            // Non-blocking: keep drawing the previous order until the worker swaps.
+            res.pending_sort_gen = self.gpu.sorter.submit(
+                res.scene_epoch,
+                self.view,
+                Arc::clone(&res.positions_arc),
+                Arc::clone(&res.kept_indices),
+            );
+            res.last_eye = self.eye;
+        }
+
+        if let Some(done) = self.gpu.sorter.take_ready(1) {
+            // Reject sorts from a superseded scene upload / clear.
+            if done.scene_epoch == res.scene_epoch {
+                upload_indices(device, queue, res, &done.indices);
+                res.instance_count = done.indices.len() as u32;
+                res.indices = done.indices;
+            }
         }
 
         let uniforms = Uniforms {
@@ -213,6 +318,7 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
                 self.rect.width().max(1.0),
                 self.rect.height().max(1.0),
             ],
+            camera_pos: [self.eye.x, self.eye.y, self.eye.z, 0.0],
         };
         queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         queue.write_buffer(&res.studio_uniform_buf, 0, bytemuck::bytes_of(&self.studio));
@@ -247,7 +353,11 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
         render_pass.set_pipeline(&res.studio_pipeline);
         render_pass.set_bind_group(0, &res.studio_bind_group, &[]);
         render_pass.draw(0..3, 0..1);
-        if res.instance_count > 0 && res.splat_buf.is_some() && res.index_buf.is_some() {
+        if res.instance_count > 0
+            && res.splat_buf.is_some()
+            && res.sh_rest_buf.is_some()
+            && res.index_buf.is_some()
+        {
             render_pass.set_pipeline(&res.pipeline);
             render_pass.set_bind_group(0, &res.bind_group, &[]);
             render_pass.draw(0..4, 0..res.instance_count);
@@ -304,6 +414,16 @@ pub fn warm_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, gpu: &V
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -352,6 +472,12 @@ pub fn warm_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, gpu: &V
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let sh_rest_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("splat_sh_rest_empty"),
+        size: 96,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     let index_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("splat_indices_empty"),
         size: 16,
@@ -364,6 +490,7 @@ pub fn warm_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, gpu: &V
         &uniform_buf,
         &splat_buf,
         &index_buf,
+        &sh_rest_buf,
     );
 
     let studio_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -516,15 +643,21 @@ pub fn warm_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, gpu: &V
         bind_group,
         splat_buf: Some(splat_buf),
         splat_capacity: 64,
+        sh_rest_buf: Some(sh_rest_buf),
+        sh_rest_capacity: 96,
         index_buf: Some(index_buf),
         index_capacity: 16,
         instance_count: 0,
         positions: Vec::new(),
         scales: Vec::new(),
         indices: Vec::new(),
+        kept_indices: Arc::new(Vec::new()),
+        positions_arc: Arc::new(Vec::new()),
         last_eye: Vec3::splat(f32::NAN),
         splats_dirty: false,
-        last_filter: None,
+        last_cull_key: None,
+        pending_sort_gen: 0,
+        scene_epoch: 0,
         studio_pipeline,
         studio_uniform_buf,
         studio_bind_group,
@@ -542,6 +675,7 @@ fn make_bind_group(
     uniform_buf: &wgpu::Buffer,
     splat_buf: &wgpu::Buffer,
     index_buf: &wgpu::Buffer,
+    sh_rest_buf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("splat_bind_group"),
@@ -559,8 +693,29 @@ fn make_bind_group(
                 binding: 2,
                 resource: index_buf.as_entire_binding(),
             },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: sh_rest_buf.as_entire_binding(),
+            },
         ],
     })
+}
+
+fn rebuild_bind_group(device: &wgpu::Device, res: &mut GpuResources) {
+    if let (Some(splat), Some(index), Some(sh)) = (
+        res.splat_buf.as_ref(),
+        res.index_buf.as_ref(),
+        res.sh_rest_buf.as_ref(),
+    ) {
+        res.bind_group = make_bind_group(
+            device,
+            &res.bind_group_layout,
+            &res.uniform_buf,
+            splat,
+            index,
+            sh,
+        );
+    }
 }
 
 fn wire_vertices_for_obb(obb: &Obb) -> Vec<WireVertex> {
@@ -574,16 +729,18 @@ fn upload_splats(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     res: &mut GpuResources,
-    data: &[GpuGaussian],
+    data: &PendingUpload,
 ) {
-    res.positions = data.iter().map(|g| g.position).collect();
-    res.scales = data.iter().map(|g| g.scale).collect();
-    res.instance_count = data.len() as u32;
-    let bytes = bytemuck::cast_slice(data);
-    let need = bytes.len().max(64) as u64;
-    let realloc = res.splat_buf.is_none() || res.splat_capacity < need;
-    if realloc {
-        let capacity = need.next_power_of_two().max(64);
+    res.positions = data.gaussians.iter().map(|g| g.position).collect();
+    res.scales = data.gaussians.iter().map(|g| g.scale).collect();
+    res.positions_arc = Arc::new(res.positions.clone());
+    res.instance_count = data.gaussians.len() as u32;
+
+    let splat_bytes = bytemuck::cast_slice(&data.gaussians);
+    let splat_need = (splat_bytes.len() as u64).max(64);
+    let mut realloc = false;
+    if res.splat_buf.is_none() || res.splat_capacity < splat_need {
+        let capacity = storage_buffer_capacity(splat_need, 64);
         let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("splat_storage"),
             contents: &vec![0u8; capacity as usize],
@@ -591,23 +748,35 @@ fn upload_splats(
         });
         res.splat_capacity = capacity;
         res.splat_buf = Some(buf);
+        realloc = true;
     }
     if let Some(buf) = res.splat_buf.as_ref() {
-        if !bytes.is_empty() {
-            queue.write_buffer(buf, 0, bytes);
+        if !splat_bytes.is_empty() {
+            queue.write_buffer(buf, 0, splat_bytes);
         }
     }
-    // Bind group must track the live splat + index buffers.
-    if realloc {
-        if let (Some(splat), Some(index)) = (res.splat_buf.as_ref(), res.index_buf.as_ref()) {
-            res.bind_group = make_bind_group(
-                device,
-                &res.bind_group_layout,
-                &res.uniform_buf,
-                splat,
-                index,
-            );
+
+    let sh_bytes = bytemuck::cast_slice(&data.sh_rest);
+    let sh_need = (sh_bytes.len() as u64).max(96);
+    if res.sh_rest_buf.is_none() || res.sh_rest_capacity < sh_need {
+        let capacity = storage_buffer_capacity(sh_need, 96);
+        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("splat_sh_rest"),
+            contents: &vec![0u8; capacity as usize],
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        res.sh_rest_capacity = capacity;
+        res.sh_rest_buf = Some(buf);
+        realloc = true;
+    }
+    if let Some(buf) = res.sh_rest_buf.as_ref() {
+        if !sh_bytes.is_empty() {
+            queue.write_buffer(buf, 0, sh_bytes);
         }
+    }
+
+    if realloc {
+        rebuild_bind_group(device, res);
     }
 }
 
@@ -618,10 +787,10 @@ fn upload_indices(
     indices: &[u32],
 ) {
     let bytes = bytemuck::cast_slice(indices);
-    let need = bytes.len().max(16) as u64;
+    let need = (bytes.len() as u64).max(16);
     let realloc = res.index_buf.is_none() || res.index_capacity < need;
     if realloc {
-        let capacity = need.next_power_of_two().max(16);
+        let capacity = storage_buffer_capacity(need, 16);
         let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("splat_indices"),
             contents: &vec![0u8; capacity as usize],
@@ -629,15 +798,7 @@ fn upload_indices(
         });
         res.index_capacity = capacity;
         res.index_buf = Some(buf);
-        if let (Some(splat), Some(index)) = (res.splat_buf.as_ref(), res.index_buf.as_ref()) {
-            res.bind_group = make_bind_group(
-                device,
-                &res.bind_group_layout,
-                &res.uniform_buf,
-                splat,
-                index,
-            );
-        }
+        rebuild_bind_group(device, res);
     }
     if let Some(buf) = res.index_buf.as_ref() {
         if !bytes.is_empty() {
@@ -881,21 +1042,27 @@ struct Uniforms {
     view_proj: mat4x4<f32>,
     view: mat4x4<f32>,
     viewport: vec4<f32>, // fx, fy, width, height
+    camera_pos: vec4<f32>,
 };
 
 struct Gaussian {
     position: vec3<f32>,
     opacity: f32,
     scale: vec3<f32>,
-    _pad0: f32,
+    sh_degree: u32,
     rotation: vec4<f32>,
-    color: vec3<f32>,
+    f_dc: vec3<f32>,
     _pad1: f32,
+};
+
+struct ShRest {
+    packed: array<u32, 24>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var<storage, read> splats: array<Gaussian>;
 @group(0) @binding(2) var<storage, read> indices: array<u32>;
+@group(0) @binding(3) var<storage, read> sh_rests: array<ShRest>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -903,6 +1070,25 @@ struct VsOut {
     @location(1) conic: vec3<f32>,
     @location(2) color: vec4<f32>,
 };
+
+const SH_C0: f32 = 0.28209479177387814;
+const SH_C1: f32 = 0.4886025119029199;
+const SH_C2: array<f32, 5> = array<f32, 5>(
+    1.0925484305920792,
+    -1.0925484305920792,
+    0.31539156525252005,
+    -1.0925484305920792,
+    0.5462742152960396,
+);
+const SH_C3: array<f32, 7> = array<f32, 7>(
+    -0.5900435899266435,
+    2.890611442640554,
+    -0.4570457994644658,
+    0.3731763325901154,
+    -0.4570457994644658,
+    1.445305721320277,
+    -0.5900435899266435,
+);
 
 fn quat_to_mat(q: vec4<f32>) -> mat3x3<f32> {
     let w = q.x;
@@ -935,6 +1121,63 @@ fn cov3d_from_trs(scale: vec3<f32>, rot: vec4<f32>) -> mat3x3<f32> {
     return m * transpose(m);
 }
 
+fn sh_rest_at(rest: ShRest, i: u32) -> f32 {
+    let word = rest.packed[i / 2u];
+    let pair = unpack2x16float(word);
+    if ((i % 2u) == 0u) {
+        return pair.x;
+    }
+    return pair.y;
+}
+
+fn eval_sh_rgb(g: Gaussian, rest: ShRest, dir: vec3<f32>) -> vec3<f32> {
+    let x = dir.x;
+    let y = dir.y;
+    let z = dir.z;
+    var rgb = SH_C0 * g.f_dc;
+    if (g.sh_degree == 0u) {
+        return max(rgb + vec3<f32>(0.5), vec3<f32>(0.0));
+    }
+    // Fixed 15-per-channel layout (reindexed from PLY stride 3/8/15 at load).
+    let r1 = sh_rest_at(rest, 0u);
+    let g1 = sh_rest_at(rest, 15u);
+    let b1 = sh_rest_at(rest, 30u);
+    let r2 = sh_rest_at(rest, 1u);
+    let g2 = sh_rest_at(rest, 16u);
+    let b2 = sh_rest_at(rest, 31u);
+    let r3 = sh_rest_at(rest, 2u);
+    let g3 = sh_rest_at(rest, 17u);
+    let b3 = sh_rest_at(rest, 32u);
+    rgb = rgb - SH_C1 * y * vec3<f32>(r1, g1, b1)
+              + SH_C1 * z * vec3<f32>(r2, g2, b2)
+              - SH_C1 * x * vec3<f32>(r3, g3, b3);
+    if (g.sh_degree >= 2u) {
+        let xx = x * x;
+        let yy = y * y;
+        let zz = z * z;
+        let xy = x * y;
+        let yz = y * z;
+        let xz = x * z;
+        rgb = rgb
+            + SH_C2[0] * xy * vec3<f32>(sh_rest_at(rest, 3u), sh_rest_at(rest, 18u), sh_rest_at(rest, 33u))
+            + SH_C2[1] * yz * vec3<f32>(sh_rest_at(rest, 4u), sh_rest_at(rest, 19u), sh_rest_at(rest, 34u))
+            + SH_C2[2] * (2.0 * zz - xx - yy) * vec3<f32>(sh_rest_at(rest, 5u), sh_rest_at(rest, 20u), sh_rest_at(rest, 35u))
+            + SH_C2[3] * xz * vec3<f32>(sh_rest_at(rest, 6u), sh_rest_at(rest, 21u), sh_rest_at(rest, 36u))
+            + SH_C2[4] * (xx - yy) * vec3<f32>(sh_rest_at(rest, 7u), sh_rest_at(rest, 22u), sh_rest_at(rest, 37u));
+        if (g.sh_degree >= 3u) {
+            rgb = rgb
+                + SH_C3[0] * y * (3.0 * xx - yy) * vec3<f32>(sh_rest_at(rest, 8u), sh_rest_at(rest, 23u), sh_rest_at(rest, 38u))
+                + SH_C3[1] * xy * z * vec3<f32>(sh_rest_at(rest, 9u), sh_rest_at(rest, 24u), sh_rest_at(rest, 39u))
+                + SH_C3[2] * y * (4.0 * zz - xx - yy) * vec3<f32>(sh_rest_at(rest, 10u), sh_rest_at(rest, 25u), sh_rest_at(rest, 40u))
+                + SH_C3[3] * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * vec3<f32>(sh_rest_at(rest, 11u), sh_rest_at(rest, 26u), sh_rest_at(rest, 41u))
+                + SH_C3[4] * x * (4.0 * zz - xx - yy) * vec3<f32>(sh_rest_at(rest, 12u), sh_rest_at(rest, 27u), sh_rest_at(rest, 42u))
+                + SH_C3[5] * z * (xx - yy) * vec3<f32>(sh_rest_at(rest, 13u), sh_rest_at(rest, 28u), sh_rest_at(rest, 43u))
+                + SH_C3[6] * x * (xx - 3.0 * yy) * vec3<f32>(sh_rest_at(rest, 14u), sh_rest_at(rest, 29u), sh_rest_at(rest, 44u));
+        }
+    }
+    return max(rgb + vec3<f32>(0.5), vec3<f32>(0.0));
+}
+
 @vertex
 fn vs_main(
     @builtin(vertex_index) vid: u32,
@@ -947,10 +1190,15 @@ fn vs_main(
         vec2<f32>( 1.0,  1.0),
     );
     let corner = corners[vid];
-    let g = splats[indices[iid]];
+    let idx = indices[iid];
+    let g = splats[idx];
+    let rest = sh_rests[idx];
+
+    let view_dir = normalize(g.position - u.camera_pos.xyz);
+    let rgb = eval_sh_rgb(g, rest, view_dir);
 
     var out: VsOut;
-    out.color = vec4<f32>(g.color, g.opacity);
+    out.color = vec4<f32>(rgb, g.opacity);
 
     let mean_cam = u.view * vec4<f32>(g.position, 1.0);
     if (mean_cam.z > -0.05) {
@@ -998,7 +1246,7 @@ fn vs_main(
         return out;
     }
     let compensation = sqrt(max(0.0, det_orig / det_blur));
-    out.color = vec4<f32>(g.color, g.opacity * compensation);
+    out.color = vec4<f32>(rgb, g.opacity * compensation);
     let det_inv = 1.0 / det_blur;
     out.conic = vec3<f32>(c * det_inv, -b * det_inv, a * det_inv);
 
@@ -1010,8 +1258,10 @@ fn vs_main(
     let height = max(u.viewport.w, 1.0);
     // Clamp screen-space radius so giant cov never covers the whole frame.
     let max_radius = 0.35 * max(max(width, height), 1.0);
-    let radius1 = min(3.0 * sqrt(lambda1), max_radius);
-    let radius2 = min(3.0 * sqrt(max(lambda2, 0.1)), max_radius);
+    // Opacity-aware quad extent (replaces fixed 3σ): sqrt(2 ln(255 α)), max 3.
+    let extent_sigma = min(3.0, sqrt(2.0 * log(max(255.0 * g.opacity, 1.0001))));
+    let radius1 = min(extent_sigma * sqrt(lambda1), max_radius);
+    let radius2 = min(extent_sigma * sqrt(max(lambda2, 0.1)), max_radius);
 
     var axis1 = vec2<f32>(1.0, 0.0);
     if (abs(b) > 1e-6 || abs(a - lambda1) > 1e-6) {

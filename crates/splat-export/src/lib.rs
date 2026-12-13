@@ -102,9 +102,10 @@ pub fn filter_raw_gaussians(gaussians: &[RawGaussian], filter: &CropFilter) -> V
     if !filter.culling_active() {
         return gaussians.to_vec();
     }
+    let r = filter.obb.rotation_matrix();
     gaussians
         .iter()
-        .filter(|g| filter.keeps(g.position, scale_linear_from_log(g.scales_log)))
+        .filter(|g| filter.keeps_with_rotation(g.position, scale_linear_from_log(g.scales_log), &r))
         .cloned()
         .collect()
 }

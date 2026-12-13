@@ -1,8 +1,9 @@
 //! Minimal 3DGS PLY loader (ASCII + binary little-endian).
 //!
-//! Parses `x/y/z`, `scale_0..2`, `rot_0..3`, `opacity`, `f_dc_0..2`. Higher-order
-//! SH (`f_rest_*`) is optional and ignored for SH0 viewport color.
+//! Parses `x/y/z`, `scale_0..2`, `rot_0..3`, `opacity`, `f_dc_0..2`, and optional
+//! `f_rest_0..44` (degree-3). Missing rest → SH-0 fallback (live_preview / SPZ).
 
+use crate::sh::reindex_sh_rest_to_15;
 use crate::{Gaussian, SplatScene, ViewerError};
 use glam::Vec3;
 use std::fs::File;
@@ -72,6 +73,8 @@ struct VertexLayout {
     rot_1: Option<FieldLoc>,
     rot_2: Option<FieldLoc>,
     rot_3: Option<FieldLoc>,
+    /// Up to 45 `f_rest_*` locations (degree 3). Empty → SH-0.
+    f_rest: Vec<FieldLoc>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -224,6 +227,9 @@ impl VertexLayout {
             rot_1: loc("rot_1"),
             rot_2: loc("rot_2"),
             rot_3: loc("rot_3"),
+            f_rest: (0..45)
+                .filter_map(|i| loc(&format!("f_rest_{i}")))
+                .collect(),
         })
     }
 }
@@ -281,15 +287,6 @@ fn read_f32_field(fields: &[&str], loc: Option<FieldLoc>, default: f32) -> f32 {
         .unwrap_or(default)
 }
 
-fn sh0_rgb(f_dc_0: f32, f_dc_1: f32, f_dc_2: f32) -> [f32; 3] {
-    const SH_C0: f32 = 0.282_094_79;
-    [
-        (0.5 + SH_C0 * f_dc_0).clamp(0.0, 1.0),
-        (0.5 + SH_C0 * f_dc_1).clamp(0.0, 1.0),
-        (0.5 + SH_C0 * f_dc_2).clamp(0.0, 1.0),
-    ]
-}
-
 fn normalize_quat(w: f32, x: f32, y: f32, z: f32) -> [f32; 4] {
     let len = (w * w + x * x + y * y + z * z).sqrt();
     if len < 1e-8 {
@@ -302,6 +299,8 @@ fn normalize_quat(w: f32, x: f32, y: f32, z: f32) -> [f32; 4] {
 struct RawVertex {
     position: [f32; 3],
     f_dc: [f32; 3],
+    sh_rest: [f32; 45],
+    sh_degree: u8,
     opacity_logit: f32,
     scale_log: [f32; 3],
     rotation: [f32; 4],
@@ -309,9 +308,13 @@ struct RawVertex {
 
 fn gaussian_from_raw(raw: RawVertex) -> Gaussian {
     let opacity = (1.0 / (1.0 + (-raw.opacity_logit).exp())).clamp(0.0, 1.0);
+    // PLY rest uses degree stride (3/8/15); store fixed 15-per-channel for GPU.
+    let sh_rest = reindex_sh_rest_to_15(raw.sh_degree, &raw.sh_rest);
     Gaussian {
         position: Vec3::from_array(raw.position),
-        color: sh0_rgb(raw.f_dc[0], raw.f_dc[1], raw.f_dc[2]),
+        f_dc: raw.f_dc,
+        sh_rest,
+        sh_degree: raw.sh_degree,
         opacity,
         scale: Vec3::new(
             raw.scale_log[0].exp(),
@@ -327,10 +330,39 @@ fn gaussian_from_raw(raw: RawVertex) -> Gaussian {
     }
 }
 
+fn sh_degree_from_rest_count(n: usize) -> u8 {
+    match n {
+        0 => 0,
+        1..=9 => 1,
+        10..=24 => 2,
+        _ => 3,
+    }
+}
+
+fn read_sh_rest_fields(layout: &VertexLayout, fields: &[&str]) -> ([f32; 45], u8) {
+    let mut rest = [0.0f32; 45];
+    for (i, loc) in layout.f_rest.iter().enumerate().take(45) {
+        rest[i] = fields
+            .get(loc.index)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0);
+    }
+    (rest, sh_degree_from_rest_count(layout.f_rest.len()))
+}
+
+fn read_sh_rest_binary(layout: &VertexLayout, buf: &[u8]) -> Result<([f32; 45], u8), ViewerError> {
+    let mut rest = [0.0f32; 45];
+    for (i, loc) in layout.f_rest.iter().enumerate().take(45) {
+        rest[i] = read_f32_bytes(buf, *loc)?;
+    }
+    Ok((rest, sh_degree_from_rest_count(layout.f_rest.len())))
+}
+
 fn gaussian_from_fields(layout: &VertexLayout, fields: &[&str]) -> Option<Gaussian> {
     let x: f32 = fields.get(layout.x.index)?.parse().ok()?;
     let y: f32 = fields.get(layout.y.index)?.parse().ok()?;
     let z: f32 = fields.get(layout.z.index)?.parse().ok()?;
+    let (sh_rest, sh_degree) = read_sh_rest_fields(layout, fields);
     Some(gaussian_from_raw(RawVertex {
         position: [x, y, z],
         f_dc: [
@@ -338,6 +370,8 @@ fn gaussian_from_fields(layout: &VertexLayout, fields: &[&str]) -> Option<Gaussi
             read_f32_field(fields, layout.f_dc_1, 0.0),
             read_f32_field(fields, layout.f_dc_2, 0.0),
         ],
+        sh_rest,
+        sh_degree,
         opacity_logit: read_f32_field(fields, layout.opacity, 0.0),
         scale_log: [
             read_f32_field(fields, layout.scale_0, -5.0),
@@ -360,6 +394,7 @@ fn gaussian_from_binary(layout: &VertexLayout, buf: &[u8]) -> Result<Gaussian, V
             None => Ok(default),
         }
     };
+    let (sh_rest, sh_degree) = read_sh_rest_binary(layout, buf)?;
     Ok(gaussian_from_raw(RawVertex {
         position: [
             read_f32_bytes(buf, layout.x)?,
@@ -371,6 +406,8 @@ fn gaussian_from_binary(layout: &VertexLayout, buf: &[u8]) -> Result<Gaussian, V
             get(layout.f_dc_1, 0.0)?,
             get(layout.f_dc_2, 0.0)?,
         ],
+        sh_rest,
+        sh_degree,
         opacity_logit: get(layout.opacity, 0.0)?,
         scale_log: [
             get(layout.scale_0, -5.0)?,
@@ -433,12 +470,42 @@ fn read_binary_le<R: Read>(
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::path::PathBuf;
+
+    fn test_tmp_root() -> PathBuf {
+        if let Ok(raw) = std::env::var("ROUND3DSPLAT_TEST_TMP") {
+            let p = PathBuf::from(raw);
+            let _ = std::fs::create_dir_all(&p);
+            return p;
+        }
+        if let Ok(cargo) = std::env::var("CARGO_TARGET_DIR") {
+            let p = PathBuf::from(cargo).join("test-tmp");
+            let _ = std::fs::create_dir_all(&p);
+            return p;
+        }
+        let p = PathBuf::from(r"D:\_CursorProjects\tmp").join("test-tmp");
+        let _ = std::fs::create_dir_all(&p);
+        p
+    }
+
+    fn test_temp_dir(label: &str) -> PathBuf {
+        let dir = test_tmp_root().join(format!(
+            "r3d-ply-{}-{}-{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn loads_ascii_anisotropic_ply() {
-        let dir = std::env::temp_dir().join(format!("r3d-ply-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_temp_dir("ascii");
         let path = dir.join("tiny.ply");
         let mut f = File::create(&path).unwrap();
         write!(
@@ -450,10 +517,66 @@ mod tests {
         assert_eq!(scene.len(), 2);
         assert!(scene.source.ends_with("tiny.ply"));
         let g0 = scene.gaussians[0];
+        assert_eq!(g0.sh_degree, 0);
         assert!((g0.rotation[0] - 1.0).abs() < 1e-5);
         assert!((g0.scale.x - (-4.0f32).exp()).abs() < 1e-6);
         let g1 = scene.gaussians[1];
         assert!(g1.scale.z < g1.scale.x); // anisotropic
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_ascii_sh3_rest_when_present() {
+        let dir = test_temp_dir("sh3");
+        let path = dir.join("sh3.ply");
+        let mut header = String::from(
+            "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nproperty float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n",
+        );
+        for i in 0..45 {
+            header.push_str(&format!("property float f_rest_{i}\n"));
+        }
+        header.push_str(
+            "property float opacity\nproperty float scale_0\nproperty float scale_1\nproperty float scale_2\nproperty float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\nend_header\n",
+        );
+        let mut body = String::from("0 0 0 0.1 -0.2 0.05 ");
+        for i in 0..45 {
+            body.push_str(&format!("{} ", (i as f32) * 0.01));
+        }
+        body.push_str("0 -4 -4 -4 1 0 0 0\n");
+        let mut f = File::create(&path).unwrap();
+        write!(f, "{header}{body}").unwrap();
+        let scene = load_ply(&path).unwrap();
+        let g = scene.gaussians[0];
+        assert_eq!(g.sh_degree, 3);
+        assert!((g.f_dc[0] - 0.1).abs() < 1e-5);
+        assert!((g.sh_rest[0] - 0.0).abs() < 1e-5);
+        assert!((g.sh_rest[44] - 0.44).abs() < 1e-5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_deg1_rest_reindexed_to_15() {
+        let dir = test_temp_dir("sh1");
+        let path = dir.join("sh1.ply");
+        let mut header = String::from(
+            "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nproperty float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n",
+        );
+        for i in 0..9 {
+            header.push_str(&format!("property float f_rest_{i}\n"));
+        }
+        header.push_str(
+            "property float opacity\nproperty float scale_0\nproperty float scale_1\nproperty float scale_2\nproperty float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\nend_header\n",
+        );
+        // R=1,2,3 G=4,5,6 B=7,8,9
+        let body = "0 0 0 0 0 0 1 2 3 4 5 6 7 8 9 0 -4 -4 -4 1 0 0 0\n";
+        let mut f = File::create(&path).unwrap();
+        write!(f, "{header}{body}").unwrap();
+        let g = load_ply(&path).unwrap().gaussians[0];
+        assert_eq!(g.sh_degree, 1);
+        assert!((g.sh_rest[0] - 1.0).abs() < 1e-5);
+        assert!((g.sh_rest[15] - 4.0).abs() < 1e-5);
+        assert!((g.sh_rest[30] - 7.0).abs() < 1e-5);
+        assert!((g.sh_rest[3]).abs() < 1e-5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -210,8 +210,14 @@ impl Obb {
     }
 
     /// `abs(R^T * (p - center)) <= size/2` (inclusive).
+    ///
+    /// Prefer [`Self::contains_with_rotation`] in hot loops — this recomputes `R`.
     pub fn contains(&self, p: [f32; 3]) -> bool {
-        let r = self.rotation_matrix();
+        self.contains_with_rotation(p, &self.rotation_matrix())
+    }
+
+    /// Like [`Self::contains`] with a precomputed [`Self::rotation_matrix`].
+    pub fn contains_with_rotation(&self, p: [f32; 3], r: &[[f32; 3]; 3]) -> bool {
         let d = [
             p[0] - self.center[0],
             p[1] - self.center[1],
@@ -638,11 +644,22 @@ impl CropFilter {
     }
 
     /// True when the mean lies more than `EXTENT_SIGMA_PAST_OBB * sigma` outside the OBB.
+    ///
+    /// Prefer [`Self::is_3sigma_past_obb_with_rotation`] in hot loops.
     pub fn is_3sigma_past_obb(&self, position: [f32; 3], sigma: f32) -> bool {
+        self.is_3sigma_past_obb_with_rotation(position, sigma, &self.obb.rotation_matrix())
+    }
+
+    /// Like [`Self::is_3sigma_past_obb`] with a precomputed OBB rotation matrix.
+    pub fn is_3sigma_past_obb_with_rotation(
+        &self,
+        position: [f32; 3],
+        sigma: f32,
+        r: &[[f32; 3]; 3],
+    ) -> bool {
         if sigma <= 1e-12 {
-            return !self.obb.contains(position);
+            return !self.obb.contains_with_rotation(position, r);
         }
-        let r = self.obb.rotation_matrix();
         let d = [
             position[0] - self.obb.center[0],
             position[1] - self.obb.center[1],
@@ -664,7 +681,17 @@ impl CropFilter {
     }
 
     pub fn keeps(&self, position: [f32; 3], scale_linear: [f32; 3]) -> bool {
-        if self.crop_enabled && !self.obb.contains(position) {
+        self.keeps_with_rotation(position, scale_linear, &self.obb.rotation_matrix())
+    }
+
+    /// Like [`Self::keeps`] with a precomputed OBB rotation (one `sin/cos` set per crop update).
+    pub fn keeps_with_rotation(
+        &self,
+        position: [f32; 3],
+        scale_linear: [f32; 3],
+        r: &[[f32; 3]; 3],
+    ) -> bool {
+        if self.crop_enabled && !self.obb.contains_with_rotation(position, r) {
             return false;
         }
         // Giant-scale / 3σ-past cull only when crop is enabled (object export path).
@@ -678,7 +705,7 @@ impl CropFilter {
             if m > limit {
                 return false;
             }
-            if self.is_3sigma_past_obb(position, m) {
+            if self.is_3sigma_past_obb_with_rotation(position, m, r) {
                 return false;
             }
         } else if self.max_scale_enabled && !self.crop_enabled {
@@ -691,12 +718,32 @@ impl CropFilter {
         true
     }
 
+    /// Indices that pass the crop/scale filter. Computes OBB `R` once.
+    pub fn kept_indices(&self, positions: &[[f32; 3]], scales_linear: &[[f32; 3]]) -> Vec<u32> {
+        let total = positions.len().min(scales_linear.len());
+        if !self.culling_active() {
+            return (0..total as u32).collect();
+        }
+        let r = self.obb.rotation_matrix();
+        let mut out = Vec::with_capacity(total);
+        for i in 0..total {
+            if self.keeps_with_rotation(positions[i], scales_linear[i], &r) {
+                out.push(i as u32);
+            }
+        }
+        out
+    }
+
     /// Keep count / total for HUD + export preview.
     pub fn count_kept(&self, positions: &[[f32; 3]], scales_linear: &[[f32; 3]]) -> (usize, usize) {
         let total = positions.len().min(scales_linear.len());
+        if !self.culling_active() {
+            return (total, total);
+        }
+        let r = self.obb.rotation_matrix();
         let mut kept = 0usize;
         for i in 0..total {
-            if self.keeps(positions[i], scales_linear[i]) {
+            if self.keeps_with_rotation(positions[i], scales_linear[i], &r) {
                 kept += 1;
             }
         }
