@@ -9,8 +9,9 @@ mod theme;
 
 use eframe::egui;
 use splat_app::{
-    spawn_pipeline_thread, spawn_status_http, stamp_now, CropObbStatus, LiveStatusSnapshot,
-    PipelineCliArgs, ProgressPanel, RunStage, StatusHub, UiPipelineMsg,
+    clear_scene_session, runtime_state_recent_files_path, spawn_pipeline_thread, spawn_status_http,
+    stamp_now, CropObbStatus, LiveStatusSnapshot, PipelineCliArgs, ProgressPanel, RecentFiles,
+    RunStage, StatusHub, UiPipelineMsg,
 };
 use splat_core::{
     angle_delta_rad, closest_ray_axis_params, orthonormal_basis, ray_plane_intersect,
@@ -180,6 +181,8 @@ struct Round3DSplatApp {
     /// Live readout shown in the floating cursor pill while dragging.
     gizmo_readout: Option<String>,
     file_popover_open: bool,
+    /// Open Recent MRU (`runtime_state/recent_files.json`).
+    recent: RecentFiles,
     progress: ProgressPanel,
     /// Live status hub (HTTP + `runtime_state/live_status.json`).
     status_hub: StatusHub,
@@ -243,6 +246,15 @@ impl Round3DSplatApp {
             gizmo_hover_move: None,
             gizmo_readout: None,
             file_popover_open: false,
+            recent: runtime_state_recent_files_path()
+                .map(|p| {
+                    let mut r = RecentFiles::load(&p);
+                    if r.drop_missing() {
+                        let _ = r.save(&p);
+                    }
+                    r
+                })
+                .unwrap_or_default(),
             progress: ProgressPanel::default(),
             status_hub: StatusHub::new(),
         };
@@ -545,6 +557,8 @@ impl Round3DSplatApp {
                 splat,
                 project_root,
             } => {
+                // Remember what the user opened (dropped path), not only the resolved PLY.
+                self.record_recent(path);
                 if let Some(root) = project_root {
                     self.project_root = root.display().to_string();
                     self.status = format!("Opened export {}", root.display());
@@ -569,11 +583,113 @@ impl Round3DSplatApp {
                     p.display()
                 );
             }
-            DropIngest::SetInput(p) => self.set_input_path(p),
+            DropIngest::SetInput(p) => {
+                self.record_recent(p.clone());
+                self.set_input_path(p);
+            }
             DropIngest::Ignored(p) => {
                 self.status = format!("Ignored drop: {}", p.display());
             }
         }
+    }
+
+    fn record_recent(&mut self, path: PathBuf) {
+        self.recent.record(path);
+        self.persist_recent();
+    }
+
+    fn persist_recent(&self) {
+        let Some(path) = runtime_state_recent_files_path() else {
+            return;
+        };
+        if let Err(e) = self.recent.save(&path) {
+            tracing::debug!("recent_files.json save: {e}");
+        }
+    }
+
+    fn refresh_recent_missing(&mut self) {
+        if self.recent.drop_missing() {
+            self.persist_recent();
+        }
+    }
+
+    fn run_active(&self) -> bool {
+        self.pipeline_rx.is_some() || self.progress.is_running() || self.export_busy
+    }
+
+    /// Reset viewer + session to the empty drop-card state (Clear Scene / Ctrl+N).
+    fn clear_scene(&mut self) {
+        if self.run_active() {
+            self.status = "Cancel or finish the current run before clearing the scene.".into();
+            return;
+        }
+        // Abandon in-flight PLY loads (no worker). Leave pipeline alone (guarded above).
+        self.ply_rx = None;
+        self.ply_loading = false;
+        self.ply_hot_swap = false;
+        self.export_rx = None;
+        self.last_export_path = None;
+
+        let mut has_scene = self.scene.is_some();
+        clear_scene_session(
+            &mut self.input_path,
+            &mut self.project_root,
+            &mut self.ply_path,
+            &mut self.status,
+            &mut self.progress.error,
+            &mut self.progress.success,
+            &mut has_scene,
+        );
+        debug_assert!(!has_scene);
+
+        self.scene = None;
+        if let Some(gpu) = &self.viewport {
+            gpu.clear();
+        }
+        self.camera = OrbitCamera::default();
+        self.crop = CropFilter::default();
+        self.gizmo_mode = GizmoMode::Resize;
+        self.gizmo_drag = GizmoDrag::None;
+        self.gizmo_hover_face = None;
+        self.gizmo_hover_ring = None;
+        self.gizmo_hover_move = None;
+        self.gizmo_readout = None;
+        self.hud = TrainHud::default();
+        self.project = ProjectManifest::new("untitled", TrainPreset::Quality);
+        self.data_factor = TrainPreset::Quality.train_settings().data_factor;
+        self.progress = ProgressPanel::default();
+    }
+
+    /// Native Open for .ply / video / image files — same ingest as DnD.
+    fn open_file_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Open")
+            .add_filter("Gaussian splat (PLY)", &["ply"])
+            .add_filter("Video", &["mp4", "mov", "mkv", "avi", "webm", "m4v"])
+            .add_filter(
+                "Images",
+                &["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"],
+            )
+            .add_filter("All files", &["*"])
+            .pick_file()
+        {
+            self.ingest_dropped_path(path);
+        }
+    }
+
+    /// Native Open for project / export / media folders — same ingest as DnD.
+    fn open_folder_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Open Folder")
+            .pick_folder()
+        {
+            self.ingest_dropped_path(path);
+        }
+    }
+
+    /// Ctrl+O / Open… — file dialog first; folders via Open… ▸ Folder….
+    fn open_dialog(&mut self) {
+        self.open_file_dialog();
     }
 
     fn set_input_path(&mut self, path: PathBuf) {
@@ -597,23 +713,8 @@ impl Round3DSplatApp {
     }
 
     fn browse_input_folder(&mut self) {
-        if let Some(path) = rfd::FileDialog::new().pick_folder() {
-            if splat_media::is_skipped_output_dir(&path) {
-                self.status =
-                    "That folder is a Round3DSplat output — pick the source folder.".into();
-                return;
-            }
-            self.set_input_path(path);
-        }
-    }
-
-    fn browse_input_video(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Video", &["mp4", "mov", "mkv", "avi", "webm", "m4v"])
-            .pick_file()
-        {
-            self.set_input_path(path);
-        }
+        // Same ingest path as File ▸ Open Folder… / drag-and-drop.
+        self.open_folder_dialog();
     }
 
     fn refresh_view_quality(&mut self) {
@@ -812,6 +913,20 @@ impl eframe::App for Round3DSplatApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
+        }
+
+        // File menu accelerators (Ctrl/Cmd+N Clear Scene, Ctrl/Cmd+O Open…).
+        let (want_clear, want_open) = ctx.input(|i| {
+            let chord = i.modifiers.command; // Ctrl on Windows/Linux, Cmd on macOS
+            (
+                chord && !i.modifiers.shift && i.key_pressed(egui::Key::N),
+                chord && !i.modifiers.shift && i.key_pressed(egui::Key::O),
+            )
+        });
+        if want_clear {
+            self.clear_scene();
+        } else if want_open {
+            self.open_dialog();
         }
 
         // Drag-drop media / PLY ingest.
@@ -1194,10 +1309,18 @@ impl Round3DSplatApp {
             .fixed_pos(origin)
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
-                theme::pill_frame().show(ui, |ui| {
+                let pill = theme::pill_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let label = if self.input_path.is_empty() {
-                            "Round3DSplat".to_string()
+                            if self.ply_path.is_empty() {
+                                "Round3DSplat".to_string()
+                            } else {
+                                Path::new(&self.ply_path)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("PLY")
+                                    .to_string()
+                            }
                         } else {
                             Path::new(&self.input_path)
                                 .file_name()
@@ -1226,52 +1349,146 @@ impl Round3DSplatApp {
                         }
                     });
                 });
+                theme::paint_lit_glass(ui.painter(), pill.response.rect, 22.0);
                 if self.file_popover_open {
                     ui.add_space(6.0);
                     theme::glass_frame().show(ui, |ui| {
-                        ui.set_width(280.0);
-                        theme::section_label(ui, "Input");
-                        ui.horizontal(|ui| {
-                            if ui.button("Browse folder").clicked() {
-                                self.browse_input_folder();
-                                self.file_popover_open = false;
-                            }
-                            if ui.button("Browse video").clicked() {
-                                self.browse_input_video();
-                                self.file_popover_open = false;
-                            }
-                        });
+                        ui.set_width(260.0);
+                        theme::section_label(ui, "File");
+
+                        let run_active = self.run_active();
+                        let clear_resp = ui
+                            .add_enabled(!run_active, file_menu_row("Clear Scene", "Ctrl+N"))
+                            .on_disabled_hover_text(
+                                "Cancel or finish the current run before clearing the scene",
+                            )
+                            .on_hover_text("Reset viewer to the empty drop card");
+                        if clear_resp.clicked() {
+                            self.clear_scene();
+                            self.file_popover_open = false;
+                        }
+
+                        // Open… — File (Ctrl+O) + Folder (project / export / media).
+                        ui.menu_button(
+                            egui::RichText::new("Open…")
+                                .font(theme::body_font())
+                                .color(theme::TEXT_PRIMARY),
+                            |ui| {
+                                if ui
+                                    .add(file_menu_row("File…", "Ctrl+O"))
+                                    .on_hover_text("Open a .ply, video, or image")
+                                    .clicked()
+                                {
+                                    self.open_file_dialog();
+                                    ui.close_menu();
+                                    self.file_popover_open = false;
+                                }
+                                if ui
+                                    .button(
+                                        egui::RichText::new("Folder…")
+                                            .font(theme::body_font())
+                                            .color(theme::TEXT_PRIMARY),
+                                    )
+                                    .on_hover_text("Open a project, export, or images/video folder")
+                                    .clicked()
+                                {
+                                    self.open_folder_dialog();
+                                    ui.close_menu();
+                                    self.file_popover_open = false;
+                                }
+                            },
+                        );
+
+                        self.refresh_recent_missing();
+                        ui.menu_button(
+                            egui::RichText::new("Open Recent")
+                                .font(theme::body_font())
+                                .color(theme::TEXT_PRIMARY),
+                            |ui| {
+                                ui.set_min_width(220.0);
+                                if self.recent.paths().is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("No recent files")
+                                            .font(theme::section_font())
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                } else {
+                                    let entries: Vec<PathBuf> = self.recent.paths().to_vec();
+                                    for path in entries {
+                                        let name = path
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .map(|s| s.to_string())
+                                            .unwrap_or_else(|| path.display().to_string());
+                                        if ui
+                                            .button(
+                                                egui::RichText::new(name)
+                                                    .font(theme::body_font())
+                                                    .color(theme::TEXT_PRIMARY),
+                                            )
+                                            .on_hover_text(path.display().to_string())
+                                            .clicked()
+                                        {
+                                            self.ingest_dropped_path(path);
+                                            ui.close_menu();
+                                            self.file_popover_open = false;
+                                        }
+                                    }
+                                    ui.separator();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !self.recent.paths().is_empty(),
+                                        egui::Button::new(
+                                            egui::RichText::new("Clear Recent")
+                                                .font(theme::body_font())
+                                                .color(theme::TEXT_SECONDARY),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    self.recent.clear();
+                                    self.persist_recent();
+                                    ui.close_menu();
+                                }
+                            },
+                        );
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        theme::section_label(ui, "Paths");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.input_path)
+                                .hint_text("Input")
                                 .font(theme::numeric_font())
                                 .desired_width(f32::INFINITY),
                         );
-                        ui.add_space(6.0);
-                        theme::section_label(ui, "Output");
                         let root_edit = ui.add(
                             egui::TextEdit::singleline(&mut self.project_root)
+                                .hint_text("Output")
                                 .font(theme::numeric_font())
                                 .desired_width(f32::INFINITY),
                         );
                         if root_edit.lost_focus() {
                             self.try_autoload_project_ply();
                         }
-                        ui.add_space(6.0);
-                        theme::section_label(ui, "PLY");
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.ply_path)
+                                    .hint_text("PLY")
                                     .font(theme::numeric_font())
-                                    .desired_width(180.0),
+                                    .desired_width(160.0),
                             );
                             if ui
-                                .add_enabled(!self.ply_loading, egui::Button::new("Load PLY"))
+                                .add_enabled(!self.ply_loading, egui::Button::new("Load"))
                                 .clicked()
                             {
                                 let p = PathBuf::from(self.ply_path.trim());
                                 if p.as_os_str().is_empty() {
                                     self.status = "Set a PLY path first.".into();
                                 } else {
+                                    self.record_recent(p.clone());
                                     self.load_ply_path(&p);
                                     self.file_popover_open = false;
                                 }
@@ -3099,6 +3316,17 @@ fn point_segment_dist(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
     let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
     let proj = a + ab * t;
     p.distance(proj)
+}
+
+/// Sleek File-menu row: label + right-aligned shortcut hint.
+fn file_menu_row(label: &str, shortcut: &str) -> egui::Button<'static> {
+    let text = format!("{label}    {shortcut}");
+    egui::Button::new(
+        egui::RichText::new(text)
+            .font(theme::body_font())
+            .color(theme::TEXT_PRIMARY),
+    )
+    .fill(egui::Color32::TRANSPARENT)
 }
 
 /// How a drag-and-drop path should be ingested (pure; unit-tested).
