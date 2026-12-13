@@ -149,8 +149,9 @@ pub fn spawn_pipeline_thread(
                         )
                     })
                     .unwrap_or_default();
-                let summary = format!(
-                    "{label} {} — frames={} ply={:?} spz={:?} mapper={:?} dry_run={} sfm_only={}{progress}",
+                // Verbose details go to job.log; toast stays short.
+                let verbose = format!(
+                    "{label} {} — frames={} ply={:?} spz={:?} mapper={:?} dry_run={} sfm_only={}{progress}\n",
                     r.job_id.0,
                     r.frames.len(),
                     r.ply,
@@ -159,6 +160,25 @@ pub fn spawn_pipeline_thread(
                     r.dry_run,
                     r.sfm_only
                 );
+                let job_dir = JobSupervisor::job_dir_hint(&args.project_root, &r.job_id);
+                let _ = std::fs::create_dir_all(&job_dir);
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(job_dir.join("job.log"))
+                    .and_then(|mut f| {
+                        use std::io::Write;
+                        f.write_all(verbose.as_bytes())
+                    });
+                let summary = if r.sfm_only {
+                    "SfM preview ready".to_string()
+                } else if args.skip_sfm {
+                    "Train in box complete".to_string()
+                } else if r.dry_run {
+                    "Dry-run complete".to_string()
+                } else {
+                    "Pipeline complete".to_string()
+                };
                 Ok(PipelineUiResult {
                     summary,
                     job_id: r.job_id.0,
@@ -170,9 +190,9 @@ pub fn spawn_pipeline_thread(
             Err(e) => {
                 let msg = e.to_string();
                 if msg.to_ascii_lowercase().contains("cancel") {
-                    Err(format!("{label} cancelled: {msg}"))
+                    Err(format!("{label} cancelled"))
                 } else {
-                    Err(format!("{label} failed: {msg}"))
+                    Err(format!("{label} failed"))
                 }
             }
         };

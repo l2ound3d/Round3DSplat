@@ -582,6 +582,21 @@ pub fn rotate_vec_axis_angle(v: [f32; 3], axis: [f32; 3], angle_rad: f32) -> [f3
 /// Minimum opacity used by robust percentile auto-fit (matches viewer frame).
 pub const ROBUST_MIN_OPACITY: f32 = 0.05;
 
+/// Default max linear scale as a fraction of the crop box's minimum full extent.
+///
+/// Object-centric captures use ~`0.08 * min(sx,sy,sz)` so sky/floater streaks
+/// (often >> box size) are culled while object Gaussians remain.
+pub const EXTENT_MAX_SCALE_FRAC: f32 = 0.08;
+
+/// How many σ past the OBB a mean may sit before extent cull rejects it.
+pub const EXTENT_SIGMA_PAST_OBB: f32 = 3.0;
+
+/// `EXTENT_MAX_SCALE_FRAC * min(size)` (floored away from zero).
+pub fn extent_max_scale_for_size(size: [f32; 3]) -> f32 {
+    let min_dim = size[0].min(size[1]).min(size[2]).max(1e-6);
+    EXTENT_MAX_SCALE_FRAC * min_dim
+}
+
 /// Crop + floater filter applied live in the viewport and at export time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CropFilter {
@@ -590,8 +605,10 @@ pub struct CropFilter {
     pub obb: Obb,
     /// Snapshot used by Reset (filled on auto-fit / load).
     pub obb_reset: Obb,
+    /// Extent-aware max-scale cull (default on).
     pub max_scale_enabled: bool,
     /// Cull when `max(scale_x, scale_y, scale_z)` (linear) exceeds this.
+    /// Synced from the OBB via [`Self::sync_extent_max_scale`] on auto-fit.
     pub max_scale: f32,
 }
 
@@ -603,8 +620,8 @@ impl Default for CropFilter {
             show_wireframe: false,
             obb,
             obb_reset: obb,
-            max_scale_enabled: false,
-            max_scale: 1.0,
+            max_scale_enabled: true,
+            max_scale: extent_max_scale_for_size(obb.size),
         }
     }
 }
@@ -615,13 +632,53 @@ impl CropFilter {
         self.crop_enabled || self.max_scale_enabled
     }
 
+    /// Set `max_scale` from [`extent_max_scale_for_size`] of the current OBB.
+    pub fn sync_extent_max_scale(&mut self) {
+        self.max_scale = extent_max_scale_for_size(self.obb.size);
+    }
+
+    /// True when the mean lies more than `EXTENT_SIGMA_PAST_OBB * sigma` outside the OBB.
+    pub fn is_3sigma_past_obb(&self, position: [f32; 3], sigma: f32) -> bool {
+        if sigma <= 1e-12 {
+            return !self.obb.contains(position);
+        }
+        let r = self.obb.rotation_matrix();
+        let d = [
+            position[0] - self.obb.center[0],
+            position[1] - self.obb.center[1],
+            position[2] - self.obb.center[2],
+        ];
+        let local = [
+            r[0][0] * d[0] + r[1][0] * d[1] + r[2][0] * d[2],
+            r[0][1] * d[0] + r[1][1] * d[1] + r[2][1] * d[2],
+            r[0][2] * d[0] + r[1][2] * d[1] + r[2][2] * d[2],
+        ];
+        let h = self.obb.half_size();
+        let excess = [
+            (local[0].abs() - h[0]).max(0.0),
+            (local[1].abs() - h[1]).max(0.0),
+            (local[2].abs() - h[2]).max(0.0),
+        ];
+        let dist = (excess[0] * excess[0] + excess[1] * excess[1] + excess[2] * excess[2]).sqrt();
+        dist > EXTENT_SIGMA_PAST_OBB * sigma
+    }
+
     pub fn keeps(&self, position: [f32; 3], scale_linear: [f32; 3]) -> bool {
         if self.crop_enabled && !self.obb.contains(position) {
             return false;
         }
         if self.max_scale_enabled {
             let m = scale_linear[0].max(scale_linear[1]).max(scale_linear[2]);
-            if m > self.max_scale {
+            let limit = if self.max_scale > 0.0 {
+                self.max_scale
+            } else {
+                extent_max_scale_for_size(self.obb.size)
+            };
+            if m > limit {
+                return false;
+            }
+            // Reject floaters whose mean is > 3σ past the authored OBB.
+            if self.is_3sigma_past_obb(position, m) {
                 return false;
             }
         }
@@ -642,6 +699,7 @@ impl CropFilter {
 
     pub fn reset_bounds(&mut self) {
         self.obb = self.obb_reset;
+        self.sync_extent_max_scale();
     }
 
     /// Auto-fit AABB (zero rotation) from robust percentiles and remember for Reset.
@@ -650,6 +708,8 @@ impl CropFilter {
         let obb = Obb::from_aabb(aabb);
         self.obb = obb;
         self.obb_reset = obb;
+        self.sync_extent_max_scale();
+        self.max_scale_enabled = true;
     }
 }
 
@@ -798,6 +858,36 @@ mod tests {
 
         f.reset_bounds();
         assert_eq!(f.obb, f.obb_reset);
+    }
+
+    #[test]
+    fn extent_max_scale_default_on_rejects_giants() {
+        // Box size 2 → default limit 0.08 * 2 = 0.16
+        let f = CropFilter::default();
+        assert!(f.max_scale_enabled);
+        assert!((f.max_scale - 0.16).abs() < 1e-5);
+        assert!(f.keeps([0.0, 0.0, 0.0], [0.05, 0.05, 0.05]));
+        assert!(!f.keeps([0.0, 0.0, 0.0], [0.5, 0.05, 0.05]));
+        // 3σ past OBB: mean far outside with tiny scale still rejected by distance.
+        assert!(!f.keeps([10.0, 0.0, 0.0], [0.01, 0.01, 0.01]));
+    }
+
+    #[test]
+    fn auto_fit_syncs_extent_max_scale() {
+        let mut f = CropFilter::default();
+        let positions = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [0.0, 0.0, 0.5],
+        ];
+        let opacities = [1.0, 1.0, 1.0, 1.0];
+        f.auto_fit(&positions, &opacities, 0.0, 1.0);
+        let expected = extent_max_scale_for_size(f.obb.size);
+        assert!((f.max_scale - expected).abs() < 1e-5);
+        assert!(f.max_scale_enabled);
+        // Giant relative to fitted box is culled.
+        assert!(!f.keeps(f.obb.center, [expected * 2.0, 0.01, 0.01]));
     }
 
     #[test]

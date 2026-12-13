@@ -970,33 +970,48 @@ fn vs_main(
     let fx = u.viewport.x;
     let fy = u.viewport.y;
     let jz = 1.0 / t.z;
+    // Column-major perspective Jacobian (WGSL mat3x3 takes columns):
+    //   | fx/z   0    -fx*x/z^2 |
+    //   | 0     fy/z  -fy*y/z^2 |
+    //   | 0      0      0        |
     let j = mat3x3<f32>(
-        vec3<f32>(fx * jz, 0.0, -fx * t.x * jz * jz),
-        vec3<f32>(0.0, fy * jz, -fy * t.y * jz * jz),
-        vec3<f32>(0.0, 0.0, 0.0),
+        vec3<f32>(fx * jz, 0.0, 0.0),
+        vec3<f32>(0.0, fy * jz, 0.0),
+        vec3<f32>(-fx * t.x * jz * jz, -fy * t.y * jz * jz, 0.0),
     );
     let t_mat = j * w;
     let cov = t_mat * cov3d * transpose(t_mat);
-    var a = cov[0][0] + 0.3;
-    var b = cov[0][1];
-    var c = cov[1][1] + 0.3;
-
-    let det = a * c - b * b;
-    if (det <= 1e-8) {
+    // Mip-Splatting / gsplat --antialiased: low-pass + opacity compensation.
+    let eps2d = 0.3;
+    let a0 = cov[0][0];
+    let b0 = cov[0][1];
+    let c0 = cov[1][1];
+    let det_orig = a0 * c0 - b0 * b0;
+    var a = a0 + eps2d;
+    var b = b0;
+    var c = c0 + eps2d;
+    let det_blur = a * c - b * b;
+    if (det_blur <= 1e-8) {
         out.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
         out.pix_offset = vec2<f32>(0.0);
         out.conic = vec3<f32>(1.0, 0.0, 1.0);
         return out;
     }
-    let det_inv = 1.0 / det;
+    let compensation = sqrt(max(0.0, det_orig / det_blur));
+    out.color = vec4<f32>(g.color, g.opacity * compensation);
+    let det_inv = 1.0 / det_blur;
     out.conic = vec3<f32>(c * det_inv, -b * det_inv, a * det_inv);
 
     let mid = 0.5 * (a + c);
     let diag = a - c;
     let lambda1 = mid + sqrt(max(0.1, 0.25 * diag * diag + b * b));
     let lambda2 = mid - sqrt(max(0.1, 0.25 * diag * diag + b * b));
-    let radius1 = 3.0 * sqrt(lambda1);
-    let radius2 = 3.0 * sqrt(max(lambda2, 0.1));
+    let width = max(u.viewport.z, 1.0);
+    let height = max(u.viewport.w, 1.0);
+    // Clamp screen-space radius so giant cov never covers the whole frame.
+    let max_radius = max(max(width, height), 1.0);
+    let radius1 = min(3.0 * sqrt(lambda1), max_radius);
+    let radius2 = min(3.0 * sqrt(max(lambda2, 0.1)), max_radius);
 
     var axis1 = vec2<f32>(1.0, 0.0);
     if (abs(b) > 1e-6 || abs(a - lambda1) > 1e-6) {
@@ -1008,8 +1023,6 @@ fn vs_main(
 
     var center = u.view_proj * vec4<f32>(g.position, 1.0);
     let wclip = max(abs(center.w), 1e-4);
-    let width = max(u.viewport.z, 1.0);
-    let height = max(u.viewport.w, 1.0);
     center.x += (extent.x * 2.0 / width) * wclip;
     center.y += (extent.y * 2.0 / height) * wclip;
     out.clip = center;
@@ -1033,3 +1046,138 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(rgb, alpha);
 }
 "#;
+
+#[cfg(test)]
+mod ewa_math {
+    /// Perspective Jacobian in **column-major** layout matching WGSL `mat3x3` columns.
+    pub fn perspective_jacobian_columns(fx: f32, fy: f32, t: [f32; 3]) -> [[f32; 3]; 3] {
+        let jz = 1.0 / t[2];
+        [
+            [fx * jz, 0.0, 0.0],
+            [0.0, fy * jz, 0.0],
+            [-fx * t[0] * jz * jz, -fy * t[1] * jz * jz, 0.0],
+        ]
+    }
+
+    fn mat3_mul(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+        let mut out = [[0.0f32; 3]; 3];
+        for c in 0..3 {
+            for r in 0..3 {
+                out[c][r] = a[0][r] * b[c][0] + a[1][r] * b[c][1] + a[2][r] * b[c][2];
+            }
+        }
+        out
+    }
+
+    fn mat3_transpose(m: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+        [
+            [m[0][0], m[1][0], m[2][0]],
+            [m[0][1], m[1][1], m[2][1]],
+            [m[0][2], m[1][2], m[2][2]],
+        ]
+    }
+
+    /// Screen-space covariance via EWA: `J * W * Σ * Wᵀ * Jᵀ` (upper-left 2×2).
+    pub fn ewa_cov2d_compensated(
+        j_cols: [[f32; 3]; 3],
+        w_cols: [[f32; 3]; 3],
+        cov3d_cols: [[f32; 3]; 3],
+        eps2d: f32,
+    ) -> (f32, f32, f32, f32) {
+        let t_mat = mat3_mul(j_cols, w_cols);
+        let tmp = mat3_mul(t_mat, cov3d_cols);
+        let cov = mat3_mul(tmp, mat3_transpose(t_mat));
+        let a0 = cov[0][0];
+        let b0 = cov[0][1];
+        let c0 = cov[1][1];
+        let det_orig = a0 * c0 - b0 * b0;
+        let a = a0 + eps2d;
+        let b = b0;
+        let c = c0 + eps2d;
+        let det_blur = a * c - b * b;
+        let compensation = if det_blur > 1e-12 {
+            (det_orig / det_blur).max(0.0).sqrt()
+        } else {
+            0.0
+        };
+        (a, b, c, compensation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ewa_math::*;
+
+    #[test]
+    fn jacobian_columns_match_row_form() {
+        let fx = 800.0;
+        let fy = 600.0;
+        let t = [0.5, -0.25, -2.0];
+        let j = perspective_jacobian_columns(fx, fy, t);
+        let jz = 1.0 / t[2];
+        // Column 0 / 1 are the focal terms; column 2 holds the perspective terms.
+        assert!((j[0][0] - fx * jz).abs() < 1e-5);
+        assert!((j[1][1] - fy * jz).abs() < 1e-5);
+        assert!((j[2][0] - (-fx * t[0] * jz * jz)).abs() < 1e-5);
+        assert!((j[2][1] - (-fy * t[1] * jz * jz)).abs() < 1e-5);
+        assert_eq!(j[0][1], 0.0);
+        assert_eq!(j[0][2], 0.0);
+        assert_eq!(j[1][0], 0.0);
+        assert_eq!(j[1][2], 0.0);
+    }
+
+    #[test]
+    fn ewa_j_cov_jt_isotropic_at_optical_axis() {
+        // Identity view, unit isotropic Σ, mean on -Z axis → diagonal cov2d.
+        let fx = 100.0;
+        let fy = 100.0;
+        let t = [0.0, 0.0, -2.0];
+        let j = perspective_jacobian_columns(fx, fy, t);
+        let w = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let sigma = 0.25f32;
+        let cov3d = [[sigma, 0.0, 0.0], [0.0, sigma, 0.0], [0.0, 0.0, sigma]];
+        let (a, b, c, comp) = ewa_cov2d_compensated(j, w, cov3d, 0.3);
+        // Σ' = (fx/z)² * σ on both diagonals before blur.
+        let expected = (fx / t[2]).powi(2) * sigma;
+        assert!(
+            (a - 0.3 - expected).abs() < 1e-4,
+            "a={a} expected {}",
+            expected + 0.3
+        );
+        assert!((c - 0.3 - expected).abs() < 1e-4);
+        assert!(b.abs() < 1e-5);
+        assert!(comp > 0.0 && comp <= 1.0);
+        // Compensation must shrink opacity when low-pass grows det.
+        let det_orig = expected * expected;
+        let det_blur = (expected + 0.3) * (expected + 0.3);
+        let expect_comp = (det_orig / det_blur).sqrt();
+        assert!((comp - expect_comp).abs() < 1e-4);
+    }
+
+    #[test]
+    fn transposed_j_would_break_off_axis_ewa() {
+        // Off-axis mean: correct J puts perspective terms in column 2.
+        // A row-major-mistaken constructor (old bug) zeros those coupling terms
+        // into the wrong places and yields a mismatched cov2d.
+        let fx = 200.0;
+        let fy = 150.0;
+        let t = [1.0, 0.5, -3.0];
+        let j_ok = perspective_jacobian_columns(fx, fy, t);
+        // Simulate the old transposed constructor (passed row vectors as columns).
+        let jz = 1.0 / t[2];
+        let j_bad = [
+            [fx * jz, 0.0, -fx * t[0] * jz * jz],
+            [0.0, fy * jz, -fy * t[1] * jz * jz],
+            [0.0, 0.0, 0.0],
+        ];
+        let w = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let cov3d = [[0.4, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 0.2]];
+        let (a_ok, b_ok, c_ok, _) = ewa_cov2d_compensated(j_ok, w, cov3d, 0.3);
+        let (a_bad, b_bad, c_bad, _) = ewa_cov2d_compensated(j_bad, w, cov3d, 0.3);
+        let diff = (a_ok - a_bad).abs() + (b_ok - b_bad).abs() + (c_ok - c_bad).abs();
+        assert!(
+            diff > 1e-3,
+            "expected transposed J to disagree (diff={diff})"
+        );
+    }
+}

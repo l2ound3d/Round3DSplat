@@ -75,8 +75,8 @@ class BoxConstrainTests(unittest.TestCase):
         mask = self.box.aabb_mask_from_corners(uv, depths, 64, 48)
         self.assertFalse(bool(mask.any()))
 
-    def test_aabb_mask_near_plane_straddle_is_full_true(self) -> None:
-        # Mix of in-front and behind → full-image True (not a front-only ROI).
+    def test_aabb_mask_near_plane_straddle_uses_front_roi(self) -> None:
+        # Mix of in-front and behind → front-corner ROI only (never all-True).
         uv = np.asarray(
             [
                 [10.0, 10.0],
@@ -93,7 +93,9 @@ class BoxConstrainTests(unittest.TestCase):
         depths = np.asarray([1.0, 1.0, 1.0, 1.0, -0.5, -0.5, -0.5, -0.5], dtype=np.float64)
         mask = self.box.aabb_mask_from_corners(uv, depths, 64, 48)
         self.assertEqual(mask.shape, (48, 64))
-        self.assertTrue(bool(mask.all()))
+        self.assertTrue(bool(mask[20, 30]))
+        self.assertFalse(bool(mask[0, 0]))
+        self.assertFalse(bool(mask.all()))
 
     def test_stage_cropped_leaves_source_points3d_byte_identical(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -228,6 +230,70 @@ class BoxConstrainTests(unittest.TestCase):
             self.assertEqual(total, 3)
             self.assertEqual(kept, 2)
             self.assertIn("element vertex 2", dst.read_text(encoding="utf-8"))
+
+    def test_filter_ply_rejects_giant_scales(self) -> None:
+        """Extent crop drops in-box Gaussians with max(exp(scale)) > 0.08*min_dim."""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "in.ply"
+            dst = Path(tmp) / "out.ply"
+            # Box size 2 → limit 0.16; log(0.05) ok, log(1.0) giant.
+            import math
+
+            ok = math.log(0.05)
+            giant = math.log(1.0)
+            src.write_text(
+                "\n".join(
+                    [
+                        "ply",
+                        "format ascii 1.0",
+                        "element vertex 2",
+                        "property float x",
+                        "property float y",
+                        "property float z",
+                        "property float scale_0",
+                        "property float scale_1",
+                        "property float scale_2",
+                        "end_header",
+                        f"0.0 0.0 0.0 {ok} {ok} {ok}",
+                        f"0.1 0.0 0.0 {giant} {ok} {ok}",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            crop = self.box.CropBox.from_aabb(
+                np.asarray([-1.0, -1.0, -1.0], dtype=np.float32),
+                np.asarray([1.0, 1.0, 1.0], dtype=np.float32),
+            )
+            kept, total = self.box.filter_ply_positions_ascii_or_binary(
+                src, dst, crop=crop
+            )
+            self.assertEqual(total, 2)
+            self.assertEqual(kept, 1)
+            text = dst.read_text(encoding="utf-8")
+            self.assertIn("element vertex 1", text)
+            self.assertIn(f"{ok}", text)
+            # Giant log-scale row must be gone (only the small-scale vertex remains).
+            self.assertEqual(text.count("\n0."), 1)
+
+    def test_dilated_seed_keeps_near_background(self) -> None:
+        crop = self.box.CropBox.from_aabb(
+            np.asarray([-1.0, -1.0, -1.0], dtype=np.float32),
+            np.asarray([1.0, 1.0, 1.0], dtype=np.float32),
+        )
+        tight = self.box.point_in_obb(np.asarray([[2.5, 0.0, 0.0]], dtype=np.float32), crop)
+        wide = self.box.point_in_obb(
+            np.asarray([[2.5, 0.0, 0.0]], dtype=np.float32), crop.dilated(3.0)
+        )
+        self.assertFalse(bool(tight[0]))
+        self.assertTrue(bool(wide[0]))
+
+    def test_extent_max_scale_matches_frac(self) -> None:
+        crop = self.box.CropBox.from_aabb(
+            np.asarray([0.0, 0.0, 0.0], dtype=np.float32),
+            np.asarray([10.0, 4.0, 8.0], dtype=np.float32),
+        )
+        self.assertAlmostEqual(crop.extent_max_scale(), 0.08 * 4.0)
 
 
 if __name__ == "__main__":
