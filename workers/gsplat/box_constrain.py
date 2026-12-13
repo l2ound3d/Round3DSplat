@@ -20,17 +20,23 @@ import numpy as np
 
 MIN_SEED_POINTS = 10
 
-# Match Rust ``splat_core::crop::EXTENT_MAX_SCALE_FRAC``.
+# Match Rust ``splat_core::crop::EXTENT_MAX_SCALE_FRAC`` (mid-train prune).
 EXTENT_MAX_SCALE_FRAC = 0.08
 # Mid-train floater guard (means that sit outside by >3σ·scale).
 EXTENT_SIGMA_PAST_OBB = 3.0
 # Isolated export: strip Gaussians whose k·σ ellipsoid extends past the OBB
 # (kills edge "white sheet" / pink haze curtains).
 EXPORT_EXTENT_SIGMA = 2.0
+# Export-only max linear scale vs OBB — 0.08 left giant flat sheets inside the box.
+EXPORT_EXTENT_MAX_SCALE_FRAC = 0.025
+# Reject needle/sheet anisotropies that paint curtains even when the mean is in-box.
+EXPORT_MAX_ANISOTROPY = 12.0
+# Shrink the export OBB slightly so edge floaters that hug the crop walls drop out.
+EXPORT_CROP_INSET = 0.92
 # Dilate seed / background prune box so sky can be absorbed outside the tight crop.
 SEED_DILATE_FACTOR = 3.0
-# Default export opacity floor (sigmoid); drops near-transparent floaters.
-DEFAULT_EXPORT_MIN_OPACITY = 0.005
+# Default export opacity floor (sigmoid); drops pink-haze near-transparent floaters.
+DEFAULT_EXPORT_MIN_OPACITY = 0.02
 
 
 class BoxConstrainError(RuntimeError):
@@ -72,9 +78,14 @@ class CropBox:
     def min_extent(self) -> float:
         return float(max(np.min(np.abs(self.size.astype(np.float64))), 1e-6))
 
-    def extent_max_scale(self) -> float:
-        """Linear scale ceiling: ``0.08 * min(sx,sy,sz)``."""
-        return float(EXTENT_MAX_SCALE_FRAC * self.min_extent())
+    def extent_max_scale(self, frac: float | None = None) -> float:
+        """Linear scale ceiling: ``frac * min(sx,sy,sz)`` (default mid-train 0.08)."""
+        f = EXTENT_MAX_SCALE_FRAC if frac is None else float(frac)
+        return float(f * self.min_extent())
+
+    def export_extent_max_scale(self) -> float:
+        """Tighter export ceiling — kills in-box white-sheet giants."""
+        return self.extent_max_scale(EXPORT_EXTENT_MAX_SCALE_FRAC)
 
     def dilated(self, factor: float = SEED_DILATE_FACTOR) -> "CropBox":
         """Uniformly scale full extents about the same center / rotation."""
@@ -353,24 +364,31 @@ def gaussian_passes_extent_crop(
     scale_linear: np.ndarray | None = None,
     max_scale: float | None = None,
     extent_sigma: float = EXPORT_EXTENT_SIGMA,
+    max_anisotropy: float | None = EXPORT_MAX_ANISOTROPY,
 ) -> bool:
-    """Keep Gaussian if inside ``crop`` and not a giant / σ-extent floater.
+    """Keep Gaussian if inside ``crop`` and not a giant / σ-extent / sheet floater.
 
     ``extent_sigma`` (default 2) rejects Gaussians whose per-axis
-    ``|local| + sigma * scale`` exceeds the OBB half-extent — the main fix for
-    edge curtain / white-sheet artifacts on isolated exports.
+    ``|local| + sigma * scale`` exceeds the OBB half-extent. ``max_anisotropy``
+    strips needle/sheet Gaussians (max/min scale) that paint white curtains even
+    when the mean sits well inside the box.
     """
     if not bool(point_in_obb(xyz, crop)[0]):
         return False
-    limit = float(crop.extent_max_scale() if max_scale is None else max_scale)
+    limit = float(crop.export_extent_max_scale() if max_scale is None else max_scale)
     if scale_linear is None:
         return True
     s = np.asarray(scale_linear, dtype=np.float64).reshape(-1)
     if s.size < 3:
         s = np.resize(s, 3)
-    m = float(np.max(s)) if s.size else 0.0
+    s3 = np.abs(s[:3])
+    m = float(np.max(s3)) if s3.size else 0.0
     if m > limit:
         return False
+    if max_anisotropy is not None and m > 1e-8:
+        amin = float(np.min(s3))
+        if amin <= 1e-12 or (m / amin) > float(max_anisotropy):
+            return False
     r = rotation_matrix_ypr(
         float(crop.rotation_deg[0]),
         float(crop.rotation_deg[1]),
@@ -381,7 +399,7 @@ def gaussian_passes_extent_crop(
     half = np.abs(crop.size.astype(np.float64)) * 0.5
     sigma = float(extent_sigma)
     # 2σ (export) / 3σ containment: ellipsoid must stay inside the OBB.
-    if np.any(np.abs(local) + sigma * np.abs(s[:3]) > half + 1e-9):
+    if np.any(np.abs(local) + sigma * s3 > half + 1e-9):
         return False
     return True
 
@@ -393,6 +411,7 @@ def gaussians_pass_extent_crop_mask(
     scales_linear: np.ndarray | None = None,
     max_scale: float | None = None,
     extent_sigma: float = EXPORT_EXTENT_SIGMA,
+    max_anisotropy: float | None = EXPORT_MAX_ANISOTROPY,
 ) -> np.ndarray:
     """Vectorized :func:`gaussian_passes_extent_crop` → bool mask ``(N,)``."""
     pts = np.asarray(xyz, dtype=np.float64).reshape(-1, 3)
@@ -408,10 +427,16 @@ def gaussians_pass_extent_crop_mask(
         pad[:, : scales.shape[1]] = scales
         scales = pad
     else:
-        scales = scales[:, :3]
-    limit = float(crop.extent_max_scale() if max_scale is None else max_scale)
-    max_s = np.max(np.abs(scales), axis=1)
+        scales = np.abs(scales[:, :3])
+    limit = float(crop.export_extent_max_scale() if max_scale is None else max_scale)
+    max_s = np.max(scales, axis=1)
+    min_s = np.min(scales, axis=1)
     ok_scale = max_s <= limit
+    if max_anisotropy is None:
+        ok_aniso = np.ones(n, dtype=bool)
+    else:
+        ok_aniso = (min_s > 1e-12) & ((max_s / np.maximum(min_s, 1e-12)) <= float(max_anisotropy))
+        ok_aniso |= max_s <= 1e-8
     r = rotation_matrix_ypr(
         float(crop.rotation_deg[0]),
         float(crop.rotation_deg[1]),
@@ -420,8 +445,8 @@ def gaussians_pass_extent_crop_mask(
     local = (pts - crop.center.astype(np.float64)) @ r
     half = np.abs(crop.size.astype(np.float64)) * 0.5
     sigma = float(extent_sigma)
-    ok_extent = np.all(np.abs(local) + sigma * np.abs(scales) <= half + 1e-9, axis=1)
-    return inside & ok_scale & ok_extent
+    ok_extent = np.all(np.abs(local) + sigma * scales <= half + 1e-9, axis=1)
+    return inside & ok_scale & ok_aniso & ok_extent
 
 
 def filter_ply_positions_ascii_or_binary(
@@ -435,14 +460,18 @@ def filter_ply_positions_ascii_or_binary(
     reject_giant_scales: bool = True,
     min_opacity: float | None = DEFAULT_EXPORT_MIN_OPACITY,
     extent_sigma: float = EXPORT_EXTENT_SIGMA,
+    crop_inset: float | None = EXPORT_CROP_INSET,
 ) -> tuple[int, int]:
     """Filter a 3DGS PLY by XYZ (+ optional extent max-scale / opacity), writing ``dst``.
 
     Returns ``(kept, total)``. Pass ``(amin, amax)`` or ``crop=CropBox``.
     When ``scale_0..2`` (log) properties exist and ``reject_giant_scales``,
-    Gaussians with ``max(exp(scale)) > 0.08 * min_box_dim`` are dropped, and
+    Gaussians with ``max(exp(scale)) > EXPORT_EXTENT_MAX_SCALE_FRAC * min_box_dim``
+    are dropped, extreme anisotropy (sheets/needles) is stripped, and
     Gaussians whose ``extent_sigma``·σ ellipsoid extends past the OBB are stripped
     (default 2σ — kills edge curtains on isolated exports).
+    ``crop_inset`` (default 0.92) uniformly shrinks the export OBB so wall-hugging
+    floaters drop out.
     When ``min_opacity`` is set and an ``opacity`` (logit) property exists,
     Gaussians with ``sigmoid(opacity) < min_opacity`` are dropped.
     Pass ``crop=None`` with no amin/amax to opacity-prune only (full scene).
@@ -450,10 +479,12 @@ def filter_ply_positions_ascii_or_binary(
     crop_filter = crop
     if crop_filter is None and amin is not None and amax is not None:
         crop_filter = CropBox.from_aabb(amin, amax)
+    if crop_filter is not None and crop_inset is not None and float(crop_inset) > 0:
+        crop_filter = crop_filter.dilated(float(crop_inset))
     scale_limit = (
         None
         if (not reject_giant_scales or crop_filter is None)
-        else float(crop_filter.extent_max_scale() if max_scale is None else max_scale)
+        else float(crop_filter.export_extent_max_scale() if max_scale is None else max_scale)
     )
     opacity_floor = None if min_opacity is None or float(min_opacity) <= 0 else float(min_opacity)
     sigma = float(extent_sigma)

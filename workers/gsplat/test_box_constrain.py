@@ -254,14 +254,15 @@ class BoxConstrainTests(unittest.TestCase):
             self.assertIn("element vertex 2", dst.read_text(encoding="utf-8"))
 
     def test_filter_ply_rejects_giant_scales(self) -> None:
-        """Extent crop drops in-box Gaussians with max(exp(scale)) > 0.08*min_dim."""
+        """Extent crop drops in-box Gaussians above export max-scale frac."""
         with d_safe_tempdir() as tmp:
             src = Path(tmp) / "in.ply"
             dst = Path(tmp) / "out.ply"
-            # Box size 2 → limit 0.16; log(0.05) ok, log(1.0) giant.
+            # Box size 2, inset 0.92 → export limit ≈ 0.025*1.84 ≈ 0.046;
+            # log(0.01) ok, log(1.0) giant.
             import math
 
-            ok = math.log(0.05)
+            ok = math.log(0.01)
             giant = math.log(1.0)
             src.write_text(
                 "\n".join(
@@ -476,7 +477,7 @@ class BoxConstrainTests(unittest.TestCase):
         with d_safe_tempdir() as tmp:
             src = Path(tmp) / "in.ply"
             dst = Path(tmp) / "out.ply"
-            ok = math.log(0.05)
+            ok = math.log(0.01)
             giant = math.log(1.0)
             header = (
                 "\n".join(
