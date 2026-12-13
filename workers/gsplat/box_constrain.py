@@ -29,19 +29,19 @@ EXTENT_SIGMA_PAST_OBB = 3.0
 # (no color / lateral subject culls — those hollowed the fountain).
 EXPORT_EXTENT_SIGMA = 3.0
 # Export-only max linear scale vs (inset) OBB.
-EXPORT_EXTENT_MAX_SCALE_FRAC = 0.025
+EXPORT_EXTENT_MAX_SCALE_FRAC = 0.022
 # Reject needle/sheet anisotropies that paint white-wall curtains.
-EXPORT_MAX_ANISOTROPY = 8.0
+EXPORT_MAX_ANISOTROPY = 7.0
 # Mild shrink — keep subject body; deep 0.60 inset hollowed into pink fog.
-EXPORT_CROP_INSET = 0.92
+EXPORT_CROP_INSET = 0.88
 # Reject if distance-to-face < margin * max_scale (boundary scale cull).
-EXPORT_BOUNDARY_SCALE_MARGIN = 4.0
+EXPORT_BOUNDARY_SCALE_MARGIN = 5.0
 # Absolute face keep-out (world units) for wall-hugging sheets.
-EXPORT_BOUNDARY_FACE_MARGIN = 0.05
+EXPORT_BOUNDARY_FACE_MARGIN = 0.06
 # Dilate seed / background prune box so sky can be absorbed outside the tight crop.
 SEED_DILATE_FACTOR = 3.0
 # Opacity floor — mild translucent floater cut (not a subject strip).
-DEFAULT_EXPORT_MIN_OPACITY = 0.02
+DEFAULT_EXPORT_MIN_OPACITY = 0.025
 
 
 class BoxConstrainError(RuntimeError):

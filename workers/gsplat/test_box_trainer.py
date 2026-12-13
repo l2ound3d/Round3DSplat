@@ -84,13 +84,17 @@ class BoxTrainerTests(unittest.TestCase):
                     return 0
 
                 with mock.patch.object(self.bt, "prune_outside_obb", side_effect=counting_prune):
-                    result = st.Runner.train(FakeRunner())
-                    self.assertEqual(result, "ok")
+                    with mock.patch.object(self.bt, "clamp_inbox_scales", return_value=0):
+                        with mock.patch.object(
+                            self.bt, "prune_inbox_extent_sheets", return_value=0
+                        ):
+                            result = st.Runner.train(FakeRunner())
+                            self.assertEqual(result, "ok")
             finally:
                 uninstall()
 
         # Steps 500, 1000, 1500 → 3 periodic prunes (100 and 999 skipped),
-        # plus one end-of-train maintenance pass (scale clamp + sheet prune).
+        # plus one end-of-train maintenance pass.
         self.assertEqual(len(prune_calls), 4)
 
     def test_clamp_inbox_scales_rejects_giants(self) -> None:

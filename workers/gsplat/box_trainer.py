@@ -280,17 +280,22 @@ def install_patches(
         orig_post = None
         strategy = cfg.strategy
 
-        def _box_maintenance() -> None:
+        def _box_maintenance(*, settled: bool) -> None:
             # Far floaters outside the dilated box.
             prune_outside_obb(self.splats, prune_crop)
-            # In-box: clamp giants, opacity-kill residual face sheets/needles.
+            # Clamp giants throughout densify — prevents streak growth without
+            # deleting subject Gaussians (opacity-kill during densify hollowed
+            # the fountain into pink fog on Fountain-P11).
             if clamp_scales:
                 clamp_inbox_scales(self.splats, crop)
-            if prune_sheets:
+            # Sheet opacity-kill ONLY after refine_stop settle — densify must
+            # keep rebuilding the fountain body first.
+            if prune_sheets and settled:
                 prune_inbox_extent_sheets(self.splats, crop)
 
         if hasattr(strategy, "step_post_backward"):
             orig_post = strategy.step_post_backward
+            refine_stop = int(getattr(strategy, "refine_stop_iter", 0) or 0)
 
             def step_post_backward(*a, **kw):  # noqa: ANN001
                 ret = orig_post(*a, **kw)
@@ -300,7 +305,7 @@ def install_patches(
                 except Exception:  # noqa: BLE001
                     step_i = 0
                 if prune_every > 0 and step_i > 0 and step_i % prune_every == 0:
-                    _box_maintenance()
+                    _box_maintenance(settled=step_i >= refine_stop)
                 return ret
 
             strategy.step_post_backward = step_post_backward  # type: ignore[method-assign]
@@ -310,7 +315,7 @@ def install_patches(
         finally:
             # Final maintenance after settle so export sees clamped/sheet-pruned state.
             try:
-                _box_maintenance()
+                _box_maintenance(settled=True)
             except Exception:  # noqa: BLE001
                 pass
             if orig_post is not None:
