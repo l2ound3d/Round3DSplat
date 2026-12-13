@@ -119,6 +119,40 @@ class BoxConstrainTests(unittest.TestCase):
         self.assertFalse(bool(mask[0, 0]))
         self.assertFalse(bool(mask.all()))
 
+    def test_hull_mask_is_tighter_than_aabb(self) -> None:
+        # Projected diamond (rotated square) — AABB fills corners hull leaves empty.
+        uv = np.asarray(
+            [
+                [32.0, 8.0],
+                [56.0, 24.0],
+                [32.0, 40.0],
+                [8.0, 24.0],
+                [32.0, 8.0],
+                [56.0, 24.0],
+                [32.0, 40.0],
+                [8.0, 24.0],
+            ],
+            dtype=np.float64,
+        )
+        depths = np.ones(8, dtype=np.float64)
+        aabb = self.box.aabb_mask_from_corners(uv, depths, 64, 48)
+        hull = self.box.hull_mask_from_corners(uv, depths, 64, 48)
+        self.assertTrue(bool(hull.any()))
+        self.assertTrue(bool(aabb.any()))
+        # Hull must be a subset of AABB.
+        self.assertFalse(bool(np.any(hull & ~aabb)))
+        # Corner of AABB (near 8,8) outside diamond hull.
+        self.assertTrue(bool(aabb[10, 10]))
+        self.assertFalse(bool(hull[10, 10]))
+        # Center inside both.
+        self.assertTrue(bool(hull[24, 32]))
+
+    def test_hull_mask_look_away_is_empty(self) -> None:
+        uv = np.zeros((8, 2), dtype=np.float64)
+        depths = np.full(8, -1.0, dtype=np.float64)
+        mask = self.box.hull_mask_from_corners(uv, depths, 64, 48)
+        self.assertFalse(bool(mask.any()))
+
     def test_soft_inbox_weight_zero_outside_and_feather(self) -> None:
         mask = np.zeros((32, 32), dtype=bool)
         mask[8:24, 8:24] = True

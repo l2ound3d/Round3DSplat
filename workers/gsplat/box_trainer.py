@@ -213,26 +213,25 @@ def install_patches(
     composite_outside_bg: bool = True,
     bg_rgb: tuple[float, float, float] = (0.0, 0.0, 0.0),
     feather_px: float = 8.0,
+    photo_inset: float = 0.88,
+    mask_mode: str = "hull",
     seed_dilate: float = 3.0,
     clamp_scales: bool = False,
     prune_sheets: bool = False,
 ) -> Callable[[], None]:
     """Patch ``Runner.train`` (dilated opacity prune + in-box photometric GT).
 
-    Default composites train GT **outside** the projected (normalized) OBB to a
-    fixed background before loss — in-box Gaussians are then not rewarded for
-    stretching into sheets that paint out-of-box curtains. Val split is left
-    untouched so saved eval canvases stay interpretable.
-
-    Does **not** inject the old near-plane all-True raster mask (that forced sky
-    into the box loss). Dilated seeds (~3×) still absorb sky; strict export crop
-    drops them. Scale clamps / mid-train sheet opacity-kills stay off by default.
+    Default composites train GT **outside** a **shrunk** projected OBB silhouette
+    (convex hull of corners, not AABB) to a fixed background — wall-edge pixels
+    fall out of the loss ROI so in-box Gaussians stop earning reward for curtain
+    sheets. Seeds still use ~3× dilated full crop; export stays e1 on full crop.
+    Val split is left untouched.
 
     Returns an uninstall callable for tests.
     """
     import numpy as np
 
-    from box_constrain import SEED_DILATE_FACTOR  # noqa: WPS433
+    from box_constrain import PHOTO_OBB_INSET, SEED_DILATE_FACTOR  # noqa: WPS433
 
     if crop is None:
         if amin is None or amax is None:
@@ -243,6 +242,12 @@ def install_patches(
         )
     dilate = float(seed_dilate if seed_dilate is not None else SEED_DILATE_FACTOR)
     prune_crop = crop.dilated(dilate) if dilate != 1.0 else crop
+    inset = float(photo_inset if photo_inset is not None else PHOTO_OBB_INSET)
+    # Photometric / composite box: shrink about center; seeds+export keep ``crop``.
+    photo_crop = crop.dilated(inset) if inset != 1.0 else crop
+    mode = (mask_mode or "hull").strip().lower()
+    if mode not in ("hull", "aabb"):
+        mode = "hull"
 
     from datasets.colmap import Dataset  # type: ignore
 
@@ -252,10 +257,12 @@ def install_patches(
         from box_constrain import (
             aabb_mask_from_corners,
             composite_image_outside_mask,
+            hull_mask_from_corners,
             project_points_cam,
         )
 
-        corners = crop.corners()
+        corners = photo_crop.corners()
+        mask_fn = hull_mask_from_corners if mode == "hull" else aabb_mask_from_corners
 
         def _getitem(self, item):  # noqa: ANN001
             import torch
@@ -270,12 +277,20 @@ def install_patches(
                 h, w = int(image.shape[0]), int(image.shape[1])
             else:
                 h, w = 1, 1
-            # Cache composited GT / ROI mask per (split index, resolution).
+            # Cache composited GT / ROI mask per (split index, resolution, mode).
             cache = getattr(self, "_r3d_obb_composite_cache", None)
             if cache is None:
                 self._r3d_obb_composite_cache = {}
                 cache = self._r3d_obb_composite_cache
-            cache_key = (index, h, w, bool(composite_outside_bg), bool(apply_image_masks))
+            cache_key = (
+                index,
+                h,
+                w,
+                bool(composite_outside_bg),
+                bool(apply_image_masks),
+                mode,
+                round(inset, 4),
+            )
             hit = cache.get(cache_key)
             if hit is not None:
                 if "image" in hit:
@@ -289,9 +304,9 @@ def install_patches(
             camera_id = self.parser.camera_ids[index]
             k = np.asarray(self.parser.Ks_dict[camera_id], dtype=np.float64)
             uv, z = project_points_cam(corners, w2c, k)
-            aabb_mask = aabb_mask_from_corners(uv, z, w, h)
+            roi_mask = mask_fn(uv, z, w, h)
             stored: dict = {}
-            if composite_outside_bg and bool(aabb_mask.any()) and float(aabb_mask.mean()) > 0.02:
+            if composite_outside_bg and bool(roi_mask.any()) and float(roi_mask.mean()) > 0.02:
                 # Image is float HxWx3 in 0–255 (colmap Dataset). Match bg scale.
                 img_np = (
                     image.detach().cpu().numpy()
@@ -300,7 +315,7 @@ def install_patches(
                 )
                 composited = composite_image_outside_mask(
                     img_np,
-                    aabb_mask,
+                    roi_mask,
                     bg_rgb=bg_rgb,
                     feather_px=float(feather_px),
                 )
@@ -313,7 +328,7 @@ def install_patches(
                 # Optional hard raster mask (zeros render outside). Prefer
                 # composite_outside_bg alone — zeroing render + full SSIM fought
                 # curtains poorly historically.
-                mask_t = torch.from_numpy(aabb_mask).bool()
+                mask_t = torch.from_numpy(roi_mask).bool()
                 if "mask" in data:
                     data["mask"] = data["mask"].bool() & mask_t
                 else:
@@ -622,6 +637,12 @@ def main(argv: list[str] | None = None) -> int:
         feather_px = float(feather_raw)
     except ValueError:
         feather_px = 8.0
+    inset_raw = (os.environ.get("ROUND3DSPLAT_BOX_PHOTO_INSET") or "").strip()
+    try:
+        photo_inset = float(inset_raw) if inset_raw else 0.88
+    except ValueError:
+        photo_inset = 0.88
+    mask_mode = (os.environ.get("ROUND3DSPLAT_BOX_MASK_MODE") or "hull").strip().lower()
     uninstallers: list[Callable[[], None]] = []
     uninstallers.append(install_train_speed_patches(st))
     # Install live-preview first (inner train wrap) so crop's outer wrap can
@@ -638,6 +659,8 @@ def main(argv: list[str] | None = None) -> int:
                 crop=crop,
                 composite_outside_bg=composite_bg,
                 feather_px=feather_px,
+                photo_inset=photo_inset,
+                mask_mode=mask_mode,
                 clamp_scales=clamp_scales,
                 prune_sheets=prune_sheets,
             )

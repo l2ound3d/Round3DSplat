@@ -42,6 +42,9 @@ EXPORT_BOUNDARY_SCALE_MARGIN = 6.0
 EXPORT_BOUNDARY_FACE_MARGIN = 0.08
 # Dilate seed / background prune box so sky can be absorbed outside the tight crop.
 SEED_DILATE_FACTOR = 3.0
+# Photometric / composite OBB shrink about center (seeds/export keep full crop).
+# Mid of 0.85–0.9 — pulls wall-edge pixels out of the loss ROI.
+PHOTO_OBB_INSET = 0.88
 # Opacity floor — mild translucent floater cut (not a subject strip).
 DEFAULT_EXPORT_MIN_OPACITY = 0.03
 
@@ -332,6 +335,98 @@ def aabb_mask_from_corners(
         return mask
     mask[y0:y1, x0:x1] = True
     return mask
+
+
+def _convex_hull_2d(points_xy: np.ndarray) -> np.ndarray:
+    """Monotone-chain convex hull. ``points_xy`` (N,2) → hull vertices CCW (K,2)."""
+    pts = np.asarray(points_xy, dtype=np.float64).reshape(-1, 2)
+    if pts.shape[0] == 0:
+        return pts
+    # Unique rows (lex sort then collapse).
+    order = np.lexsort((pts[:, 1], pts[:, 0]))
+    pts = pts[order]
+    uniq = np.ones(len(pts), dtype=bool)
+    uniq[1:] = np.any(pts[1:] != pts[:-1], axis=1)
+    pts = pts[uniq]
+    if pts.shape[0] <= 2:
+        return pts.copy()
+
+    def cross(o: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+        return float((a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]))
+
+    lower: list[np.ndarray] = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+    upper: list[np.ndarray] = []
+    for p in pts[::-1]:
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+    hull = lower[:-1] + upper[:-1]
+    return np.asarray(hull, dtype=np.float64)
+
+
+def _fill_convex_hull(
+    hull_xy: np.ndarray,
+    width: int,
+    height: int,
+) -> np.ndarray:
+    """Rasterize a CCW convex polygon into an HxW bool mask (clip to frame)."""
+    h, w = int(height), int(width)
+    mask = np.zeros((h, w), dtype=bool)
+    hull = np.asarray(hull_xy, dtype=np.float64).reshape(-1, 2)
+    if hull.shape[0] < 3:
+        return mask
+    xs = np.clip(hull[:, 0], -w, 2 * w)
+    ys = np.clip(hull[:, 1], -h, 2 * h)
+    x0 = int(max(0, np.floor(xs.min())))
+    x1 = int(min(w, np.ceil(xs.max()) + 1))
+    y0 = int(max(0, np.floor(ys.min())))
+    y1 = int(min(h, np.ceil(ys.max()) + 1))
+    if x1 <= x0 or y1 <= y0:
+        return mask
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    # Point-in-convex: all edge cross products share a sign (CCW → >= 0).
+    inside = np.ones(yy.shape, dtype=bool)
+    n = hull.shape[0]
+    for i in range(n):
+        a = hull[i]
+        b = hull[(i + 1) % n]
+        cross = (b[0] - a[0]) * (yy.astype(np.float64) - a[1]) - (b[1] - a[1]) * (
+            xx.astype(np.float64) - a[0]
+        )
+        inside &= cross >= -1e-6
+    mask[y0:y1, x0:x1] = inside
+    return mask
+
+
+def hull_mask_from_corners(
+    corners_uv: np.ndarray,
+    depths: np.ndarray,
+    width: int,
+    height: int,
+) -> np.ndarray:
+    """Fill HxW mask from the **convex hull** of in-front projected OBB corners.
+
+    Tighter than :func:`aabb_mask_from_corners` — excludes corner triangles of the
+    AABB that often cover white-wall pixels and reward edge sheets. Look-away /
+    degenerate hulls fall back to the AABB ROI (or empty).
+    """
+    h, w = int(height), int(width)
+    front = np.asarray(depths) > 1e-4
+    if int(np.count_nonzero(front)) == 0:
+        return np.zeros((h, w), dtype=bool)
+    pts = np.asarray(corners_uv, dtype=np.float64)[front]
+    if pts.shape[0] < 1:
+        return np.zeros((h, w), dtype=bool)
+    if pts.shape[0] < 3:
+        return aabb_mask_from_corners(corners_uv, depths, width, height)
+    hull = _convex_hull_2d(pts)
+    if hull.shape[0] < 3:
+        return aabb_mask_from_corners(corners_uv, depths, width, height)
+    return _fill_convex_hull(hull, width, height)
 
 
 def soft_inbox_weight(
