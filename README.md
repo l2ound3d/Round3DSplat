@@ -62,16 +62,24 @@ Python is **not** taken from bare `PATH` (avoids Windows Store stubs / unrelated
 
 Portable packaging: `.\scripts\package-portable.ps1 -Zip` → `dist/Round3DSplat-win64/` — see [`docs/portable-build.md`](docs/portable-build.md).
 
-Train image downsample: presets set `data_factor` (Quality **2**, Fast **2**); override with `splat-cli --data-factor`, the app selector, or `ROUND3DSPLAT_DATA_FACTOR` (`1`/`2`/`4`). The resolution selector applies to both box and full-scene builds.
-
 ### Build only the selected region
 
-1. Open a video or image folder, then choose **Preview Scene**. **Reuse preview** loads an existing sparse reconstruction.
-2. Move, rotate and resize the wireframe. Check the number of points inside. **Hide outside box** changes the viewport and manual crop exports. The training box applies even with this toggle off.
-3. Choose **Full**, **Half** or **Quarter** training resolution and click **Build Highest Quality**. The trainer initializes from in-box points, masks rays that miss the box and constrains Gaussian centers throughout optimization. [Box behavior and limits](docs/obb-crop.md)
-4. Open the exported PLY or SPZ. A manual cropped export uses a separate `_cropped` filename.
+1. Open a video or image folder and choose **Preview Scene**. This first pass uses the whole scene to locate the cameras. Choose **Reuse preview & selection** to reopen a saved preview.
+2. Fit the box around the subject. Press **W** to move, **E** to rotate, **R** to resize and **F** to focus. Outside points fade. **Hide outside points** affects only the preview. Include at least 10 points and check the fit from several angles.
+3. Use **Ctrl+Z** and **Ctrl+Y** to undo and redo box edits. **Ctrl+S** saves the box, camera and preset to `selection.json`. The app also saves before a box build.
+4. Choose **High** or **Ultra** and click **Build Highest Quality**. For a quicker check, choose **Draft** or **Standard** and click **Build fast splat**.
+5. Under **Review & export**, try **Create cleaned copy**. Compare **Original** and **Cleaned** at the same angle. Cleanup can remove fine detail, so inspect the edges before choosing **Save as**. Choose PLY for editing or SPZ for a smaller file. **Crop view and export** applies an optional additional crop.
 
-The separate **Advanced → Build entire scene** action ignores the box.
+| Preset | Steps | Training resolution |
+| --- | ---: | --- |
+| Draft | 10,000 | Quarter |
+| Standard | 10,000 | Half |
+| High | 20,000 | Half |
+| Ultra | 20,000 | Full |
+
+Both box builds seed from inside points, mask camera rays that miss the box and constrain Gaussian centers during optimization. Rays through the box can still include background color. See [box behavior and limits](docs/obb-crop.md). **Build entire scene (ignore box)** bypasses these constraints. Previous build outputs are backed up under `export/history`.
+
+For CLI training, use `--data-factor` or `ROUND3DSPLAT_DATA_FACTOR` with 1 (full), 2 (half) or 4 (quarter).
 
 ### CLI example
 

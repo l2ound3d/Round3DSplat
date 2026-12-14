@@ -177,6 +177,36 @@ pub struct WorkerTrainConfig {
     pub crop_obb: Option<Obb>,
 }
 
+/// Keep an independent previous build. The worker may truncate an existing
+/// output, so hard links would not protect the previous version.
+fn preserve_build(export: &Path) -> std::io::Result<()> {
+    let ply = export.join("point_cloud.ply");
+    if !ply.is_file() {
+        return Ok(());
+    }
+    let stamp = fs::metadata(&ply)?
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let version = export.join("history").join(format!("build-{stamp}"));
+    fs::create_dir_all(&version)?;
+    for name in [
+        "point_cloud.ply",
+        "point_cloud.spz",
+        "point_cloud.build.json",
+    ] {
+        let source = export.join(name);
+        let dest = version.join(name);
+        if source.is_file() && !dest.exists() {
+            let tmp = version.join(format!("{name}.partial"));
+            fs::copy(source, &tmp)?;
+            fs::rename(tmp, dest)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn run_mvp_pipeline(
     supervisor: &mut JobSupervisor,
     paths: &RuntimePaths,
@@ -424,6 +454,7 @@ pub fn run_mvp_pipeline_with_event_hooks(
             None,
         );
 
+        preserve_build(&export_dir)?;
         let done = spawn_gsplat_worker(
             supervisor,
             &job_id,
@@ -1185,6 +1216,30 @@ mod tests {
         {
             PathBuf::from("/tmp").join("r3d-test-tmp")
         }
+    }
+
+    #[test]
+    fn previous_build_survives_overwrite_and_retry() {
+        let dir = test_tmp_root().join(format!(
+            "history-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let ply = dir.join("point_cloud.ply");
+        fs::write(&ply, b"old").unwrap();
+        preserve_build(&dir).unwrap();
+        preserve_build(&dir).unwrap();
+        fs::write(ply, b"new").unwrap();
+        let versions: Vec<_> = fs::read_dir(dir.join("history")).unwrap().collect();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(
+            fs::read(versions[0].as_ref().unwrap().path().join("point_cloud.ply")).unwrap(),
+            b"old"
+        );
     }
 
     #[test]

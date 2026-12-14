@@ -59,7 +59,21 @@ fn storage_buffer_capacity(need: u64, min: u64) -> u64 {
 
 /// Cull-relevant crop fields (ignore `show_wireframe` / reset snapshot).
 fn crop_cull_key(f: &CropFilter) -> (bool, splat_core::Obb, bool, f32) {
-    (f.crop_enabled, f.obb, f.max_scale_enabled, f.max_scale)
+    // A wireframe-only edit changes shader uniforms, never the sort order.
+    (
+        f.crop_enabled,
+        if f.crop_enabled {
+            f.obb
+        } else {
+            Default::default()
+        },
+        f.max_scale_enabled,
+        if f.max_scale_enabled {
+            f.max_scale
+        } else {
+            0.0
+        },
+    )
 }
 
 #[repr(C)]
@@ -71,6 +85,8 @@ struct Uniforms {
     viewport: [f32; 4],
     /// Camera eye xyz; w unused.
     camera_pos: [f32; 4],
+    box_center: [f32; 4],
+    box_axes: [[f32; 4]; 3],
 }
 
 #[repr(C)]
@@ -112,20 +128,19 @@ struct GpuResources {
     index_capacity: u64,
     instance_count: u32,
     /// CPU-side positions for depth keys (matches uploaded splat order).
-    positions: Vec<[f32; 3]>,
+    positions: Arc<Vec<[f32; 3]>>,
     /// Linear scales matching `positions` (for max-scale cull).
     scales: Vec<[f32; 3]>,
     /// Last uploaded draw order (double-buffered vs. in-flight sort).
     indices: Vec<u32>,
     /// Crop-filtered index list; recomputed only when cull-relevant crop fields change.
     kept_indices: Arc<Vec<u32>>,
-    positions_arc: Arc<Vec<[f32; 3]>>,
-    last_eye: Vec3,
+    last_direction: Vec3,
     splats_dirty: bool,
     /// Last cull key applied to the kept-index cache.
     last_cull_key: Option<(bool, splat_core::Obb, bool, f32)>,
-    /// Generation of the most recently submitted background sort.
-    pending_sort_gen: u64,
+    /// Discard older results when membership changes, even within one scene.
+    min_sort_gen: u64,
     /// Scene upload epoch — reject stale background sorts after hot-swap / clear.
     scene_epoch: u64,
     /// Studio backdrop (drawn before splats).
@@ -257,11 +272,13 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
             // (a live-preview upload/clear can bump it after we took `pending`).
             res.scene_epoch = data.scene_epoch;
             res.splats_dirty = true;
-            res.last_eye = Vec3::splat(f32::NAN);
+            res.last_direction = Vec3::splat(f32::NAN);
             res.last_cull_key = None;
         }
 
-        let eye_moved = (res.last_eye - self.eye).length_squared() > 1e-8;
+        // Panning and dollying shift all depths by the same amount.
+        let direction = self.view.row(2).truncate();
+        let rotated = (res.last_direction - direction).length_squared() > 1e-10;
         let cull_key = crop_cull_key(&self.filter);
         let filter_changed = res.last_cull_key.as_ref() != Some(&cull_key);
         // Recompute crop kept-index cache only when cull-relevant fields (or scene)
@@ -275,32 +292,32 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
             res.kept_indices = Arc::new(kept);
             res.last_cull_key = Some(cull_key);
             // Bootstrap draw order with unsorted kept list until the sort lands.
+            res.instance_count = res.kept_indices.len() as u32;
             if res.indices.as_slice() != res.kept_indices.as_slice() {
                 let kept = res.kept_indices.as_ref().clone();
                 upload_indices(device, queue, res, &kept);
-                res.instance_count = kept.len() as u32;
                 res.indices = kept;
             }
             res.splats_dirty = false;
-            res.pending_sort_gen = self.gpu.sorter.submit(
+            res.min_sort_gen = self.gpu.sorter.submit(
                 res.scene_epoch,
                 self.view,
-                Arc::clone(&res.positions_arc),
+                Arc::clone(&res.positions),
                 Arc::clone(&res.kept_indices),
             );
-            res.last_eye = self.eye;
-        } else if eye_moved {
-            // Non-blocking: keep drawing the previous order until the worker swaps.
-            res.pending_sort_gen = self.gpu.sorter.submit(
+            res.last_direction = direction;
+        } else if rotated {
+            // Keep accepting camera sorts for this selection during continuous orbit.
+            self.gpu.sorter.submit(
                 res.scene_epoch,
                 self.view,
-                Arc::clone(&res.positions_arc),
+                Arc::clone(&res.positions),
                 Arc::clone(&res.kept_indices),
             );
-            res.last_eye = self.eye;
+            res.last_direction = direction;
         }
 
-        if let Some(done) = self.gpu.sorter.take_ready(1) {
+        if let Some(done) = self.gpu.sorter.take_ready(res.min_sort_gen) {
             // Reject sorts from a superseded scene upload / clear.
             if done.scene_epoch == res.scene_epoch {
                 upload_indices(device, queue, res, &done.indices);
@@ -309,7 +326,24 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
             }
         }
 
+        let obb = &self.filter.obb;
+        let rotation = obb.rotation_matrix();
+        let fade = self.filter.show_wireframe && !self.filter.crop_enabled;
         let uniforms = Uniforms {
+            box_center: [
+                obb.center[0],
+                obb.center[1],
+                obb.center[2],
+                if fade { 1.0 } else { 0.0 },
+            ],
+            box_axes: std::array::from_fn(|i| {
+                [
+                    rotation[0][i],
+                    rotation[1][i],
+                    rotation[2][i],
+                    0.5 * obb.size[i],
+                ]
+            }),
             view_proj: self.view_proj.to_cols_array_2d(),
             view: self.view.to_cols_array_2d(),
             viewport: [
@@ -648,15 +682,14 @@ pub fn warm_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, gpu: &V
         index_buf: Some(index_buf),
         index_capacity: 16,
         instance_count: 0,
-        positions: Vec::new(),
+        positions: Arc::new(Vec::new()),
         scales: Vec::new(),
         indices: Vec::new(),
         kept_indices: Arc::new(Vec::new()),
-        positions_arc: Arc::new(Vec::new()),
-        last_eye: Vec3::splat(f32::NAN),
+        last_direction: Vec3::splat(f32::NAN),
         splats_dirty: false,
         last_cull_key: None,
-        pending_sort_gen: 0,
+        min_sort_gen: 0,
         scene_epoch: 0,
         studio_pipeline,
         studio_uniform_buf,
@@ -731,9 +764,8 @@ fn upload_splats(
     res: &mut GpuResources,
     data: &PendingUpload,
 ) {
-    res.positions = data.gaussians.iter().map(|g| g.position).collect();
+    res.positions = Arc::new(data.gaussians.iter().map(|g| g.position).collect());
     res.scales = data.gaussians.iter().map(|g| g.scale).collect();
-    res.positions_arc = Arc::new(res.positions.clone());
     res.instance_count = data.gaussians.len() as u32;
 
     let splat_bytes = bytemuck::cast_slice(&data.gaussians);
@@ -1043,6 +1075,8 @@ struct Uniforms {
     view: mat4x4<f32>,
     viewport: vec4<f32>, // fx, fy, width, height
     camera_pos: vec4<f32>,
+    box_center: vec4<f32>,
+    box_axes: array<vec4<f32>, 3>,
 };
 
 struct Gaussian {
@@ -1195,7 +1229,17 @@ fn vs_main(
     let rest = sh_rests[idx];
 
     let view_dir = normalize(g.position - u.camera_pos.xyz);
-    let rgb = eval_sh_rgb(g, rest, view_dir);
+    var rgb = eval_sh_rgb(g, rest, view_dir);
+    var opacity = g.opacity;
+    if (u.box_center.w > 0.5) {
+        let d = g.position - u.box_center.xyz;
+        if (abs(dot(d,u.box_axes[0].xyz)) > u.box_axes[0].w ||
+            abs(dot(d,u.box_axes[1].xyz)) > u.box_axes[1].w ||
+            abs(dot(d,u.box_axes[2].xyz)) > u.box_axes[2].w) {
+            rgb = vec3<f32>(dot(rgb, vec3<f32>(0.2126,0.7152,0.0722)));
+            opacity *= 0.24;
+        }
+    }
 
     var out: VsOut;
     out.color = vec4<f32>(rgb, g.opacity);
@@ -1246,7 +1290,7 @@ fn vs_main(
         return out;
     }
     let compensation = sqrt(max(0.0, det_orig / det_blur));
-    out.color = vec4<f32>(rgb, g.opacity * compensation);
+    out.color = vec4<f32>(rgb, opacity * compensation);
     let det_inv = 1.0 / det_blur;
     out.conic = vec3<f32>(c * det_inv, -b * det_inv, a * det_inv);
 
@@ -1296,6 +1340,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(rgb, alpha);
 }
 "#;
+
+#[cfg(test)]
+#[test]
+fn wireframe_edit_keeps_sort_cache_until_cropping() {
+    let mut f = CropFilter::default();
+    let key = crop_cull_key(&f);
+    f.show_wireframe = true;
+    f.obb.center[0] = 20.;
+    assert_eq!(key, crop_cull_key(&f));
+    f.crop_enabled = true;
+    assert_ne!(key, crop_cull_key(&f));
+}
 
 #[cfg(test)]
 mod ewa_math {

@@ -166,11 +166,6 @@ pub fn glass_frame() -> Frame {
         .inner_margin(Margin::same(12))
 }
 
-/// Tighter glass for the Inspector so Build + Export fit at 1280×800.
-pub fn inspector_frame() -> Frame {
-    glass_frame().inner_margin(Margin::symmetric(10, 8))
-}
-
 pub fn pill_frame() -> Frame {
     Frame::new()
         .fill(GLASS_FILL)
