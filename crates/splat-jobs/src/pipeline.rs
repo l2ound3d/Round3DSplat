@@ -961,6 +961,7 @@ fn spawn_gsplat_worker(
     });
 
     let reader = BufReader::new(stdout);
+    let mut worker_error = None;
     for line in reader.lines() {
         if cancel.map(CancelToken::is_cancelled).unwrap_or(false) {
             kill_process_tree(&mut child, true);
@@ -993,6 +994,7 @@ fn spawn_gsplat_worker(
             }
             Ok(ParsedLine::Event(WorkerEvent::Error(e))) => {
                 tracing::error!(message = %e.message, "worker error event");
+                worker_error = Some(e.message);
             }
             Ok(ParsedLine::Event(WorkerEvent::Progress(p))) => {
                 tracing::debug!(?p.iter, ?p.fraction, "worker progress");
@@ -1031,7 +1033,15 @@ fn spawn_gsplat_worker(
         return Err(PipelineError::Cancelled);
     }
     if !status.success() && last_done.as_ref().map(|d| d.success) != Some(true) {
-        return Err(PipelineError::Worker(format!("python exited {status}")));
+        let reason = worker_error
+            .or_else(|| last_done.and_then(|done| done.message))
+            .unwrap_or_else(|| {
+                format!(
+                    "Python exited {status}. See {}",
+                    job_dir.join("worker.log").display()
+                )
+            });
+        return Err(PipelineError::Worker(reason));
     }
     last_done.ok_or_else(|| PipelineError::Worker("worker produced no done event".into()))
 }

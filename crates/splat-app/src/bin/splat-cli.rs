@@ -47,7 +47,7 @@ enum Commands {
         /// Fixed extract fps when input is video (ignored for stills).
         #[arg(long, default_value_t = 3)]
         fps: u32,
-        /// Image downsample for gsplat (`1` / `2` / `4`). Defaults: Quality=1, Fast=2.
+        /// Image downsample for gsplat (`1` / `2` / `4`). Defaults: Quality=2, Fast=2.
         #[arg(long, value_parser = parse_data_factor_arg)]
         data_factor: Option<u32>,
         /// Stop after SfM (`sfm/undistorted` + points3D); do not train.

@@ -64,6 +64,7 @@ impl RunStage {
 pub struct ProgressPanel {
     pub stage: RunStage,
     pub started_at: Option<Instant>,
+    pub completed_elapsed: Duration,
     pub fraction: Option<f32>,
     pub iter: Option<u64>,
     pub max_iter: Option<u64>,
@@ -79,6 +80,7 @@ impl Default for ProgressPanel {
         Self {
             stage: RunStage::Idle,
             started_at: None,
+            completed_elapsed: Duration::ZERO,
             fraction: None,
             iter: None,
             max_iter: None,
@@ -98,6 +100,7 @@ impl ProgressPanel {
 
     pub fn begin(&mut self, stage: RunStage) {
         self.stage = stage;
+        self.completed_elapsed = Duration::ZERO;
         self.started_at = Some(Instant::now());
         self.fraction = None;
         self.iter = None;
@@ -113,6 +116,7 @@ impl ProgressPanel {
         self.error = Some(msg.into());
         self.success = None;
         self.stage = RunStage::Idle;
+        self.completed_elapsed = self.elapsed();
         self.started_at = None;
     }
 
@@ -124,6 +128,7 @@ impl ProgressPanel {
         self.success = Some(msg.into());
         self.error = None;
         self.stage = RunStage::Idle;
+        self.completed_elapsed = self.elapsed();
         self.started_at = None;
     }
 
@@ -134,7 +139,7 @@ impl ProgressPanel {
     pub fn elapsed(&self) -> Duration {
         self.started_at
             .map(|t| t.elapsed())
-            .unwrap_or(Duration::ZERO)
+            .unwrap_or(self.completed_elapsed)
     }
 
     pub fn elapsed_mm_ss(&self) -> String {
@@ -295,6 +300,17 @@ mod tests {
         p.iter = Some(10);
         p.max_iter = Some(100);
         assert!((p.bar_fraction().unwrap() - 0.1).abs() < 1e-6);
+        assert_eq!(p.elapsed_mm_ss(), "00:00");
+    }
+
+    #[test]
+    fn elapsed_survives_completion_and_resets_on_next_job() {
+        let mut p = ProgressPanel::default();
+        p.begin(RunStage::Training);
+        p.started_at = Some(Instant::now() - Duration::from_secs(65));
+        p.set_success("done");
+        assert_eq!(p.elapsed_mm_ss(), "01:05");
+        p.begin(RunStage::Sfm);
         assert_eq!(p.elapsed_mm_ss(), "00:00");
     }
 

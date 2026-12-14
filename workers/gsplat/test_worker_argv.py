@@ -198,19 +198,19 @@ class BuildArgvTests(unittest.TestCase):
                     os.environ.get("GSPLAT_SIMPLE_TRAINER"),
                     str(trainer.resolve()),
                 )
-                # Option 1: world crop for preview/export only — no mid-train OBB env.
+                # The trainer converts this world box with its own parser transform.
                 self.assertIn("ROUND3DSPLAT_CROP_OBB_WORLD", os.environ)
                 self.assertNotIn("ROUND3DSPLAT_CROP_OBB", os.environ)
                 self.assertNotIn("ROUND3DSPLAT_CROP_AABB", os.environ)
             self.assertTrue(argv[0].endswith("box_trainer.py"))
-            # M15: keep normalize-world-space ON; train uncropped; isolate at export.
+            # Normalize before selecting the training seeds.
             self.assertNotIn("--no-normalize-world-space", argv)
             self.assertEqual(argv[argv.index("--test_every") + 1], "10000")
             # Default _config max_steps=30_000 → refine_stop = int(0.8 * 30000) = 24000.
             self.assertEqual(argv[argv.index("--strategy.refine-stop-iter") + 1], "24000")
             self.assertTrue((out / "normalize_transform.npy").is_file())
             train_data = Path(argv[argv.index("--data_dir") + 1])
-            # Train on full scene — no seed-filtered data_cropped staging.
+            # Seed filtering happens in memory after normalization.
             self.assertEqual(train_data, data.resolve())
             self.assertFalse((out / "data_cropped").exists())
             # Original sfm/undistorted points3D must stay byte-identical.

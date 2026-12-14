@@ -114,6 +114,7 @@ class McpLiveStatusTests(unittest.TestCase):
             self.assertEqual(data["job_id"], "train-1")
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_fetch_status_falls_back_to_file(self):
         root = _test_tmp_root() / f"status-file-{os.getpid()}"
@@ -140,6 +141,7 @@ class McpLiveStatusTests(unittest.TestCase):
             self.assertEqual(data["lines"], ["a", "b", "c"])
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_fetch_logs_offline_reads_job_log(self):
         root = _test_tmp_root() / f"offline-logs-{os.getpid()}"

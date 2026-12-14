@@ -38,3 +38,7 @@ dist/
 preview_*.jpg
 preview_*.png
 progress.json
+
+# Local CUDA extensions and runtime scratch
+/.cache/
+/.local/

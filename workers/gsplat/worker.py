@@ -18,6 +18,8 @@ import os
 import sys
 import time
 import traceback
+from contextlib import redirect_stdout
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from typing import Any
 
@@ -642,22 +644,14 @@ def prepare_crop_training_dir(
     *,
     data_factor: int,
 ):
-    """Resolve crop for **export-only** isolation; train always uses full scene.
-
-    When ``crop_obb`` / ``crop_aabb`` is set, returns ``(source_data_dir, CropBox)``
-    after ensuring COLMAP TXT + downsampled images on the **uncropped** source.
-    Does **not** seed-filter or stage ``data_cropped`` — mid-train Gaussians stay
-    free outside the OBB; isolation happens at export (unnormalize + extent prune).
-
-    Returns None when no crop is configured.
-    """
+    """Keep original COLMAP tracks for normalization; filter seeds in the trainer."""
     from box_constrain import parse_crop_box
 
     crop = parse_crop_box(config)
     if crop is None:
         return None
     source = Path(config["data_dir"]).expanduser().resolve()
-    emit_progress(message="Crop enabled — train uncropped; isolate at export…")
+    emit_progress(message="Preparing box seeds and camera masks...")
 
     if (source / "sparse").exists() or (source / "images").exists():
         ensure_colmap_txt_sparse(source)
@@ -666,10 +660,7 @@ def prepare_crop_training_dir(
             {
                 "type": "log",
                 "level": "info",
-                "message": (
-                    f"train on full scene {source} (export-only OBB isolation; "
-                    "no mid-train seed/photometric crop)"
-                ),
+                "message": f"Using cameras from {source} for box-only training",
             }
         )
         return source, crop
@@ -679,7 +670,7 @@ def prepare_crop_training_dir(
 
 
 def _set_crop_env_world(crop_box) -> None:
-    """Publish **world-frame** crop OBB for live-preview filter + export stash.
+    """Publish **world-frame** crop OBB for training, preview and export.
 
     Does **not** set ``ROUND3DSPLAT_CROP_OBB`` (that env armed mid-train prune /
     photometric composite). Preview reads ``ROUND3DSPLAT_CROP_OBB_WORLD`` after
@@ -787,7 +778,9 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
             examples_dir = upstream.parent.resolve()
             if str(examples_dir) not in sys.path:
                 sys.path.insert(0, str(examples_dir))
-            normalize_t = compute_normalize_transform_for_data_dir(train_data_dir)
+            # pycolmap may print diagnostics. stdout belongs to the JSONL protocol.
+            with redirect_stdout(sys.stderr):
+                normalize_t = compute_normalize_transform_for_data_dir(train_data_dir)
             np_path = output_dir / "normalize_transform.npy"
             output_dir.mkdir(parents=True, exist_ok=True)
             import numpy as np
@@ -799,7 +792,7 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
                     "type": "log",
                     "level": "info",
                     "message": (
-                        "normalize-world-space ON; train uncropped; "
+                        "normalize-world-space ON; train inside normalized box; "
                         f"saved {np_path.name} for export/preview unnormalize; "
                         f"refine_stop_iter={refine_stop}"
                     ),
@@ -844,7 +837,7 @@ def build_simple_trainer_argv(config: dict[str, Any], trainer: Path | None = Non
                     pass
 
     # box_trainer wrapper: live preview hooks + optional legacy isolation envs.
-    # Mid-train OBB prune/composite stay OFF by default (export-only isolation).
+    # World-frame crop enables constrained training even with live preview off.
     live_preview = bool(config.get("live_preview", True))
     if crop_box_world is not None or live_preview:
         script = _box_trainer_script()
@@ -989,7 +982,12 @@ def real_train(config: dict[str, Any], job_dir: Path | None = None) -> Path:
     try:
         proc = _popen_trainer(argv, cwd=str(examples_dir), env=env)
         assert proc.stdout is not None
+        trainer_error = None
         for chunk in iter_cr_lf_chunks(proc.stdout):
+            if "LNK1104" in chunk and "gsplat_cuda.pyd" in chunk:
+                trainer_error = "Cannot link gsplat_cuda.pyd. Close other trainers using this CUDA cache or choose a separate TORCH_EXTENSIONS_DIR."
+            if "BoxConstrainError:" in chunk:
+                trainer_error = chunk.split("BoxConstrainError:", 1)[1].strip()
             sys.stderr.write(chunk)
             if not chunk.endswith("\n"):
                 sys.stderr.write("\n")
@@ -1016,6 +1014,8 @@ def real_train(config: dict[str, Any], job_dir: Path | None = None) -> Path:
                 message=parsed.get("message"),
             )
         code = proc.wait()
+        if code and trainer_error:
+            raise RuntimeError(trainer_error)
         src = select_train_ply(
             output_dir,
             max_steps=max_steps,
@@ -1041,15 +1041,15 @@ def real_train(config: dict[str, Any], job_dir: Path | None = None) -> Path:
             unnormalize_ply_similarity,
         )
 
-        min_opacity = DEFAULT_EXPORT_MIN_OPACITY
+        crop = config.get("_r3d_crop_world") or parse_crop_box(config)
+        min_opacity = 0.005 if crop is not None else DEFAULT_EXPORT_MIN_OPACITY
         raw_min = (os.environ.get("ROUND3DSPLAT_EXPORT_MIN_OPACITY") or "").strip()
         if raw_min:
             try:
                 min_opacity = float(raw_min)
             except ValueError:
-                min_opacity = DEFAULT_EXPORT_MIN_OPACITY
+                pass  # Keep the job-specific default.
 
-        crop = config.get("_r3d_crop_world") or parse_crop_box(config)
         normalize_t = config.get("_r3d_normalize_t")
         normalize_active = bool(config.get("_r3d_normalize_active", False))
         # Only reload normalize_transform.npy when normalize was active this run —
@@ -1094,12 +1094,18 @@ def real_train(config: dict[str, Any], job_dir: Path | None = None) -> Path:
                     ),
                 }
             )
-            kept, total = filter_ply_positions_ascii_or_binary(
-                export_src,
-                result_ply,
-                crop=crop,
-                min_opacity=min_opacity,
-            )
+
+            # Training already bounds scales. Keep thin surfaces and the full
+            # authored box. Never replace an existing export with an empty PLY.
+            with TemporaryDirectory(dir=result_ply.parent) as tmp:
+                candidate = Path(tmp) / "box.ply"
+                kept, total = filter_ply_positions_ascii_or_binary(
+                    export_src, candidate, crop=crop, crop_inset=1.0,
+                    reject_giant_scales=False, min_opacity=min_opacity,
+                )
+                if kept == 0:
+                    raise RuntimeError("Empty box export. Expand the box and retry.")
+                candidate.replace(result_ply)
             emit(
                 {
                     "type": "log",
@@ -1110,8 +1116,6 @@ def real_train(config: dict[str, Any], job_dir: Path | None = None) -> Path:
                     ),
                 }
             )
-            if kept == 0:
-                raise RuntimeError("crop OBB final PLY filter kept 0 Gaussians")
         else:
             try:
                 kept, total = filter_ply_positions_ascii_or_binary(

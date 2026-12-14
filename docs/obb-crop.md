@@ -32,14 +32,24 @@ abs(R^T * (p - center)) <= size / 2
 Rust (`splat_core::crop`) and Python (`workers/gsplat/box_constrain.py`) share
 this closed form; see `test_obb_parity.py` and the Rust crop unit tests.
 
-## Normalize-world-space (Option 1)
+## Box training
 
-gsplat `--normalize-world-space` stays **on**. Training always uses the **full**
-(uncropped) scene — mid-train OBB prune / photometric isolation stay off by
-default. When a crop box is set, the worker saves the Parser similarity `T`,
-unnormalizes snapshots/PLY back to the SfM/undistorted frame, then applies
-**extent OBB isolation at export** (and the same world-frame OBB filter on live
-preview) so hide-crop / PLY/SPZ contain only the in-box object.
+The preview reconstructs the full sparse scene to estimate cameras and define
+the coordinate system. The trainer transforms the authored box using the
+parser's normalization matrix. Only sparse points inside it seed the model
+and its nearest-neighbor scale estimates. Fewer than ten seeds stops the job.
+
+Each image receives a pixel mask from forward ray intersections with the
+rotated box. The mask applies to both reference and rendered colors. After
+each optimizer and densification step, escaped centers reflect back inside
+the box. Linear scales are capped at 1.8% of the shortest box dimension.
+Preview and export return to the original coordinates. Export checks centers
+against the full box and drops opacity below 0.005 by default.
+
+The box limits centers. Gaussian tails may cross its faces. A ray passing
+through the box can still see a background surface or foreground occluder.
+The mask does not segment objects along that ray. A tight box and overlapping
+views help. Runtime still depends on image resolution and the splat budget.
 
 ## CLI
 

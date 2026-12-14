@@ -30,6 +30,55 @@ class BoxTrainerTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.bt = load_box_trainer()
 
+    def test_box_seed_selection_precedes_knn_and_preserves_source(self):
+        import numpy as np
+        from box_constrain import BoxConstrainError, CropBox
+        from box_training import seed_parser
+
+        box = CropBox(np.zeros(3), np.array([4, 1, 1]), np.array([90, 0, 0]))
+        parser = types.SimpleNamespace(
+            points=np.array([[0, 0, 1.5], [1.5, 0, 0]] * 10),
+            points_rgb=np.arange(60).reshape(20, 3),
+        )
+        subset = seed_parser(parser, box)
+        self.assertEqual(len(parser.points), 20)
+        np.testing.assert_array_equal(subset.points_rgb, parser.points_rgb[::2])
+        with self.assertRaisesRegex(BoxConstrainError, "Expand"):
+            seed_parser(parser, box.dilated(0.1))
+
+    def test_camera_mask_rejects_missed_and_backward_rays(self):
+        import numpy as np
+        from box_constrain import CropBox
+        from box_training import ray_mask
+
+        k = np.array([[1, 0, 1.5], [0, 1, 1.5], [0, 0, 1.]])
+        box = CropBox(np.array([0., 0., 3.]), np.ones(3), np.zeros(3))
+        camera = np.eye(4)
+        expected = np.zeros((3, 3), dtype=bool)
+        expected[1, 1] = True
+        np.testing.assert_array_equal(ray_mask(box, camera, k, 3, 3), expected)
+        camera[2, 3] = 3
+        self.assertTrue(ray_mask(box, camera, k, 3, 3).all())
+        camera[2, 3] = 5
+        self.assertFalse(ray_mask(box, camera, k, 3, 3).any())
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "needs PyTorch")
+    def test_constrain_densified_parameters_in_rotated_box(self):
+        import numpy as np
+        import torch
+        from box_constrain import CropBox, point_in_obb
+        from box_training import make_constraint
+
+        box = CropBox(np.ones(3), np.array([4, 1, 2]), np.array([33, -9, 12]))
+        original = torch.ones(1, 3)
+        constrain = make_constraint(box, original)
+        means = torch.cat([original, torch.randn(200, 3) * 100])
+        params = {"means": means, "scales": torch.zeros_like(means)}
+        constrain(params)
+        self.assertTrue(point_in_obb(means.numpy(), box).all())
+        self.assertTrue(torch.equal(means[:1], original))
+        self.assertLessEqual(float(params["scales"].exp().max()), 0.018001)
+
     def test_source_does_not_use_runpy(self) -> None:
         src = BT_PATH.read_text(encoding="utf-8")
         self.assertNotIn("import runpy", src)

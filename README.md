@@ -62,9 +62,18 @@ Python is **not** taken from bare `PATH` (avoids Windows Store stubs / unrelated
 
 Portable packaging: `.\scripts\package-portable.ps1 -Zip` → `dist/Round3DSplat-win64/` — see [`docs/portable-build.md`](docs/portable-build.md).
 
-Train image downsample: presets set `data_factor` (Quality **2**, Fast **2**); override with `splat-cli --data-factor`, the app selector, or `ROUND3DSPLAT_DATA_FACTOR` (`1`/`2`/`4`). Training stays full-scene with `--normalize-world-space` on; when a crop box is set, isolation is extent-OBB prune at export / live preview (after unnormalize to SfM/world).
+Train image downsample: presets set `data_factor` (Quality **2**, Fast **2**); override with `splat-cli --data-factor`, the app selector, or `ROUND3DSPLAT_DATA_FACTOR` (`1`/`2`/`4`). The resolution selector applies to both box and full-scene builds.
 
-### SfM preview + train in crop box (Milestone 7)
+### Build only the selected region
+
+1. Open a video or image folder, then choose **Preview Scene**. **Reuse preview** loads an existing sparse reconstruction.
+2. Move, rotate and resize the wireframe. Check the number of points inside. **Hide outside box** changes the viewport and manual crop exports. The training box applies even with this toggle off.
+3. Choose **Full**, **Half** or **Quarter** training resolution and click **Build Highest Quality**. The trainer initializes from in-box points, masks rays that miss the box and constrains Gaussian centers throughout optimization. [Box behavior and limits](docs/obb-crop.md)
+4. Open the exported PLY or SPZ. A manual cropped export uses a separate `_cropped` filename.
+
+The separate **Advanced → Build entire scene** action ignores the box.
+
+### CLI example
 
 ```bash
 # Step 1 — stop after COLMAP undistorted + points3D (no train / no GPU gate)
@@ -76,8 +85,6 @@ cargo run -p splat-app --bin splat-cli -- pipeline \
   --project-root /tmp/r3d --skip-sfm --allow-gpu --preset quality \
   --crop-aabb min_x,min_y,min_z,max_x,max_y,max_z
 ```
-
-GUI: **Run SfM Preview** loads the sparse cloud into the wgpu viewport and auto-fits the M6 crop wireframe; **Train Quality in Box** trains with that AABB (seed filter + 2D loss masks + periodic/final prune).
 
 ## Prerequisites
 

@@ -6,10 +6,7 @@ imported ``simple_trainer`` module (same object the CLI runs), then invokes that
 module's entrypoint — **no** ``runpy`` re-exec (which would load a fresh
 unpatched ``Runner``).
 
-Option 1 (default): train uncropped; ``ROUND3DSPLAT_CROP_OBB`` is unset by the
-worker. Mid-train prune / photometric composite stay OFF unless explicitly
-re-armed via env. Live preview filters via ``ROUND3DSPLAT_CROP_OBB_WORLD`` after
-unnormalize. Isolation is export-only (unnormalize + OBB/extent/opacity prune).
+World-frame boxes restrict initialization, supervision and optimizer updates.
 """
 
 from __future__ import annotations
@@ -405,6 +402,8 @@ def install_train_speed_patches(st: ModuleType) -> Callable[[], None]:
     preload_on = (os.environ.get("ROUND3DSPLAT_PRELOAD_IMAGES") or "1").strip().lower()
     do_preload = preload_on not in ("0", "false", "no", "off")
 
+    # Windows spawn would re-import the unpatched Dataset and bypass ray masks.
+    local_loader = do_preload or bool(os.environ.get("ROUND3DSPLAT_CROP_OBB_WORLD"))
     _orig_getitem = Dataset.__getitem__
     _orig_runner_init = st.Runner.__init__
     _orig_dataloader = tud.DataLoader
@@ -433,12 +432,12 @@ def install_train_speed_patches(st: ModuleType) -> Callable[[], None]:
     Dataset.__getitem__ = _cached_getitem  # type: ignore[method-assign]
 
     def _dataloader(*args, **kwargs):  # noqa: ANN001
-        if do_preload:
+        if local_loader:
             kwargs["num_workers"] = 0
             kwargs["persistent_workers"] = False
         return _orig_dataloader(*args, **kwargs)
 
-    if do_preload:
+    if local_loader:
         tud.DataLoader = _dataloader  # type: ignore[misc, assignment]
 
     def _runner_init(self, *args, **kwargs):  # noqa: ANN001
@@ -458,7 +457,7 @@ def install_train_speed_patches(st: ModuleType) -> Callable[[], None]:
     def uninstall() -> None:
         Dataset.__getitem__ = _orig_getitem  # type: ignore[method-assign]
         st.Runner.__init__ = _orig_runner_init  # type: ignore[method-assign]
-        if do_preload:
+        if local_loader:
             tud.DataLoader = _orig_dataloader  # type: ignore[misc, assignment]
 
     return uninstall
@@ -619,7 +618,7 @@ def main(argv: list[str] | None = None) -> int:
 
     st = load_simple_trainer(trainer_path)
     crop = _parse_obb_env()
-    # Option 1 defaults: no mid-train prune / composite (export-only isolation).
+    # Legacy options apply only to the separate training-space env.
     prune_every = int(os.environ.get("ROUND3DSPLAT_BOX_PRUNE_EVERY", "0") or "0")
 
     def _env_flag(name: str, default: bool) -> bool:
@@ -643,6 +642,14 @@ def main(argv: list[str] | None = None) -> int:
         photo_inset = 0.88
     mask_mode = (os.environ.get("ROUND3DSPLAT_BOX_MASK_MODE") or "hull").strip().lower()
     uninstallers: list[Callable[[], None]] = []
+    if os.environ.get("ROUND3DSPLAT_CROP_OBB_WORLD"):
+        from live_preview import _parse_crop_obb_world
+        from box_training import install_box_training
+
+        world = _parse_crop_obb_world()
+        if world is None:
+            raise ValueError("Invalid training box. Refusing to train the full scene.")
+        uninstallers.append(install_box_training(st, world))
     uninstallers.append(install_train_speed_patches(st))
     # Install live-preview first (inner train wrap) so crop's outer wrap can
     # chain step_post_backward onto the preview hook rather than replace it.
