@@ -81,6 +81,12 @@ Both box builds seed from inside points, mask camera rays that miss the box and 
 
 For CLI training, use `--data-factor` or `ROUND3DSPLAT_DATA_FACTOR` with 1 (full), 2 (half) or 4 (quarter).
 
+### Adjust the box precisely
+
+Drag the colored handles to resize, the rings to rotate, or the arrows to move along a local axis. Drag the center dot to move across the screen. Hold **Shift** for one-tenth speed, **Ctrl** to snap changes in 0.1 scene units or 10°, or **Ctrl+Shift** for 0.01 units or 1°. Snapping measures change from the start of the drag.
+
+Use the six view buttons beside the axis widget (**Views** on narrow windows) for orthographic views. Click **Ortho** or **Persp** to switch projection.
+
 ### Level a scene
 
 1. Open **Level scene to box** in the preview or review panel. Press **5** to switch perspective and orthographic projection. **1**, **3**, and **7** snap to front, right, and top in orthographic mode. Hold **Ctrl** for back, left, and bottom. The keypad (Num Lock on) and the number row both work.

@@ -63,6 +63,7 @@ enum GizmoDrag {
     Ring {
         axis: usize,
         start_angle: f32,
+        last_angle: f32,
         start_rotation: [f32; 3],
         /// Frozen world axis at drag start (local ring axis in world).
         start_axis_world: [f32; 3],
@@ -74,6 +75,29 @@ enum GizmoDrag {
         /// OBB center at drag start — readout shows total delta from this.
         start_center: [f32; 3],
     },
+}
+
+/// Keep fractional motion between frames so slow drags can cross snap thresholds.
+#[derive(Default, Clone, Copy)]
+struct DragStep {
+    pending: f32,
+    applied: f32,
+}
+
+impl DragStep {
+    fn advance(&mut self, delta: f32, mods: egui::Modifiers, increment: f32) -> f32 {
+        let gain = if mods.shift { 0.1 } else { 1. };
+        self.pending += delta * gain;
+        let step = increment * gain;
+        let next = if mods.ctrl {
+            (self.pending / step).round() * step
+        } else {
+            self.pending
+        };
+        let change = next - self.applied;
+        self.applied = next;
+        change
+    }
 }
 
 fn main() -> eframe::Result<()> {
@@ -183,6 +207,7 @@ struct Round3DSplatApp {
     crop: CropFilter,
     gizmo_mode: GizmoMode,
     gizmo_drag: GizmoDrag,
+    steps: [DragStep; 2],
     gizmo_hover_face: Option<usize>,
     gizmo_hover_ring: Option<usize>,
     gizmo_hover_move: Option<Option<usize>>,
@@ -257,6 +282,7 @@ impl Round3DSplatApp {
             crop: CropFilter::default(),
             gizmo_mode: GizmoMode::Resize,
             gizmo_drag: GizmoDrag::None,
+            steps: Default::default(),
             gizmo_hover_face: None,
             gizmo_hover_ring: None,
             gizmo_hover_move: None,
@@ -321,11 +347,13 @@ impl Round3DSplatApp {
                     app.gizmo_drag = GizmoDrag::Ring {
                         axis,
                         start_angle: 0.0,
+                        last_angle: 0.,
                         start_rotation,
                         start_axis_world: n,
                     };
                     // Apply a visible mid-drag rotation for arc fill + readout.
                     let dtheta = 35.0_f32.to_radians();
+                    app.steps[0].applied = dtheta;
                     app.crop.obb.rotation_deg =
                         rotation_deg_after_world_axis_drag(start_rotation, n, dtheta);
                     app.gizmo_readout = Some(format!("Yaw  {:+.1}°", 35.0));
@@ -1665,6 +1693,38 @@ impl Round3DSplatApp {
             });
     }
 
+    fn camera_buttons(&mut self, ui: &mut egui::Ui) {
+        egui::Grid::new("camera_views")
+            .spacing([3., 3.])
+            .show(ui, |ui| {
+                for (label, snap, key) in [
+                    ("Front", ViewSnap::Front, "1"),
+                    ("Right", ViewSnap::Right, "3"),
+                    ("Top", ViewSnap::Top, "7"),
+                    ("Back", ViewSnap::Back, "Ctrl + 1"),
+                    ("Left", ViewSnap::Left, "Ctrl + 3"),
+                    ("Bottom", ViewSnap::Bottom, "Ctrl + 7"),
+                ] {
+                    let mut aligned = self.camera;
+                    aligned.snap_view(snap);
+                    let selected = self.camera.orthographic
+                        && self.camera.pitch == aligned.pitch
+                        && self.camera.yaw == aligned.yaw;
+                    if ui
+                        .add_sized([54., 24.], egui::Button::new(label).selected(selected))
+                        .on_hover_text(key)
+                        .clicked()
+                    {
+                        self.camera.orthographic = true;
+                        self.camera.snap_view(snap);
+                    }
+                    if matches!(snap, ViewSnap::Top | ViewSnap::Bottom) {
+                        ui.end_row();
+                    }
+                }
+            });
+    }
+
     fn draw_orientation_widget(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         egui::Area::new(egui::Id::new("orientation_widget"))
             .constrain_to(rect)
@@ -1676,6 +1736,11 @@ impl Round3DSplatApp {
                     theme::paint_lit_glass(ui.painter(), outer, 22.0);
                     ui.horizontal(|ui| {
                         self.paint_axis_gizmo(ui);
+                        if rect.width() >= 755. {
+                            self.camera_buttons(ui);
+                        } else {
+                            ui.menu_button("Views", |ui| self.camera_buttons(ui));
+                        }
                         let label=if self.camera.orthographic {"Ortho"}else{"Persp"};
                         let help="5 toggles projection. 1 front, 3 right, 7 top. Hold Ctrl for opposite views.";
                         if ui.selectable_label(self.camera.orthographic,label).on_hover_text(help).clicked(){
@@ -2341,9 +2406,16 @@ impl Round3DSplatApp {
     }
 
     fn draw_gizmo_readout(&self, ui: &mut egui::Ui, rect: egui::Rect) {
-        let Some(text) = &self.gizmo_readout else {
+        let Some(readout) = &self.gizmo_readout else {
             return;
         };
+        let mode = ui.input(|i| match (i.modifiers.shift, i.modifiers.ctrl) {
+            (true, true) => "  ·  Fine snap",
+            (true, false) => "  ·  Fine",
+            (false, true) => "  ·  Snap",
+            _ => "",
+        });
+        let text = format!("{readout}{mode}");
         let pos = ui
             .ctx()
             .pointer_hover_pos()
@@ -2500,6 +2572,10 @@ impl Round3DSplatApp {
             self.gizmo_readout = None;
         }
 
+        let mods = ui.input(|i| i.modifiers);
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            self.steps = Default::default();
+        }
         // Active drag.
         if let Some(pos) = pointer {
             let (ray_o, ray_d) = self.pointer_ray(rect, pos);
@@ -2509,7 +2585,7 @@ impl Round3DSplatApp {
                     let axis_d = self.crop.obb.face_normal(face);
                     if let Some((_, t_axis)) = closest_ray_axis_params(ray_o, ray_d, axis_o, axis_d)
                     {
-                        let delta = t_axis - last_t;
+                        let delta = self.steps[0].advance(t_axis - last_t, mods, 0.1);
                         self.crop.obb.drag_face(face, delta);
                         let new_center = self.crop.obb.face_center(face);
                         let new_n = self.crop.obb.face_normal(face);
@@ -2536,6 +2612,7 @@ impl Round3DSplatApp {
                 GizmoDrag::Ring {
                     axis,
                     start_angle,
+                    last_angle,
                     start_rotation,
                     start_axis_world,
                 } => {
@@ -2543,7 +2620,19 @@ impl Round3DSplatApp {
                         ray_plane_intersect(ray_o, ray_d, self.crop.obb.center, start_axis_world)
                     {
                         let ang = ring_angle_rad(self.crop.obb.center, start_axis_world, hit);
-                        let dtheta = angle_delta_rad(start_angle, ang);
+                        self.steps[0].advance(
+                            angle_delta_rad(last_angle, ang),
+                            mods,
+                            10_f32.to_radians(),
+                        );
+                        let dtheta = self.steps[0].applied;
+                        self.gizmo_drag = GizmoDrag::Ring {
+                            axis,
+                            start_angle,
+                            last_angle: ang,
+                            start_rotation,
+                            start_axis_world,
+                        };
                         self.crop.obb.rotation_deg = rotation_deg_after_world_axis_drag(
                             start_rotation,
                             start_axis_world,
@@ -2573,33 +2662,28 @@ impl Round3DSplatApp {
                             )
                         }
                         None => {
-                            let eye = self.camera.eye().to_array();
-                            let view_n = [
-                                eye[0] - self.crop.obb.center[0],
-                                eye[1] - self.crop.obb.center[1],
-                                eye[2] - self.crop.obb.center[2],
-                            ];
-                            let len = (view_n[0] * view_n[0]
-                                + view_n[1] * view_n[1]
-                                + view_n[2] * view_n[2])
-                                .sqrt()
-                                .max(1e-8);
-                            let view_n = [view_n[0] / len, view_n[1] / len, view_n[2] / len];
+                            let view_n = self.camera.view_matrix().row(2).truncate().to_array();
                             ray_plane_intersect(ray_o, ray_d, self.crop.obb.center, view_n)
                         }
                     };
                     if let Some(hit) = hit {
-                        let d = [
-                            hit[0] - last_hit[0],
-                            hit[1] - last_hit[1],
-                            hit[2] - last_hit[2],
-                        ];
-                        self.crop.obb.center[0] += d[0];
-                        self.crop.obb.center[1] += d[1];
-                        self.crop.obb.center[2] += d[2];
+                        use glam::Vec3;
+                        let raw = Vec3::from(hit) - Vec3::from(last_hit);
+                        let motion = if let Some(ax) = axis {
+                            let dir = Vec3::from(self.crop.obb.ring_axis_world(ax));
+                            dir * self.steps[0].advance(raw.dot(dir), mods, 0.1)
+                        } else {
+                            let view = self.camera.view_matrix();
+                            let right = view.row(0).truncate();
+                            let up = view.row(1).truncate();
+                            right * self.steps[0].advance(raw.dot(right), mods, 0.1)
+                                + up * self.steps[1].advance(raw.dot(up), mods, 0.1)
+                        };
+                        self.crop.obb.center =
+                            (Vec3::from(self.crop.obb.center) + motion).to_array();
                         self.gizmo_drag = GizmoDrag::Move {
                             axis,
-                            last_hit: [last_hit[0] + d[0], last_hit[1] + d[1], last_hit[2] + d[2]],
+                            last_hit: hit,
                             start_center,
                         };
                         let total = [
@@ -2649,7 +2733,7 @@ impl Round3DSplatApp {
                         let dist = screen_c.distance(pos);
                         let corners = self.crop.obb.corners();
                         let idxs = splat_core::Obb::face_corner_indices(face);
-                        let mut edge_hit = dist < 16.0;
+                        let mut edge_hit = dist < 23.0;
                         if !edge_hit {
                             for e in 0..4 {
                                 let a = corners[idxs[e]];
@@ -2703,7 +2787,7 @@ impl Round3DSplatApp {
                             min_d = min_d.min(point_segment_dist(pos, a, b));
                         }
                     }
-                    if min_d < 14.0 && best.map(|(_, s)| min_d < s).unwrap_or(true) {
+                    if min_d < 16.0 && best.map(|(_, s)| min_d < s).unwrap_or(true) {
                         best = Some((axis, min_d));
                     }
                 }
@@ -2718,6 +2802,7 @@ impl Round3DSplatApp {
                         self.gizmo_drag = GizmoDrag::Ring {
                             axis,
                             start_angle,
+                            last_angle: start_angle,
                             start_rotation: self.crop.obb.rotation_deg,
                             start_axis_world: n,
                         };
@@ -2734,7 +2819,7 @@ impl Round3DSplatApp {
                 if let Some(c) = self.world_to_screen(rect, self.crop.obb.center) {
                     let d = c.distance(pos);
                     if d < 14.0 {
-                        best = Some((None, d));
+                        best = Some((None, -1.));
                     }
                 }
                 // Axis arrows at 0.55 * half-size along local axes.
@@ -2742,7 +2827,7 @@ impl Round3DSplatApp {
                     let tip = self.move_arrow_tip(axis);
                     if let Some(p) = self.world_to_screen(rect, tip) {
                         let d = p.distance(pos);
-                        if d < 14.0 && best.map(|(_, s)| d < s).unwrap_or(true) {
+                        if d < 18.0 && best.map(|(_, s)| d < s).unwrap_or(true) {
                             best = Some((Some(axis), d));
                         }
                     }
@@ -2773,18 +2858,7 @@ impl Round3DSplatApp {
                                     .unwrap_or(self.crop.obb.center)
                             }
                             None => {
-                                let eye = self.camera.eye().to_array();
-                                let view_n = [
-                                    eye[0] - self.crop.obb.center[0],
-                                    eye[1] - self.crop.obb.center[1],
-                                    eye[2] - self.crop.obb.center[2],
-                                ];
-                                let len = (view_n[0] * view_n[0]
-                                    + view_n[1] * view_n[1]
-                                    + view_n[2] * view_n[2])
-                                    .sqrt()
-                                    .max(1e-8);
-                                let view_n = [view_n[0] / len, view_n[1] / len, view_n[2] / len];
+                                let view_n = self.camera.view_matrix().row(2).truncate().to_array();
                                 ray_plane_intersect(ray_o, ray_d, self.crop.obb.center, view_n)
                                     .unwrap_or(self.crop.obb.center)
                             }
@@ -2839,28 +2913,29 @@ impl Round3DSplatApp {
                         }
                     }
                     if let Some(p) = self.world_to_screen(rect, self.crop.obb.face_center(face)) {
-                        // Capsule / pill handle in screen space.
-                        let n = self.crop.obb.face_normal(face);
-                        let tangent = [
-                            self.crop.obb.center[0] + n[1] * 0.08 - n[2] * 0.05,
-                            self.crop.obb.center[1] - n[0] * 0.08,
-                            self.crop.obb.center[2] + n[0] * 0.05,
-                        ];
-                        let q = self
-                            .world_to_screen(rect, tangent)
-                            .unwrap_or(p + egui::vec2(10.0, 0.0));
-                        let dir = (q - p).normalized();
-                        let half = if hover { 11.0 } else { 8.0 };
-                        let a = p - dir * half;
-                        let b = p + dir * half;
-                        let thickness = if hover { 7.0 } else { 5.5 };
-                        theme::paint_aa_segment(&painter, a, b, thickness, color);
-                        painter.circle_filled(a, thickness * 0.55, color);
-                        painter.circle_filled(b, thickness * 0.55, color);
-                        painter.circle_stroke(
+                        let Some(center) = self.world_to_screen(rect, self.crop.obb.center) else {
+                            continue;
+                        };
+                        let offset = p - center;
+                        if offset.length() < 5. {
+                            continue;
+                        }
+                        let tangent = egui::vec2(-offset.y, offset.x).normalized();
+                        let arm = tangent * if hover { 15. } else { 11. };
+                        let width = if hover { 11. } else { 8. };
+                        for (w, tint) in [
+                            (width + 4., egui::Color32::from_black_alpha(210)),
+                            (width, color),
+                        ] {
+                            painter.line_segment([p - arm, p + arm], egui::Stroke::new(w, tint));
+                            for end in [p - arm, p + arm] {
+                                painter.circle_filled(end, w * 0.5, tint);
+                            }
+                        }
+                        painter.circle_filled(
                             p,
-                            if hover { 3.5 } else { 2.5 },
-                            egui::Stroke::new(1.0, egui::Color32::from_black_alpha(160)),
+                            if hover { 3.5 } else { 2.3 },
+                            egui::Color32::WHITE,
                         );
                     }
                 }
@@ -2870,7 +2945,7 @@ impl Round3DSplatApp {
                     let color = theme::axis_color(axis);
                     let hover = self.gizmo_hover_ring == Some(axis)
                         || matches!(self.gizmo_drag, GizmoDrag::Ring { axis: a, .. } if a == axis);
-                    let stroke_w = if hover { 3.2 } else { 1.8 };
+                    let stroke_w = if hover { 4.5 } else { 2.5 };
                     let poly = self.crop.obb.ring_polyline(axis, 96);
                     for w in poly.windows(2) {
                         if let (Some(a), Some(b)) = (
@@ -2920,27 +2995,11 @@ impl Round3DSplatApp {
                     if let GizmoDrag::Ring {
                         axis: a,
                         start_angle,
-                        start_axis_world,
                         ..
                     } = &self.gizmo_drag
                     {
                         if *a == axis {
-                            let cur = ui
-                                .input(|i| i.pointer.hover_pos())
-                                .and_then(|pos| {
-                                    let (ro, rd) = self.pointer_ray(rect, pos);
-                                    ray_plane_intersect(
-                                        ro,
-                                        rd,
-                                        self.crop.obb.center,
-                                        *start_axis_world,
-                                    )
-                                    .map(|hit| {
-                                        ring_angle_rad(self.crop.obb.center, *start_axis_world, hit)
-                                    })
-                                })
-                                .unwrap_or_else(|| start_angle + 35.0_f32.to_radians());
-                            let delta = angle_delta_rad(*start_angle, cur);
+                            let delta = angle_delta_rad(0., self.steps[0].applied);
                             let steps = ((delta.abs() / std::f32::consts::TAU) * 96.0)
                                 .ceil()
                                 .max(2.0) as usize;
@@ -2975,7 +3034,7 @@ impl Round3DSplatApp {
                 if let Some(c) = self.world_to_screen(rect, self.crop.obb.center) {
                     let center_hover = matches!(self.gizmo_hover_move, Some(None))
                         || matches!(self.gizmo_drag, GizmoDrag::Move { axis: None, .. });
-                    let r = if center_hover { 8.0 } else { 6.0 };
+                    let r = if center_hover { 12.0 } else { 9.0 };
                     painter.circle_filled(c, r, egui::Color32::from_rgb(245, 245, 247));
                     painter.circle_stroke(
                         c,
@@ -2992,14 +3051,14 @@ impl Round3DSplatApp {
                         self.world_to_screen(rect, self.crop.obb.center),
                         self.world_to_screen(rect, tip),
                     ) {
-                        let w = if hover { 3.4 } else { 2.2 };
+                        let w = if hover { 4.5 } else { 3.0 };
                         theme::paint_aa_segment(&painter, a, b, w, color);
                         // Arrow head.
                         let dir = (b - a).normalized();
                         let n = egui::vec2(-dir.y, dir.x);
-                        let head = 10.0;
-                        let p1 = b - dir * head + n * 5.0;
-                        let p2 = b - dir * head - n * 5.0;
+                        let head = if hover { 18. } else { 14. };
+                        let p1 = b - dir * head + n * (head * 0.48);
+                        let p2 = b - dir * head - n * (head * 0.48);
                         painter.add(egui::Shape::convex_polygon(
                             vec![b, p1, p2],
                             color,
@@ -3534,6 +3593,33 @@ fn classify_dropped_path(path: &Path) -> DropIngest {
         return DropIngest::SetInput(path.to_path_buf());
     }
     DropIngest::Ignored(path.to_path_buf())
+}
+
+#[cfg(test)]
+mod precision_tests {
+    use super::*;
+
+    #[test]
+    fn snap_accumulates_small_drags_and_reverses() {
+        let mut step = DragStep::default();
+        for _ in 0..4 {
+            assert_eq!(step.advance(0.012, egui::Modifiers::CTRL, 0.1), 0.);
+        }
+        assert_eq!(step.advance(0.012, egui::Modifiers::CTRL, 0.1), 0.1);
+        assert_eq!(step.advance(-0.02, egui::Modifiers::CTRL, 0.1), -0.1);
+        assert!((step.advance(0., egui::Modifiers::NONE, 0.1) - 0.04).abs() < 1e-6);
+    }
+
+    #[test]
+    fn shift_only_slows_new_motion_and_combines_with_angle_snap() {
+        let mut step = DragStep::default();
+        step.advance(1., egui::Modifiers::NONE, 0.1);
+        assert!((step.advance(0.25, egui::Modifiers::SHIFT, 0.1) - 0.025).abs() < 1e-6);
+        let mut angle = DragStep::default();
+        let fine = egui::Modifiers::SHIFT | egui::Modifiers::CTRL;
+        let change = angle.advance(-12_f32.to_radians(), fine, 10_f32.to_radians());
+        assert!((change.to_degrees() + 1.).abs() < 1e-6);
+    }
 }
 
 #[cfg(test)]

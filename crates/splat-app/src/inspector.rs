@@ -111,6 +111,7 @@ impl Round3DSplatApp {
         });
         ui.checkbox(&mut self.crop.show_wireframe, "Show box");
         hint(ui, "W   Move     E   Rotate     R   Resize");
+        hint(ui, "Shift   Fine drag    Ctrl   Snap 0.1 units / 10°");
         ui.checkbox(
             &mut self.crop.crop_enabled,
             if loaded {
