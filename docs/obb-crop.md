@@ -48,7 +48,11 @@ against the full box and drops opacity below 0.005 by default.
 
 The box limits centers. Gaussian tails may cross its faces. A ray passing
 through the box can still see a background surface or foreground occluder.
-The mask does not segment objects along that ray. A tight box and overlapping
+For each observed COLMAP track the trainer compares camera-space depth with
+the ray's box entry and exit depths. It masks small neighborhoods around
+out-of-range tracks when they are closer in the image than in-box evidence.
+It leaves uncertain regions alone, including views with too few tracks.
+This sparse depth check cannot segment every object. A tight box and overlapping
 views help. Runtime still depends on image resolution and the splat budget.
 
 ## CLI

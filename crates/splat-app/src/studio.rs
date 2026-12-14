@@ -5,6 +5,11 @@ use splat_core::Obb;
 #[derive(Default)]
 pub(super) struct Studio {
     pub hidden: bool,
+    pub report: Option<CaptureReport>,
+    pub floor: Option<floor::Floor>,
+    pub face: Option<usize>,
+    pub y_up: bool,
+    pub highlight: Option<usize>,
     pub strength: cleanup::Strength,
     pub original: Option<PathBuf>,
     pub cleaned: Option<PathBuf>,
@@ -55,6 +60,8 @@ impl History {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Session {
+    #[serde(default)]
+    floor: Option<floor::Floor>,
     obb: Obb,
     preset: TrainPreset,
     factor: u32,
@@ -63,6 +70,8 @@ pub(super) struct Session {
     pitch: f32,
     distance: f32,
     flip: bool,
+    #[serde(default)]
+    orthographic: bool,
     points: PathBuf,
     modified: u64,
 }
@@ -76,12 +85,16 @@ fn modified(p: &Path) -> anyhow::Result<u64> {
 
 #[derive(Serialize, Deserialize)]
 struct BuildInfo {
+    #[serde(default)]
+    report: Option<CaptureReport>,
+    #[serde(default)]
+    floor: Option<floor::Floor>,
     obb: Obb,
     ply_time: u64,
     sparse_time: u64,
 }
 
-fn matching_build(ply: &Path) -> Option<(PathBuf, Obb)> {
+fn matching_build(ply: &Path) -> Option<(PathBuf, BuildInfo)> {
     if ply.file_name()? != "point_cloud.ply" {
         return None;
     }
@@ -95,13 +108,35 @@ fn matching_build(ply: &Path) -> Option<(PathBuf, Obb)> {
     if modified(ply).ok()? != info.ply_time || modified(&points).ok()? != info.sparse_time {
         return None;
     }
-    Some((points, info.obb))
+    Some((points, info))
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+pub(super) struct CaptureReport {
+    pub views: Vec<ViewReport>,
+    pub rejected: u64,
+    pub cap: u64,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+pub(super) struct ViewReport {
+    pub name: String,
+    pub flags: Vec<String>,
+    pub sharpness: f64,
+    pub clipped: f64,
 }
 
 impl Round3DSplatApp {
     pub(super) fn remember_build(&self, ply: &Path) -> anyhow::Result<()> {
         if let Some((points, obb)) = &self.studio.reference {
+            let report = ply
+                .parent()
+                .and_then(Path::parent)
+                .and_then(|r| std::fs::read(r.join("train/capture_quality.json")).ok())
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
             let info = BuildInfo {
+                report,
+                floor: self.studio.floor,
                 obb: *obb,
                 ply_time: modified(ply)?,
                 sparse_time: modified(points)?,
@@ -115,7 +150,19 @@ impl Round3DSplatApp {
     }
 
     pub(super) fn recover_build(&mut self, ply: &Path) {
-        self.studio.reference = matching_build(ply);
+        let build = matching_build(ply);
+        self.set_floor(
+            build
+                .as_ref()
+                .and_then(|(_, b)| b.floor)
+                .or_else(|| floor::Floor::from_header(ply)),
+        );
+        if self.studio.floor.is_some() {
+            self.camera.yaw = std::f32::consts::FRAC_PI_2;
+            self.camera.pitch = 0.16;
+        }
+        self.studio.report = build.as_ref().and_then(|(_, b)| b.report.clone());
+        self.studio.reference = build.map(|(path, b)| (path, b.obb));
         if let Some((_, obb)) = self.studio.reference {
             self.crop.obb = obb;
             self.crop.obb_reset = obb;
@@ -135,6 +182,7 @@ impl Round3DSplatApp {
         let points = resolve_points3d_path(&root.join("sfm/undistorted/sparse"))
             .ok_or_else(|| anyhow::anyhow!("Missing preview points."))?;
         let state = Session {
+            floor: self.studio.floor,
             obb: self.crop.obb,
             preset: self.project.preset,
             factor: self.data_factor,
@@ -143,6 +191,7 @@ impl Round3DSplatApp {
             pitch: self.camera.pitch,
             distance: self.camera.distance,
             flip: self.camera.flip_up,
+            orthographic: self.camera.orthographic,
             modified: modified(&points)?,
             points,
         };
@@ -175,6 +224,7 @@ impl Round3DSplatApp {
         self.load_sfm_preview_path(&dir)
             .map_err(anyhow::Error::msg)?;
         if let Some(s) = state {
+            self.set_floor(s.floor);
             self.crop.obb = s.obb;
             self.project.preset = s.preset;
             self.data_factor = s.factor;
@@ -183,6 +233,7 @@ impl Round3DSplatApp {
             self.camera.pitch = s.pitch;
             self.camera.distance = s.distance;
             self.camera.flip_up = s.flip;
+            self.camera.orthographic = s.orthographic;
             self.studio.saved = true;
         }
         Ok(())
@@ -208,6 +259,20 @@ impl Round3DSplatApp {
             }
             if self.scene.is_none() || self.run_active() || self.ply_loading {
                 return;
+            }
+            if i.key_pressed(Key::Num5) {
+                self.camera.orthographic = !self.camera.orthographic;
+            }
+            for (key, front, back) in [
+                (Key::Num1, ViewSnap::Front, ViewSnap::Back),
+                (Key::Num3, ViewSnap::Right, ViewSnap::Left),
+                (Key::Num7, ViewSnap::Top, ViewSnap::Bottom),
+            ] {
+                if i.key_pressed(key) {
+                    self.camera.orthographic = true;
+                    self.camera
+                        .snap_view(if i.modifiers.command { back } else { front });
+                }
             }
             if i.modifiers.command {
                 if i.key_pressed(Key::Z) || i.key_pressed(Key::Y) {
@@ -320,6 +385,12 @@ mod tests {
         let mut bbox = app.crop.obb;
         bbox.rotation_deg[0] = 12.;
         app.crop.obb = bbox;
+        app.set_floor(Some(floor::Floor {
+            anchor: bbox,
+            face: 2,
+            y_up: false,
+        }));
+        app.camera.orthographic = true;
         app.camera.yaw = 0.25;
         app.project.preset = TrainPreset::Fast;
         app.data_factor = 4;
@@ -329,6 +400,7 @@ mod tests {
         app.reuse_selection(&root).unwrap();
         assert_eq!(app.crop.obb, bbox);
         assert_eq!(app.camera.yaw, 0.25);
+        assert!(app.camera.orthographic && app.camera.grid.is_some());
         let ctx = egui::Context::default();
         let wait = |app: &mut Round3DSplatApp| {
             let start = Instant::now();
@@ -344,8 +416,10 @@ mod tests {
         app.start_quality_in_box_from_ui();
         wait(&mut app);
         let original = app.studio.original.clone().unwrap();
-        assert_eq!(matching_build(&original).unwrap().1, bbox);
+        assert_eq!(matching_build(&original).unwrap().1.obb, bbox);
         assert!(original.with_extension("spz").is_file());
+        assert!(app.camera.grid.is_some());
+        assert!(app.studio.report.is_some());
         let count = app.scene.as_ref().unwrap().len();
         assert!(count > 0);
         app.start_cleanup();

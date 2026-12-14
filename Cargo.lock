@@ -2837,6 +2837,7 @@ dependencies = [
  "clap",
  "eframe",
  "egui",
+ "glam",
  "image",
  "rfd",
  "serde",

@@ -435,6 +435,10 @@ def install_train_speed_patches(st: ModuleType) -> Callable[[], None]:
         if local_loader:
             kwargs["num_workers"] = 0
             kwargs["persistent_workers"] = False
+        weights = getattr(args[0], "_r3d_weights", None) if args else None
+        if weights and min(weights) < max(weights) and kwargs.get("shuffle"):
+            kwargs["shuffle"] = False
+            kwargs["sampler"] = tud.WeightedRandomSampler(weights, len(weights))
         return _orig_dataloader(*args, **kwargs)
 
     if local_loader:

@@ -122,6 +122,89 @@ impl Round3DSplatApp {
         ui.collapsing("Position, size and rotation", |ui| self.numeric_box(ui));
     }
 
+    fn floor_controls(&mut self, ui: &mut egui::Ui) {
+        self.studio.highlight = None;
+        let active = self.studio.floor.is_some();
+        let heading = match self.studio.floor {
+            Some(f) if f.y_up => "Floor aligned  ·  Y up",
+            Some(_) => "Floor aligned  ·  Z up",
+            None => "Level scene to box",
+        };
+        egui::CollapsingHeader::new(heading)
+            .id_salt("floor")
+            .show(ui, |ui| {
+                hint(
+                    ui,
+                    "Fit the teal face to the floor. Its center becomes the world origin.",
+                );
+                if !self.crop.show_wireframe
+                    && (self.studio.face.is_none() || ui.button("Show box").clicked())
+                {
+                    self.crop.show_wireframe = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Floor");
+                    let bottom = self.bottom_face();
+                    let face = self.studio.face.get_or_insert(bottom);
+                    for (i, name) in ["+X", "−X", "+Y", "−Y", "+Z", "−Z"].iter().enumerate() {
+                        if ui.selectable_value(face, i, *name).clicked() {
+                            self.crop.show_wireframe = true;
+                        }
+                    }
+                });
+                self.studio.highlight = self.studio.face;
+                ui.horizontal(|ui| {
+                    ui.label("World");
+                    ui.selectable_value(&mut self.studio.y_up, false, "Z up");
+                    ui.selectable_value(&mut self.studio.y_up, true, "Y up");
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(if active {
+                            "Realign to face"
+                        } else {
+                            "Set floor"
+                        })
+                        .clicked()
+                    {
+                        self.set_floor(Some(floor::Floor {
+                            anchor: self.crop.obb,
+                            face: self.studio.face.unwrap(),
+                            y_up: self.studio.y_up,
+                        }));
+                        self.camera.pitch = 0.23;
+                        self.focus_box();
+                    }
+                    if active && ui.button("Clear floor").clicked() {
+                        self.set_floor(None);
+                    }
+                });
+                if let Some(floor) = self.studio.floor {
+                    hint(
+                        ui,
+                        format!(
+                            "Reference height  ·  {:.3} scene units",
+                            floor.anchor.size[floor.face / 2]
+                        ),
+                    );
+                    hint(
+                        ui,
+                        "Grid locked. Save as applies the floor to the exported copy.",
+                    );
+                }
+                if self.studio.reference.is_some() {
+                    if let Some(path) = self.studio.original.clone() {
+                        if ui.button("Save floor to project").clicked() {
+                            match self.remember_build(&path) {
+                                Ok(()) => self.progress.set_success("Project floor saved."),
+                                Err(e) => self.progress.set_error(e.to_string()),
+                            }
+                        }
+                    }
+                }
+            });
+    }
+
     fn build_controls(&mut self, ui: &mut egui::Ui, kept: usize) {
         if ui
             .button(if self.studio.saved {
@@ -283,6 +366,7 @@ impl Round3DSplatApp {
             } else {
                 ui.collapsing("Crop and adjust", box_ui);
             }
+            self.floor_controls(ui);
             let (kept, total) = self.crop_kept_total(preview);
             if total > 0 {
                 let text = if preview {
@@ -344,7 +428,7 @@ impl Round3DSplatApp {
         }
         section(ui, "Workspace");
         ui.collapsing("Advanced settings", |ui| self.advanced(ui, busy));
-        hint(ui, "Space   Hide controls     F   Focus");
+        hint(ui, "5   Projection    1 / 3 / 7   Front / Right / Top\nCtrl   Opposite view    Space   Hide controls");
     }
 
     fn cleanup_controls(&mut self, ui: &mut egui::Ui) {
@@ -354,6 +438,27 @@ impl Round3DSplatApp {
             ui,
             current.file_name().unwrap_or_default().to_string_lossy(),
         );
+        if let Some(report) = &self.studio.report {
+            let flagged = report.views.iter().filter(|v| !v.flags.is_empty()).count();
+            ui.collapsing(format!("Training photos  ·  {flagged} flagged"), |ui| {
+                hint(
+                    ui,
+                    format!(
+                        "{} training views · {} background pixels excluded by depth",
+                        report.views.len(),
+                        report.rejected
+                    ),
+                );
+                if report.cap > 0 {
+                    hint(ui, format!("Adaptive limit · {} splats", report.cap));
+                }
+                for v in &report.views {
+                    if !v.flags.is_empty() {
+                        ui.label(format!("{}  ·  {}", v.name, v.flags.join(", ")));
+                    }
+                }
+            });
+        }
         section(ui, "Cleanup");
         hint(
             ui,

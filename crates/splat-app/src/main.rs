@@ -6,6 +6,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod cleanup;
+mod floor;
 mod inspector;
 mod studio;
 mod theme;
@@ -431,6 +432,7 @@ impl Round3DSplatApp {
         self.last_export_path = None;
         let root = PathBuf::from(self.project_root.trim());
         self.studio = studio::Studio::default();
+        self.camera.grid = None;
         if !root.as_os_str().is_empty() {
             self.studio.registered =
                 splat_media::count_input_images(&root.join("sfm/undistorted/images"));
@@ -502,6 +504,7 @@ impl Round3DSplatApp {
             self.studio.original = Some(path.clone());
             self.studio.cleaned = None;
             if self.studio.reference.is_none() {
+                self.crop.obb.rotation_deg = [0.; 3];
                 self.crop.obb.center = scene.center.to_array();
                 self.crop.obb.size = [scene.radius * 2.; 3];
                 self.crop.obb_reset = self.crop.obb;
@@ -891,13 +894,20 @@ impl Round3DSplatApp {
         let format = self.export_format;
         let filter = self.crop.clone();
         let use_crop = filter.culling_active();
+        let floor = self.studio.floor;
         let ext = if format == ExportFormat::Ply {
             "ply"
         } else {
             "spz"
         };
         let stem = source.file_stem().unwrap_or_default().to_string_lossy();
-        let suffix = if use_crop { "cropped" } else { "export" };
+        let suffix = if floor.is_some() {
+            "aligned"
+        } else if use_crop {
+            "cropped"
+        } else {
+            "export"
+        };
         let Some(dest) = rfd::FileDialog::new()
             .set_directory(source.parent().unwrap_or(Path::new(".")))
             .add_filter(ext.to_ascii_uppercase(), &[ext])
@@ -936,15 +946,22 @@ impl Round3DSplatApp {
         std::thread::spawn(move || {
             let result = (|| -> Result<PathBuf, String> {
                 let tmp = dest.with_extension(format!("{}.partial", std::process::id()));
-                if use_crop {
+                if use_crop || floor.is_some() {
                     let raw =
                         splat_export::read_raw_gaussians(&source).map_err(|e| e.to_string())?;
-                    let kept = splat_export::filter_raw_gaussians(&raw, &filter);
+                    let mut kept = if use_crop {
+                        splat_export::filter_raw_gaussians(&raw, &filter)
+                    } else {
+                        raw
+                    };
+                    if let Some(floor) = floor {
+                        floor.bake(&mut kept);
+                    }
                     if kept.is_empty() {
                         return Err("No splats inside the current selection.".into());
                     }
                     if format == ExportFormat::Ply {
-                        splat_export::write_raw_gaussians(&tmp, &kept)
+                        splat_export::write_oriented_ply(&tmp, &kept, floor.map(|f| f.y_up))
                             .map_err(|e| e.to_string())?;
                     } else {
                         splat_export::write_spz_v3(&tmp, &kept).map_err(|e| e.to_string())?;
@@ -1169,13 +1186,20 @@ impl eframe::App for Round3DSplatApp {
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(4);
                 if self.scene.is_some() && !self.ply_loading {
-                    if self.smoke_exit && self.smoke_frames == 8 {
+                    if self.smoke_exit && std::env::var_os("ROUND3DSPLAT_SMOKE_ORTHO").is_some() {
+                        self.camera.orthographic = true;
+                        self.camera.snap_view(ViewSnap::Front);
+                    } else if self.smoke_exit && self.smoke_frames == 8 {
                         self.camera.orbit(12.0, -4.0);
                         self.camera.pan(6.0, 0.0);
                         self.camera.zoom(0.15);
                     }
                     // Keep orbiting so FPS reflects a moving viewport during longer benches.
-                    if self.smoke_exit && self.smoke_frames > 8 && self.smoke_frames % 4 == 0 {
+                    if self.smoke_exit
+                        && !self.camera.orthographic
+                        && self.smoke_frames > 8
+                        && self.smoke_frames % 4 == 0
+                    {
                         self.camera.orbit(2.5, 0.0);
                     }
                     if self.smoke_screenshot.is_some()
@@ -1652,6 +1676,11 @@ impl Round3DSplatApp {
                     theme::paint_lit_glass(ui.painter(), outer, 22.0);
                     ui.horizontal(|ui| {
                         self.paint_axis_gizmo(ui);
+                        let label=if self.camera.orthographic {"Ortho"}else{"Persp"};
+                        let help="5 toggles projection. 1 front, 3 right, 7 top. Hold Ctrl for opposite views.";
+                        if ui.selectable_label(self.camera.orthographic,label).on_hover_text(help).clicked(){
+                            self.camera.orthographic = !self.camera.orthographic;
+                        }
                         ui.add_space(4.0);
                         if ui
                             .add_enabled(self.scene.is_some(), egui::Button::new("Reset"))
@@ -1660,11 +1689,15 @@ impl Round3DSplatApp {
                         {
                             self.reset_camera();
                         }
-                        let flip = ui
-                            .selectable_label(self.camera.flip_up, "Flip")
-                            .on_hover_text("Flip world up (−Y / +Y)");
-                        if flip.clicked() {
-                            self.camera.flip_up = !self.camera.flip_up;
+                        if let Some(floor) = self.studio.floor {
+                            ui.label(if floor.y_up { "Y ↑" } else { "Z ↑" });
+                        } else {
+                            let flip = ui
+                                .selectable_label(self.camera.flip_up, "Flip")
+                                .on_hover_text("Flip world up (−Y / +Y)");
+                            if flip.clicked() {
+                                self.camera.flip_up = !self.camera.flip_up;
+                            }
                         }
                     });
                 });
@@ -1687,7 +1720,7 @@ impl Round3DSplatApp {
             .sqrt()
             .max(1e-8);
         forward = [forward[0] / fl, forward[1] / fl, forward[2] / fl];
-        let world_up = self.camera.up();
+        let world_up = self.camera.view_up();
         // right = forward × up
         let mut right = [
             forward[1] * world_up.z - forward[2] * world_up.y,
@@ -1705,18 +1738,22 @@ impl Round3DSplatApp {
             right[0] * forward[1] - right[1] * forward[0],
         ];
         let project = |vx: f32, vy: f32, vz: f32| -> (egui::Pos2, f32) {
+            let [vx, vy, vz] = self.camera.grid.map_or([vx, vy, vz], |(q, _)| {
+                (q * glam::Vec3::new(vx, vy, vz)).to_array()
+            });
             let sx = vx * right[0] + vy * right[1] + vz * right[2];
             let sy = vx * up[0] + vy * up[1] + vz * up[2];
             let depth = vx * forward[0] + vy * forward[1] + vz * forward[2];
             (c + egui::vec2(sx * len, -sy * len), depth)
         };
 
-        let (pos_y_snap, neg_y_snap, pos_y_label, neg_y_label) = if self.camera.flip_up {
-            // World up is −Y when flipped.
-            (ViewSnap::Bottom, ViewSnap::Top, "Bottom", "Top")
-        } else {
-            (ViewSnap::Top, ViewSnap::Bottom, "Top", "Bottom")
-        };
+        let (pos_y_snap, neg_y_snap, pos_y_label, neg_y_label) =
+            if self.camera.grid.is_none() && self.camera.flip_up {
+                // World up is −Y when flipped.
+                (ViewSnap::Bottom, ViewSnap::Top, "Bottom", "Top")
+            } else {
+                (ViewSnap::Top, ViewSnap::Bottom, "Top", "Bottom")
+            };
 
         struct Tip {
             tip: egui::Pos2,
@@ -1802,6 +1839,19 @@ impl Round3DSplatApp {
                 }
             },
         ];
+        if self.studio.floor.is_some_and(|f| !f.y_up) {
+            for tip in &mut tips[2..4] {
+                tip.color = theme::AXIS_Z;
+            }
+            tips[2].label = Some("Z");
+            for tip in &mut tips[4..6] {
+                tip.color = theme::AXIS_Y;
+            }
+            tips[4].positive = false;
+            tips[4].label = None;
+            tips[5].positive = true;
+            tips[5].label = Some("Y");
+        }
         // Descending depth: far first → near last (on top + win overlapping hits).
         // depth = tip·forward; smaller/negative is nearer the camera.
         tips.sort_by(|a, b| {
@@ -1848,6 +1898,7 @@ impl Round3DSplatApp {
                     .circle_stroke(tip.tip, 7.0, egui::Stroke::new(1.0, theme::ACCENT));
             }
             if resp.clicked() {
+                self.camera.orthographic = true;
                 self.camera.snap_view(tip.snap);
                 self.status = format!("View: {}", tip.snap_name);
             }
@@ -2333,6 +2384,19 @@ impl Round3DSplatApp {
     fn paint_aa_obb_wire(&self, ui: &mut egui::Ui, rect: egui::Rect) {
         let painter = ui.painter_at(rect);
         let corners = self.crop.obb.corners();
+        if let Some(face) = self.studio.highlight {
+            let pts = splat_core::Obb::face_corner_indices(face)
+                .into_iter()
+                .filter_map(|i| self.world_to_screen(rect, corners[i]))
+                .collect::<Vec<_>>();
+            if pts.len() == 4 {
+                painter.add(egui::Shape::convex_polygon(
+                    pts,
+                    egui::Color32::from_rgba_unmultiplied(25, 210, 180, 45),
+                    egui::Stroke::new(2., egui::Color32::from_rgb(40, 230, 195)),
+                ));
+            }
+        }
         let eye = self.camera.eye().to_array();
         let dist = |p: [f32; 3]| -> f32 {
             let dx = p[0] - eye[0];
@@ -3234,6 +3298,7 @@ impl Round3DSplatApp {
 
     fn start_pipeline_from_ui(&mut self) {
         self.studio = Default::default();
+        self.camera.grid = None;
         self.preview_root = None;
         self.crop = CropFilter::default();
         self.launch_pipeline_from_ui(

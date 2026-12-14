@@ -3,7 +3,7 @@
 mod ply;
 mod spz;
 
-pub use ply::{read_raw_gaussians, write_raw_gaussians, PlyError, RawGaussian};
+pub use ply::{read_raw_gaussians, write_oriented_ply, write_raw_gaussians, PlyError, RawGaussian};
 pub use spz::{
     pack_quaternion_smallest_three, read_spz_v3, spz_path_beside_ply,
     unpack_quaternion_smallest_three, write_spz_v3, SpzError, SpzHeader, COLOR_SCALE, SPZ_MAGIC,

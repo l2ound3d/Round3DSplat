@@ -81,6 +81,17 @@ Both box builds seed from inside points, mask camera rays that miss the box and 
 
 For CLI training, use `--data-factor` or `ROUND3DSPLAT_DATA_FACTOR` with 1 (full), 2 (half) or 4 (quarter).
 
+### Level a scene
+
+1. Open **Level scene to box** in the preview or review panel. Press **5** to switch perspective and orthographic projection. **1**, **3**, and **7** snap to front, right, and top in orthographic mode. Hold **Ctrl** for back, left, and bottom. The keypad (Num Lock on) and the number row both work.
+2. Use **E** to rotate the box and **R** to place a face along the real floor. Check from two sides. Choose the floor face by its teal highlight. **+Y** commonly points down in the original reconstruction.
+3. Choose **Z up** or **Y up** and click **Set floor**. The whole cloud is leveled and the face center becomes the origin. The horizontal line in side views marks height zero. Later crop changes leave this floor fixed. Use **Realign to face** to update it or **Clear floor** to revert.
+4. Save the preview with **Ctrl+S** or use **Save floor to project** on a linked build. **Save as** bakes the rotation and translation into a new PLY or SPZ, including Gaussian orientations and directional colors. Disable **Crop view and export** and scale filtering to keep every splat. The reconstruction and automatic training files stay in their camera frame. Aligned PLY copies record their up axis for reopening.
+
+### Capture checks
+
+Box training checks clipping and relative sharpness within the selection. It reduces the sampling weight of outliers and skips empty views. **Training photos** shows flagged images on a linked result. The detailed report lives in `train/capture_quality.json`. High and Ultra limit MCMC growth using the number of effective training views and seed points, up to the configured ceiling.
+
 ### CLI example
 
 ```bash

@@ -83,7 +83,7 @@ struct Uniforms {
     view: [[f32; 4]; 4],
     /// focal_x, focal_y, width, height
     viewport: [f32; 4],
-    /// Camera eye xyz; w unused.
+    /// Camera eye xyz; w marks orthographic projection.
     camera_pos: [f32; 4],
     box_center: [f32; 4],
     box_axes: [[f32; 4]; 3],
@@ -107,7 +107,7 @@ struct WireVertex {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct StudioUniforms {
     inv_view_proj: [[f32; 4]; 4],
-    /// Camera eye xyz; w unused.
+    /// Camera eye xyz; w marks orthographic projection.
     eye: [f32; 4],
     /// ground_y, half_extent, grid_step, peak_alpha (0.06–0.08).
     ground: [f32; 4],
@@ -352,7 +352,7 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
                 self.rect.width().max(1.0),
                 self.rect.height().max(1.0),
             ],
-            camera_pos: [self.eye.x, self.eye.y, self.eye.z, 0.0],
+            camera_pos: [self.eye.x, self.eye.y, self.eye.z, self.studio.eye[3]],
         };
         queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         queue.write_buffer(&res.studio_uniform_buf, 0, bytemuck::bytes_of(&self.studio));
@@ -863,16 +863,44 @@ pub fn paint_viewport(
     let view_proj = camera.view_proj(aspect);
     let (fx, fy) = camera.focal_px(rect.width(), rect.height());
     let eye = camera.eye();
+    // Evaluate the backdrop in floor coordinates. The splat pass stays
+    // in reconstruction coordinates, including SH directions and crop tests.
+    let (inv, grid_eye, ground) = if let Some((q, origin)) = camera.grid {
+        let to_grid = Mat4::from_rotation_translation(q, origin).inverse();
+        (
+            to_grid * view_proj.inverse(),
+            to_grid.transform_point3(eye),
+            StudioGround {
+                y: 0.,
+                origin_x: 0.,
+                origin_z: 0.,
+                peak_alpha: 0.10,
+                ..ground
+            },
+        )
+    } else {
+        (view_proj.inverse(), eye, ground)
+    };
     let studio = StudioUniforms {
-        inv_view_proj: view_proj.inverse().to_cols_array_2d(),
-        eye: [eye.x, eye.y, eye.z, 0.0],
+        inv_view_proj: inv.to_cols_array_2d(),
+        eye: [
+            grid_eye.x,
+            grid_eye.y,
+            grid_eye.z,
+            camera.orthographic as u8 as f32,
+        ],
         ground: [
             ground.y,
             ground.half,
             ground.step,
             ground.peak_alpha.clamp(0.04, 0.10),
         ],
-        origin: [ground.origin_x, ground.origin_z, ground.fade_r, 0.0],
+        origin: [
+            ground.origin_x,
+            ground.origin_z,
+            ground.fade_r,
+            camera.grid.is_some() as u8 as f32,
+        ],
     };
     let cb = FrameCallback {
         gpu: gpu.clone(),
@@ -989,12 +1017,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     col *= 1.0 - smoothstep01(0.32, 0.92, vig) * 0.42;
 
     // Reconstruct world ray and intersect constant-Y ground plane.
-    let near_h = u.inv_view_proj * vec4<f32>(in.ndc, -1.0, 1.0);
+    let near_h = u.inv_view_proj * vec4<f32>(in.ndc, 0.0, 1.0);
     let far_h = u.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
     let near = near_h.xyz / max(abs(near_h.w), 1e-5);
     let far = far_h.xyz / max(abs(far_h.w), 1e-5);
     let dir = normalize(far - near);
-    let origin = u.eye.xyz;
+    let origin = select(u.eye.xyz,near,u.eye.w > 0.5);
     let ground_y = u.ground.x;
     let dy = dir.y;
     let cx = u.origin.x;
@@ -1012,6 +1040,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // HARD: fwidth must run unconditionally before any divergent branches.
     let fw = max(fwidth(uv), vec2<f32>(1e-4, 1e-4));
 
+    // Edge-on orthographic views show the floor as a one-pixel datum.
+    let height_px = abs(origin.y-ground_y) / max(fwidth(origin.y), 1e-7);
+    if (u.origin.w > 0.5 && u.eye.w > 0.5 && abs(dy) < 1e-5) {
+        col = mix(col, vec3<f32>(0.10,0.80,0.67), 0.62 * (1.0-smoothstep01(0.15,1.1,height_px)));
+    }
     let on_plane = abs(dy) > 1e-5 && t_raw > 0.02;
     let dx = hit.x - cx;
     let dz = hit.z - cz;
@@ -1228,7 +1261,8 @@ fn vs_main(
     let g = splats[idx];
     let rest = sh_rests[idx];
 
-    let view_dir = normalize(g.position - u.camera_pos.xyz);
+    let ortho = u.camera_pos.w > 0.5;
+    let view_dir = select(normalize(g.position - u.camera_pos.xyz), -vec3<f32>(u.view[0].z,u.view[1].z,u.view[2].z),ortho);
     var rgb = eval_sh_rgb(g, rest, view_dir);
     var opacity = g.opacity;
     if (u.box_center.w > 0.5) {
@@ -1242,7 +1276,7 @@ fn vs_main(
     }
 
     var out: VsOut;
-    out.color = vec4<f32>(rgb, g.opacity);
+    out.color = vec4<f32>(rgb, opacity);
 
     let mean_cam = u.view * vec4<f32>(g.position, 1.0);
     if (mean_cam.z > -0.05) {
@@ -1261,7 +1295,7 @@ fn vs_main(
     let t = mean_cam.xyz;
     let fx = u.viewport.x;
     let fy = u.viewport.y;
-    let jz = 1.0 / t.z;
+    let jz = select(1.0 / t.z,1.0,ortho);
     // Column-major perspective Jacobian (WGSL mat3x3 takes columns):
     //   | fx/z   0    -fx*x/z^2 |
     //   | 0     fy/z  -fy*y/z^2 |
@@ -1269,7 +1303,7 @@ fn vs_main(
     let j = mat3x3<f32>(
         vec3<f32>(fx * jz, 0.0, 0.0),
         vec3<f32>(0.0, fy * jz, 0.0),
-        vec3<f32>(-fx * t.x * jz * jz, -fy * t.y * jz * jz, 0.0),
+        select(vec3<f32>(-fx * t.x * jz * jz, -fy * t.y * jz * jz, 0.0),vec3<f32>(0.0),ortho),
     );
     let t_mat = j * w;
     let cov = t_mat * cov3d * transpose(t_mat);

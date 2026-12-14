@@ -107,6 +107,15 @@ pub fn write_raw_gaussians(
     path: impl AsRef<Path>,
     gaussians: &[RawGaussian],
 ) -> Result<(), PlyError> {
+    write_oriented_ply(path, gaussians, None)
+}
+
+/// Record the vertical axis for a floor-aligned copy without changing the vertex layout.
+pub fn write_oriented_ply(
+    path: impl AsRef<Path>,
+    gaussians: &[RawGaussian],
+    y_up: Option<bool>,
+) -> Result<(), PlyError> {
     let path = path.as_ref();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|source| PlyError::Io {
@@ -123,8 +132,13 @@ pub fn write_raw_gaussians(
         _ => 72,
     };
 
+    let axis = match y_up {
+        Some(true) => "comment Round3DSplat up Y\n",
+        Some(false) => "comment Round3DSplat up Z\n",
+        None => "",
+    };
     let mut header = format!(
-        "ply\nformat binary_little_endian 1.0\nelement vertex {}\n\
+        "ply\nformat binary_little_endian 1.0\n{axis}element vertex {}\n\
 property float x\nproperty float y\nproperty float z\n\
 property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n",
         gaussians.len()

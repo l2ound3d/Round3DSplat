@@ -30,6 +30,33 @@ class BoxTrainerTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.bt = load_box_trainer()
 
+    def test_depth_exclusion_respects_occlusion_and_unknown_regions(self):
+        import numpy as np
+        from box_training import depth_mask
+
+        near = np.ones((50, 50))
+        far = near * 3
+        inside = [[x * 2, 20, 2] for x in range(10, 22)]
+        outside = [[x * 4, 40, 4] for x in [21, 32, 33]] + [[2, 5, 0.5]]
+        mask = depth_mask(near, far, np.array(inside + outside), np.eye(4), np.eye(3))
+        self.assertTrue(mask[10, 21])  # overlapping good track
+        self.assertFalse(mask[10, 32])  # behind
+        self.assertFalse(mask[10, 4])  # in front
+        self.assertTrue(mask[40, 40])  # no depth evidence
+        self.assertTrue(depth_mask(near, far, np.empty((0, 3)), np.eye(4), np.eye(3)).all())
+
+    def test_training_plan_limits_sparse_views_and_weights_quality(self):
+        from box_training import training_plan, BoxConstrainError
+        rows = [dict(pixels=100, sharpness=s, clipped=c) for s, c in
+                [(50, 0), (52, 0), (1, 0), (55, 0.5)]]
+        rows.append(dict(pixels=0, sharpness=0, clipped=0))
+        cap = training_plan(rows, 500, 1000000)
+        self.assertEqual(cap, 165000)
+        self.assertEqual([r["weight"] for r in rows], [1, 1, 0.5, 0.5, 0])
+        self.assertEqual(training_plan(rows, 500, 90000), 90000)
+        with self.assertRaises(BoxConstrainError):
+            training_plan(rows[-1:], 500, 90000)
+
     def test_box_seed_selection_precedes_knn_and_preserves_source(self):
         import numpy as np
         from box_constrain import BoxConstrainError, CropBox
